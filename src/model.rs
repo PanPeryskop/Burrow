@@ -1,0 +1,705 @@
+//! The vault: everything the user saves (hosts, keys, snippets, forwards...).
+//! Stored as JSON in the user's app-data folder and shared by the window and the
+//! MCP server, so agents and the user always see the same data.
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const APP_NAME: &str = "Burrow";
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+pub fn now() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Host {
+    pub id: String,
+    pub label: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub key_id: String,
+    pub use_agent: bool,
+    pub group: String,
+    pub tags: Vec<String>,
+    pub color: [u8; 3],
+    pub notes: String,
+    /// Snippet run automatically after the terminal opens.
+    pub startup_snippet: String,
+    pub favorite: bool,
+    /// Whether AI agents (MCP) may use this host.
+    pub agent_access: bool,
+    pub keepalive_secs: u32,
+    pub last_connected: String,
+    pub connect_count: u32,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Host {
+            id: new_id(),
+            label: String::new(),
+            address: String::new(),
+            port: 22,
+            username: String::new(),
+            password: String::new(),
+            key_id: String::new(),
+            use_agent: false,
+            group: String::new(),
+            tags: vec![],
+            color: [88, 140, 255],
+            notes: String::new(),
+            startup_snippet: String::new(),
+            favorite: false,
+            agent_access: true,
+            keepalive_secs: 30,
+            last_connected: String::new(),
+            connect_count: 0,
+        }
+    }
+}
+
+impl Host {
+    pub fn display_name(&self) -> String {
+        if self.label.trim().is_empty() {
+            self.address.clone()
+        } else {
+            self.label.clone()
+        }
+    }
+    pub fn target(&self) -> String {
+        let user = if self.username.is_empty() { "" } else { &self.username };
+        let at = if user.is_empty() { "" } else { "@" };
+        if self.port == 22 {
+            format!("{user}{at}{}", self.address)
+        } else {
+            format!("{user}{at}{}:{}", self.address, self.port)
+        }
+    }
+    pub fn initials(&self) -> String {
+        let name = self.display_name();
+        let mut s: String = name
+            .split(|c: char| c.is_whitespace() || c == '-' || c == '.' || c == '_')
+            .filter(|w| !w.is_empty())
+            .take(2)
+            .filter_map(|w| w.chars().next())
+            .collect();
+        if s.is_empty() {
+            s = "?".into();
+        }
+        s.to_uppercase()
+    }
+    /// Parse "user@host:port" into a throwaway host for quick connect.
+    pub fn parse_quick(s: &str) -> Option<Host> {
+        let s = s.trim().trim_start_matches("ssh ").trim();
+        if s.is_empty() || s.contains(' ') {
+            return None;
+        }
+        let (user, rest) = match s.rsplit_once('@') {
+            Some((u, r)) => (u.to_string(), r),
+            None => (String::new(), s),
+        };
+        let (addr, port) = match rest.rsplit_once(':') {
+            Some((a, p)) if p.parse::<u16>().is_ok() && !a.contains(':') => {
+                (a.to_string(), p.parse().unwrap())
+            }
+            _ => (rest.to_string(), 22),
+        };
+        if addr.is_empty() {
+            return None;
+        }
+        Some(Host {
+            label: addr.clone(),
+            address: addr,
+            port,
+            username: user,
+            ..Default::default()
+        })
+    }
+    pub fn matches(&self, q: &str) -> bool {
+        let q = q.to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        [&self.label, &self.address, &self.username, &self.group, &self.notes]
+            .iter()
+            .any(|f| f.to_lowercase().contains(&q))
+            || self.tags.iter().any(|t| t.to_lowercase().contains(&q))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SshKey {
+    pub id: String,
+    pub name: String,
+    pub private_key: String,
+    pub passphrase: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub created: String,
+}
+
+impl Default for SshKey {
+    fn default() -> Self {
+        SshKey {
+            id: new_id(),
+            name: String::new(),
+            private_key: String::new(),
+            passphrase: String::new(),
+            public_key: String::new(),
+            fingerprint: String::new(),
+            created: now(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Snippet {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub description: String,
+    pub tags: Vec<String>,
+}
+
+impl Default for Snippet {
+    fn default() -> Self {
+        Snippet {
+            id: new_id(),
+            name: String::new(),
+            command: String::new(),
+            description: String::new(),
+            tags: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ForwardKind {
+    /// Local port -> (through server) -> destination host:port
+    Local,
+    /// Local SOCKS5 proxy that tunnels everything through the server.
+    Dynamic,
+}
+
+impl ForwardKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ForwardKind::Local => "Local",
+            ForwardKind::Dynamic => "Dynamic (SOCKS)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PortForward {
+    pub id: String,
+    pub name: String,
+    pub host_id: String,
+    pub kind: ForwardKind,
+    pub bind_address: String,
+    pub bind_port: u16,
+    pub dest_host: String,
+    pub dest_port: u16,
+    pub auto_start: bool,
+}
+
+impl Default for PortForward {
+    fn default() -> Self {
+        PortForward {
+            id: new_id(),
+            name: String::new(),
+            host_id: String::new(),
+            kind: ForwardKind::Local,
+            bind_address: "127.0.0.1".into(),
+            bind_port: 8080,
+            dest_host: "127.0.0.1".into(),
+            dest_port: 80,
+            auto_start: false,
+        }
+    }
+}
+
+impl PortForward {
+    pub fn describe(&self) -> String {
+        match self.kind {
+            ForwardKind::Local => format!(
+                "{}:{} → {}:{}",
+                self.bind_address, self.bind_port, self.dest_host, self.dest_port
+            ),
+            ForwardKind::Dynamic => format!("SOCKS5 on {}:{}", self.bind_address, self.bind_port),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct KnownHost {
+    pub host: String,
+    pub port: u16,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub added: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct HistoryEntry {
+    pub host_id: String,
+    pub label: String,
+    pub target: String,
+    pub kind: String,
+    pub at: String,
+    pub by_agent: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AgentSettings {
+    pub enabled: bool,
+    pub allow_exec: bool,
+    pub allow_file_write: bool,
+    pub allow_vault_edit: bool,
+    pub allow_secrets: bool,
+    pub allow_app_control: bool,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        AgentSettings {
+            enabled: true,
+            allow_exec: true,
+            allow_file_write: true,
+            allow_vault_edit: true,
+            allow_secrets: false,
+            allow_app_control: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub dark: bool,
+    pub font_size: f32,
+    pub term_theme: usize,
+    pub scrollback: usize,
+    pub confirm_close: bool,
+    pub copy_on_select: bool,
+    pub agent: AgentSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            dark: true,
+            font_size: 14.0,
+            term_theme: 0,
+            scrollback: 5000,
+            confirm_close: true,
+            copy_on_select: false,
+            agent: AgentSettings::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Vault {
+    pub hosts: Vec<Host>,
+    pub keys: Vec<SshKey>,
+    pub snippets: Vec<Snippet>,
+    pub forwards: Vec<PortForward>,
+    pub known_hosts: Vec<KnownHost>,
+    pub history: Vec<HistoryEntry>,
+    pub settings: Settings,
+}
+
+/// Worked out once: this used to call `create_dir_all` every time, and it runs
+/// from per-frame code (vault mtime checks, log reads).
+pub fn data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        let d = base.join(APP_NAME);
+        migrate_old_data(&base.join("Shellport"), &d);
+        let _ = std::fs::create_dir_all(&d);
+        d
+    })
+    .clone()
+}
+
+/// The app used to be called Shellport. Copy its vault and logs into the new
+/// folder once, so nothing is lost. The old folder is left in place as a backup.
+fn migrate_old_data(old: &std::path::Path, new: &std::path::Path) {
+    if new.join("vault.json").exists() || !old.join("vault.json").exists() {
+        return;
+    }
+    if std::fs::create_dir_all(new).is_err() {
+        return;
+    }
+    for name in ["vault.json", "agent-activity.jsonl"] {
+        let _ = std::fs::copy(old.join(name), new.join(name));
+    }
+}
+
+pub fn vault_path() -> PathBuf {
+    data_dir().join("vault.json")
+}
+
+pub fn agent_log_path() -> PathBuf {
+    data_dir().join("agent-activity.jsonl")
+}
+
+pub fn bridge_path() -> PathBuf {
+    data_dir().join("bridge.json")
+}
+
+pub fn vault_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(vault_path()).and_then(|m| m.modified()).ok()
+}
+
+impl Vault {
+    pub fn load() -> Vault {
+        let p = vault_path();
+        match std::fs::read_to_string(&p) {
+            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+                // Keep a copy of a damaged file instead of silently losing it.
+                let _ = std::fs::copy(&p, p.with_extension("damaged.json"));
+                eprintln!("vault unreadable ({e}), starting fresh");
+                Vault::starter()
+            }),
+            Err(_) => Vault::starter(),
+        }
+    }
+
+    /// First-run content: a couple of handy snippets, no hosts.
+    pub fn starter() -> Vault {
+        let mut v = Vault::default();
+        for (name, cmd, desc) in [
+            ("System overview", "uname -a && uptime && df -h / && free -h", "Kernel, load, disk and memory at a glance"),
+            ("Top processes", "ps aux --sort=-%cpu | head -n 15", "The 15 busiest processes"),
+            ("Disk usage here", "du -sh * 2>/dev/null | sort -h | tail -n 20", "Biggest items in the current folder"),
+            ("Listening ports", "ss -tulpn 2>/dev/null || netstat -tulpn", "Which services listen on which ports"),
+            ("Update packages (Debian/Ubuntu)", "sudo apt update && sudo apt upgrade -y", "Refresh and upgrade packages"),
+        ] {
+            v.snippets.push(Snippet {
+                name: name.into(),
+                command: cmd.into(),
+                description: desc.into(),
+                ..Default::default()
+            });
+        }
+        v
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let p = vault_path();
+        let tmp = p.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, &p).context("saving vault")?;
+        Ok(())
+    }
+
+    pub fn find_host(&self, r: &str) -> Option<&Host> {
+        let r = r.trim();
+        let rl = r.to_lowercase();
+        self.hosts
+            .iter()
+            .find(|h| h.id == r)
+            .or_else(|| self.hosts.iter().find(|h| h.label.to_lowercase() == rl))
+            .or_else(|| self.hosts.iter().find(|h| h.address.to_lowercase() == rl))
+            .or_else(|| self.hosts.iter().find(|h| h.target().to_lowercase() == rl))
+    }
+
+    pub fn host_by_id(&self, id: &str) -> Option<&Host> {
+        self.hosts.iter().find(|h| h.id == id)
+    }
+
+    pub fn find_snippet(&self, r: &str) -> Option<&Snippet> {
+        let rl = r.trim().to_lowercase();
+        self.snippets
+            .iter()
+            .find(|s| s.id == r)
+            .or_else(|| self.snippets.iter().find(|s| s.name.to_lowercase() == rl))
+    }
+
+    pub fn find_key(&self, r: &str) -> Option<&SshKey> {
+        let rl = r.trim().to_lowercase();
+        self.keys
+            .iter()
+            .find(|k| k.id == r)
+            .or_else(|| self.keys.iter().find(|k| k.name.to_lowercase() == rl))
+    }
+
+    pub fn find_forward(&self, r: &str) -> Option<&PortForward> {
+        let rl = r.trim().to_lowercase();
+        self.forwards
+            .iter()
+            .find(|k| k.id == r)
+            .or_else(|| self.forwards.iter().find(|k| k.name.to_lowercase() == rl))
+    }
+
+    pub fn groups(&self) -> Vec<String> {
+        let mut g: Vec<String> = self
+            .hosts
+            .iter()
+            .map(|h| h.group.clone())
+            .filter(|g| !g.is_empty())
+            .collect();
+        g.sort();
+        g.dedup();
+        g
+    }
+
+    pub fn record_history(&mut self, host: &Host, kind: &str, by_agent: bool) {
+        self.history.insert(
+            0,
+            HistoryEntry {
+                host_id: host.id.clone(),
+                label: host.display_name(),
+                target: host.target(),
+                kind: kind.into(),
+                at: now(),
+                by_agent,
+            },
+        );
+        self.history.truncate(300);
+        if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host.id) {
+            h.last_connected = now();
+            h.connect_count += 1;
+        }
+    }
+
+    /// Parse an OpenSSH client config (~/.ssh/config) and add the hosts it lists.
+    pub fn import_ssh_config(&mut self, text: &str) -> usize {
+        let mut added = 0;
+        let mut cur: Option<Host> = None;
+        let flush = |h: Option<Host>, v: &mut Vault| {
+            if let Some(h) = h {
+                if !h.address.is_empty() && !h.label.contains('*') && v.find_host(&h.label).is_none() {
+                    v.hosts.push(h);
+                    return 1;
+                }
+            }
+            0
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (k, val) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
+                Some((k, v)) => (k.to_lowercase(), v.trim().trim_matches('"').to_string()),
+                None => continue,
+            };
+            match k.as_str() {
+                "host" => {
+                    added += flush(cur.take(), self);
+                    let name = val.split_whitespace().next().unwrap_or("").to_string();
+                    cur = Some(Host {
+                        label: name.clone(),
+                        address: name,
+                        group: "Imported".into(),
+                        ..Default::default()
+                    });
+                }
+                "hostname" => {
+                    if let Some(h) = cur.as_mut() {
+                        h.address = val;
+                    }
+                }
+                "user" => {
+                    if let Some(h) = cur.as_mut() {
+                        h.username = val;
+                    }
+                }
+                "port" => {
+                    if let Some(h) = cur.as_mut() {
+                        h.port = val.parse().unwrap_or(22);
+                    }
+                }
+                "identityfile" => {
+                    if let Some(h) = cur.as_mut() {
+                        let path = if let Some(rest) = val.strip_prefix("~/") {
+                            dirs::home_dir().unwrap_or_default().join(rest)
+                        } else {
+                            PathBuf::from(&val)
+                        };
+                        if let Ok(pem) = std::fs::read_to_string(&path) {
+                            let name = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or(val.clone());
+                            let id = match self.keys.iter().find(|k| k.private_key == pem) {
+                                Some(k) => k.id.clone(),
+                                None => match crate::ssh::key_from_pem(&name, &pem, "") {
+                                    Ok(k) => {
+                                        let id = k.id.clone();
+                                        self.keys.push(k);
+                                        id
+                                    }
+                                    Err(_) => String::new(),
+                                },
+                            };
+                            h.key_id = id;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        added += flush(cur.take(), self);
+        added
+    }
+}
+
+// ---------- Encrypted backup (export / import) ----------
+
+#[derive(Serialize, Deserialize)]
+struct Backup {
+    format: String,
+    salt: String,
+    nonce: String,
+    data: String,
+}
+
+fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
+    let mut key = [0u8; 32];
+    argon2::Argon2::default()
+        .hash_password_into(password.as_bytes(), salt, &mut key)
+        .map_err(|e| anyhow!("key derivation failed: {e}"))?;
+    Ok(key)
+}
+
+pub fn export_encrypted(v: &Vault, password: &str) -> Result<String> {
+    use base64::Engine;
+    use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};
+    use rand::RngCore;
+    if password.len() < 6 {
+        return Err(anyhow!("Use a password of at least 6 characters"));
+    }
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let key = derive_key(password, &salt)?;
+    let cipher = XChaCha20Poly1305::new((&key).into());
+    let plain = serde_json::to_vec(v)?;
+    let ct = cipher
+        .encrypt(XNonce::from_slice(&nonce), plain.as_ref())
+        .map_err(|_| anyhow!("encryption failed"))?;
+    let b = base64::engine::general_purpose::STANDARD;
+    Ok(serde_json::to_string_pretty(&Backup {
+        format: "shellport-backup-v1".into(),
+        salt: b.encode(salt),
+        nonce: b.encode(nonce),
+        data: b.encode(ct),
+    })?)
+}
+
+pub fn import_encrypted(text: &str, password: &str) -> Result<Vault> {
+    use base64::Engine;
+    use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};
+    let bk: Backup = serde_json::from_str(text).context("not a backup file")?;
+    let b = base64::engine::general_purpose::STANDARD;
+    let salt = b.decode(bk.salt)?;
+    let nonce = b.decode(bk.nonce)?;
+    let data = b.decode(bk.data)?;
+    let key = derive_key(password, &salt)?;
+    let cipher = XChaCha20Poly1305::new((&key).into());
+    let plain = cipher
+        .decrypt(XNonce::from_slice(&nonce), data.as_ref())
+        .map_err(|_| anyhow!("Wrong password or damaged file"))?;
+    Ok(serde_json::from_slice(&plain)?)
+}
+
+/// Merge another vault into this one (by id; newer entries are added, existing kept).
+pub fn merge(into: &mut Vault, other: Vault) -> usize {
+    let mut n = 0;
+    for h in other.hosts {
+        if !into.hosts.iter().any(|x| x.id == h.id) {
+            into.hosts.push(h);
+            n += 1;
+        }
+    }
+    for k in other.keys {
+        if !into.keys.iter().any(|x| x.id == k.id) {
+            into.keys.push(k);
+            n += 1;
+        }
+    }
+    for s in other.snippets {
+        if !into.snippets.iter().any(|x| x.id == s.id || x.name == s.name) {
+            into.snippets.push(s);
+            n += 1;
+        }
+    }
+    for f in other.forwards {
+        if !into.forwards.iter().any(|x| x.id == f.id) {
+            into.forwards.push(f);
+            n += 1;
+        }
+    }
+    for k in other.known_hosts {
+        if !into.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
+            into.known_hosts.push(k);
+        }
+    }
+    n
+}
+
+// ---------- Agent activity log ----------
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentLogEntry {
+    pub at: String,
+    pub tool: String,
+    pub summary: String,
+    pub ok: bool,
+}
+
+pub fn agent_log(tool: &str, summary: &str, ok: bool) {
+    use std::io::Write;
+    let e = AgentLogEntry {
+        at: now(),
+        tool: tool.into(),
+        summary: summary.chars().take(300).collect(),
+        ok,
+    };
+    // Keep the log small: the Agents page re-reads it every couple of seconds.
+    let path = agent_log_path();
+    if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        let _ = std::fs::rename(&path, path.with_extension("old.jsonl"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(agent_log_path())
+    {
+        let _ = writeln!(f, "{}", serde_json::to_string(&e).unwrap_or_default());
+    }
+}
+
+pub fn read_agent_log(max: usize) -> Vec<AgentLogEntry> {
+    let s = std::fs::read_to_string(agent_log_path()).unwrap_or_default();
+    let mut v: Vec<AgentLogEntry> = s
+        .lines()
+        .rev()
+        .take(max)
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    v.shrink_to_fit();
+    v
+}
