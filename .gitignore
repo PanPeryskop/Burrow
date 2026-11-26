@@ -1,0 +1,44 @@
+# Build output and packaged installers
+/target
+/dist
+**/*.rs.bk
+*.pdb
+**/mutants.out*/
+rustc-ice-*.txt
+
+# Local MCP configs (they hold machine-specific paths); examples are kept
+/.mcp.json
+/mcp/*.json
+!/mcp/*.example.json
+
+# Claude Code local settings and session data
+.claude/
+CLAUDE.local.md
+
+# Secrets and local config
+.env
+.env.*
+*.pem
+*.key
+burrow-backup*.json
+
+# Python helper scripts and environments
+*.py
+__pycache__/
+.venv/
+
+# Logs and scratch files
+*.log
+*.tmp
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store

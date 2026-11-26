@@ -1,0 +1,6 @@
+# Normalize line endings in the repo; keep binaries untouched.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.ttf binary
+*.ico binary
+*.png binary

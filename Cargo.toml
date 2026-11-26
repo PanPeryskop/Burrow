@@ -1,0 +1,65 @@
+[package]
+name = "burrow"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84"
+description = "SSH terminal, SFTP and tunnels with a built-in MCP server for AI agents"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+egui = "0.31"
+russh = "0.50"
+russh-sftp = "2"
+tokio = { version = "1", features = ["full"] }
+vt100 = "0.15"
+serde = { version = "1", features = ["derive"] }
+# preserve_order keeps key order when editing other apps' JSON config files
+serde_json = { version = "1", features = ["preserve_order"] }
+anyhow = "1"
+dirs = "5"
+uuid = { version = "1", features = ["v4"] }
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+drag = "2"
+raw-window-handle = "0.6"
+egui-phosphor = "0.9"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "=0.1.17"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2
+# vt100 0.15 computes `rows - scrollback_offset` without a check, which panics
+# with overflow checks on once you scroll back more than one screen. The panic
+# poisons the parser mutex and takes down the whole app. Release builds are fine.
+[profile.dev.package.vt100]
+overflow-checks = false
+
+# Installers: `cargo packager --release` (see README).
+# Windows: NSIS setup .exe, macOS: .app + .dmg, Linux: AppImage + .deb.
+[package.metadata.packager]
+product-name = "Burrow"
+identifier = "app.burrow.ssh"
+category = "DeveloperTool"
+icons = ["assets/icon.png", "assets/icon.ico"]
+out-dir = "dist"
+before-packaging-command = "cargo build --release"
+
+[[package.metadata.packager.binaries]]
+path = "burrow"
+main = true
+
+[package.metadata.packager.nsis]
+installer-icon = "assets/icon.ico"
+installer-mode = "currentUser"
