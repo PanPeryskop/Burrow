@@ -1,0 +1,920 @@
+//! MCP server (`burrow --mcp`): JSON-RPC over stdin/stdout so AI agents can
+//! do everything the app does: vault, commands, files, keys, tunnels, terminals.
+
+use crate::model::{self, ForwardKind, Host, PortForward, Snippet, Vault};
+use crate::shared::bridge_call;
+use crate::ssh::{self, SftpConn, SshHandle};
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Need {
+    Read,
+    Exec,
+    FileWrite,
+    VaultEdit,
+    App,
+}
+
+struct ToolDef {
+    name: &'static str,
+    desc: &'static str,
+    props: Value,
+    required: &'static [&'static str],
+    need: Need,
+}
+
+fn s(desc: &str) -> Value {
+    json!({"type": "string", "description": desc})
+}
+fn n(desc: &str) -> Value {
+    json!({"type": "integer", "description": desc})
+}
+fn b(desc: &str) -> Value {
+    json!({"type": "boolean", "description": desc})
+}
+fn arr(desc: &str) -> Value {
+    json!({"type": "array", "items": {"type": "string"}, "description": desc})
+}
+
+const HOST: &str = "Saved host: its label, address or id (see list_hosts)";
+
+fn defs() -> Vec<ToolDef> {
+    use Need::*;
+    let host_fields = |required_address: bool| {
+        let mut m = serde_json::Map::new();
+        m.insert("address".into(), s(if required_address { "IP or domain name" } else { "New IP or domain name" }));
+        m.insert("label".into(), s("Friendly name shown in the app"));
+        m.insert("port".into(), n("SSH port (default 22)"));
+        m.insert("username".into(), s("Login user (default root)"));
+        m.insert("password".into(), s("Password (only stored if the user allowed agents to handle secrets)"));
+        m.insert("key".into(), s("Name or id of a key from list_keys to log in with"));
+        m.insert("group".into(), s("Group/folder name, e.g. Production"));
+        m.insert("tags".into(), arr("Tags"));
+        m.insert("notes".into(), s("Free-text notes"));
+        m.insert("startup_snippet".into(), s("Snippet name to run when a terminal opens"));
+        m.insert("favorite".into(), b("Mark as favorite"));
+        Value::Object(m)
+    };
+    let mut update = host_fields(false);
+    update["host"] = s(HOST);
+    vec![
+        // ---- vault ----
+        ToolDef { name: "list_hosts", desc: "List saved servers (hosts) with id, label, address, user, group and tags. Passwords are never shown.", props: json!({"query": s("Optional text to filter by name, address, group or tag"), "group": s("Only this group")}), required: &[], need: Read },
+        ToolDef { name: "get_host", desc: "Show one saved host's settings.", props: json!({"host": s(HOST)}), required: &["host"], need: Read },
+        ToolDef { name: "add_host", desc: "Save a new server in the vault.", props: host_fields(true), required: &["address"], need: VaultEdit },
+        ToolDef { name: "update_host", desc: "Change a saved host. Only the fields you pass are changed.", props: update, required: &["host"], need: VaultEdit },
+        ToolDef { name: "delete_host", desc: "Remove a saved host (and its tunnels) from the vault.", props: json!({"host": s(HOST)}), required: &["host"], need: VaultEdit },
+        ToolDef { name: "list_snippets", desc: "List saved command snippets.", props: json!({}), required: &[], need: Read },
+        ToolDef { name: "save_snippet", desc: "Create a snippet, or replace the one with the same name.", props: json!({"name": s("Snippet name"), "command": s("Shell commands"), "description": s("What it does")}), required: &["name", "command"], need: VaultEdit },
+        ToolDef { name: "delete_snippet", desc: "Delete a snippet.", props: json!({"snippet": s("Snippet name or id")}), required: &["snippet"], need: VaultEdit },
+        ToolDef { name: "list_keys", desc: "List SSH keys in the keychain (public part and fingerprint only).", props: json!({}), required: &[], need: Read },
+        ToolDef { name: "generate_key", desc: "Create a new SSH key pair in the keychain.", props: json!({"name": s("Key name"), "type": s("ed25519 (default), rsa or ecdsa")}), required: &["name"], need: VaultEdit },
+        ToolDef { name: "get_public_key", desc: "Get the public key text (for authorized_keys, GitHub, etc).", props: json!({"key": s("Key name or id")}), required: &["key"], need: Read },
+        ToolDef { name: "install_key_on_host", desc: "Add a keychain key to a server's ~/.ssh/authorized_keys and optionally make the host use it.", props: json!({"key": s("Key name or id"), "host": s(HOST), "use_for_login": b("Also set this key as the host's login key (default true)")}), required: &["key", "host"], need: Exec },
+        ToolDef { name: "delete_key", desc: "Delete a key from the keychain.", props: json!({"key": s("Key name or id")}), required: &["key"], need: VaultEdit },
+        ToolDef { name: "list_port_forwards", desc: "List saved port-forwarding (tunnel) rules.", props: json!({}), required: &[], need: Read },
+        ToolDef { name: "save_port_forward", desc: "Create or replace (by name) a tunnel rule. kind=local forwards one port; kind=dynamic makes a SOCKS5 proxy.", props: json!({"name": s("Rule name"), "host": s(HOST), "kind": s("local (default) or dynamic"), "bind_address": s("Listen address on this computer (default 127.0.0.1)"), "bind_port": n("Listen port on this computer"), "dest_host": s("Destination as seen from the server (local kind)"), "dest_port": n("Destination port (local kind)"), "auto_start": b("Start when the app opens")}), required: &["name", "host", "bind_port"], need: VaultEdit },
+        ToolDef { name: "delete_port_forward", desc: "Delete a tunnel rule.", props: json!({"forward": s("Rule name or id")}), required: &["forward"], need: VaultEdit },
+        ToolDef { name: "list_known_hosts", desc: "List remembered server identities (fingerprints).", props: json!({}), required: &[], need: Read },
+        ToolDef { name: "forget_known_host", desc: "Forget a server identity so the next connection trusts its new key.", props: json!({"address": s("Server address"), "port": n("Port (default 22)")}), required: &["address"], need: VaultEdit },
+        ToolDef { name: "connection_history", desc: "Recent connections (who, when, terminal/SFTP/agent).", props: json!({"limit": n("How many (default 30)")}), required: &[], need: Read },
+        // ---- remote ----
+        ToolDef { name: "test_connection", desc: "Check that a host is reachable and the login works.", props: json!({"host": s(HOST)}), required: &["host"], need: Read },
+        ToolDef { name: "run_command", desc: "Run a shell command on a server and return stdout, stderr and exit code. Non-interactive (no TTY); use app_run_in_terminal for interactive programs.", props: json!({"host": s(HOST), "command": s("Shell command line"), "cwd": s("Folder to run in"), "timeout_secs": n("Give up after this many seconds (default 120)"), "stdin": s("Text to feed to the command's input")}), required: &["host", "command"], need: Exec },
+        ToolDef { name: "run_command_on_many", desc: "Run the same command on several servers in parallel.", props: json!({"hosts": arr("Host labels/addresses/ids"), "group": s("Or: every host in this group"), "command": s("Shell command line"), "timeout_secs": n("Per host, default 120")}), required: &["command"], need: Exec },
+        ToolDef { name: "run_snippet", desc: "Run a saved snippet on one or more servers.", props: json!({"snippet": s("Snippet name or id"), "hosts": arr("Host labels/addresses/ids")}), required: &["snippet", "hosts"], need: Exec },
+        ToolDef { name: "server_overview", desc: "Quick health report: OS, uptime/load, CPU, memory, disks, top processes, listening ports.", props: json!({"host": s(HOST)}), required: &["host"], need: Exec },
+        ToolDef { name: "list_directory", desc: "List files and folders on a server (SFTP) with size, date and permissions.", props: json!({"host": s(HOST), "path": s("Folder (default: home)"), "show_hidden": b("Include dot-files (default true)")}), required: &["host"], need: Read },
+        ToolDef { name: "read_file", desc: "Read a text file from a server.", props: json!({"host": s(HOST), "path": s("File path"), "max_bytes": n("Limit (default 200000)")}), required: &["host", "path"], need: Read },
+        ToolDef { name: "write_file", desc: "Create or overwrite (or append to) a file on a server.", props: json!({"host": s(HOST), "path": s("File path"), "content": s("Text to write"), "append": b("Append instead of replace")}), required: &["host", "path", "content"], need: FileWrite },
+        ToolDef { name: "upload", desc: "Copy a file or whole folder from this computer to a server.", props: json!({"host": s(HOST), "local_path": s("Path on this computer"), "remote_path": s("Destination path on the server (folder/ or full name)")}), required: &["host", "local_path", "remote_path"], need: FileWrite },
+        ToolDef { name: "download", desc: "Copy a file or whole folder from a server to this computer.", props: json!({"host": s(HOST), "remote_path": s("Path on the server"), "local_path": s("Destination on this computer (default: Downloads folder)")}), required: &["host", "remote_path"], need: FileWrite },
+        ToolDef { name: "make_directory", desc: "Create a folder (and missing parents) on a server.", props: json!({"host": s(HOST), "path": s("Folder path")}), required: &["host", "path"], need: FileWrite },
+        ToolDef { name: "delete_path", desc: "Delete a file or a folder with everything inside on a server.", props: json!({"host": s(HOST), "path": s("Path")}), required: &["host", "path"], need: FileWrite },
+        ToolDef { name: "move_path", desc: "Rename or move a file/folder on a server.", props: json!({"host": s(HOST), "from": s("Current path"), "to": s("New path")}), required: &["host", "from", "to"], need: FileWrite },
+        ToolDef { name: "copy_path", desc: "Copy a file/folder to another place on the same server.", props: json!({"host": s(HOST), "from": s("Source path"), "to": s("Destination path")}), required: &["host", "from", "to"], need: FileWrite },
+        ToolDef { name: "compress", desc: "Pack files/folders on a server into a .zip or .tar.gz.", props: json!({"host": s(HOST), "folder": s("Folder that contains the items"), "items": arr("Names inside that folder"), "archive": s("Archive file name, e.g. backup.zip or backup.tar.gz")}), required: &["host", "folder", "items", "archive"], need: FileWrite },
+        ToolDef { name: "extract", desc: "Unpack a .zip/.tar.gz/.tar.xz/.tar.bz2/.gz/.7z/.rar on a server into its folder.", props: json!({"host": s(HOST), "archive": s("Full path of the archive")}), required: &["host", "archive"], need: FileWrite },
+        ToolDef { name: "set_permissions", desc: "chmod a file/folder on a server.", props: json!({"host": s(HOST), "path": s("Path"), "mode": s("Octal mode like 755 or 644"), "recursive": b("Apply inside folders too")}), required: &["host", "path", "mode"], need: FileWrite },
+        ToolDef { name: "file_info", desc: "Size, type, dates and permissions of a path on a server (folders include total size).", props: json!({"host": s(HOST), "path": s("Path")}), required: &["host", "path"], need: Read },
+        ToolDef { name: "search_files", desc: "Find files by name pattern and/or containing text under a folder on a server.", props: json!({"host": s(HOST), "folder": s("Where to search"), "name_pattern": s("Like *.log"), "contains": s("Text the file must contain"), "max_results": n("Default 200")}), required: &["host", "folder"], need: Read },
+        // ---- live app ----
+        ToolDef { name: "app_status", desc: "Whether the Burrow window is open, and how many terminals and tunnels it has.", props: json!({}), required: &[], need: Read },
+        ToolDef { name: "app_list_terminals", desc: "Terminal tabs open in the app (session ids, host, state).", props: json!({}), required: &[], need: Read },
+        ToolDef { name: "app_open_terminal", desc: "Open a visible terminal tab in the app for a host (the user can watch). Returns session_id and the first screen.", props: json!({"host": s(HOST), "command": s("Optional command to type right away")}), required: &["host"], need: App },
+        ToolDef { name: "app_send_input", desc: "Type into an open terminal. Use keys for special keys: enter, tab, escape, backspace, up, down, left, right, ctrl-c, ctrl-d, ctrl-z, ctrl-l, ctrl-r, ctrl-x, ctrl-o, q. Returns the screen afterwards.", props: json!({"session_id": n("From app_list_terminals"), "text": s("Text to type"), "keys": arr("Special keys to press after the text"), "enter": b("Press Enter at the end"), "wait_ms": n("How long to wait for output (default 600)")}), required: &["session_id"], need: App },
+        ToolDef { name: "app_read_terminal", desc: "Read what an open terminal shows (optionally with scrollback).", props: json!({"session_id": n("Session id"), "scrollback_lines": n("Extra lines above the screen")}), required: &["session_id"], need: Read },
+        ToolDef { name: "app_run_in_terminal", desc: "Type a command + Enter into an open terminal and wait until output goes quiet; returns the text. Good for interactive or long-running work the user should see.", props: json!({"session_id": n("Session id"), "command": s("Command line"), "timeout_secs": n("Max wait (default 30)"), "idle_ms": n("Quiet time that counts as finished (default 1200)"), "scrollback_lines": n("Lines of history to include (default 60)")}), required: &["session_id", "command"], need: App },
+        ToolDef { name: "app_close_terminal", desc: "Close a terminal tab.", props: json!({"session_id": n("Session id")}), required: &["session_id"], need: App },
+        ToolDef { name: "app_list_tunnels", desc: "Running tunnels (port forwards) in the app with status.", props: json!({}), required: &[], need: Read },
+        ToolDef { name: "app_start_tunnel", desc: "Start a saved port-forwarding rule in the app.", props: json!({"forward": s("Rule name or id")}), required: &["forward"], need: App },
+        ToolDef { name: "app_stop_tunnel", desc: "Stop a running tunnel.", props: json!({"forward": s("Rule name or id")}), required: &["forward"], need: App },
+        ToolDef { name: "app_open_file_browser", desc: "Open the SFTP file browser tab for a host so the user can see the files.", props: json!({"host": s(HOST)}), required: &["host"], need: App },
+        ToolDef { name: "app_notify", desc: "Show a short message to the user in the app.", props: json!({"message": s("Message")}), required: &["message"], need: App },
+    ]
+}
+
+/// (name, description) for the Agents page.
+pub fn tool_list() -> Vec<(&'static str, &'static str)> {
+    defs().into_iter().map(|d| (d.name, d.desc)).collect()
+}
+
+fn tools_json() -> Value {
+    Value::Array(
+        defs()
+            .into_iter()
+            .map(|d| {
+                let read_only = d.need == Need::Read;
+                let destructive = matches!(d.name, "delete_host" | "delete_path" | "delete_key" | "delete_snippet" | "delete_port_forward" | "write_file" | "forget_known_host");
+                json!({
+                    "name": d.name,
+                    "description": d.desc,
+                    "inputSchema": {"type": "object", "properties": d.props, "required": d.required},
+                    "annotations": {"readOnlyHint": read_only, "destructiveHint": destructive, "openWorldHint": d.need != Need::VaultEdit},
+                })
+            })
+            .collect(),
+    )
+}
+
+pub fn serve() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new() };
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(stdout, "{}", json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}}));
+                let _ = stdout.flush();
+                continue;
+            }
+        };
+        let id = req.get("id").cloned();
+        let method = req["method"].as_str().unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+        let result: Option<Result<Value, (i64, String)>> = match method {
+            "initialize" => {
+                let ver = params["protocolVersion"].as_str().unwrap_or("2025-06-18").to_string();
+                Some(Ok(json!({
+                    "protocolVersion": ver,
+                    "capabilities": {"tools": {"listChanged": false}},
+                    "serverInfo": {"name": "burrow", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": "Burrow manages SSH servers saved by the user. Start with list_hosts. Use run_command for one-off commands, the file tools for SFTP, and app_* tools to work in visible terminal tabs while the Burrow window is open. Respect permission errors: the user controls them in the app's AI Agents page."
+                })))
+            }
+            "notifications/initialized" | "initialized" => None,
+            "ping" => Some(Ok(json!({}))),
+            "tools/list" => Some(Ok(json!({"tools": tools_json()}))),
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or("").to_string();
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let r = rt.block_on(m.call(&name, &args));
+                let summary = summarize(&name, &args);
+                Some(Ok(match r {
+                    Ok(v) => {
+                        model::agent_log(&name, &summary, true);
+                        let text = match v {
+                            Value::String(s) => s,
+                            other => serde_json::to_string_pretty(&other).unwrap_or_default(),
+                        };
+                        json!({"content": [{"type": "text", "text": clip(&text, 120_000)}], "isError": false})
+                    }
+                    Err(e) => {
+                        model::agent_log(&name, &format!("{summary} → {e}"), false);
+                        json!({"content": [{"type": "text", "text": format!("Error: {e}")}], "isError": true})
+                    }
+                }))
+            }
+            "resources/list" => Some(Ok(json!({"resources": []}))),
+            "prompts/list" => Some(Ok(json!({"prompts": []}))),
+            _ => {
+                if id.is_none() {
+                    None
+                } else {
+                    Some(Err((-32601, format!("Method not found: {method}"))))
+                }
+            }
+        };
+        if let (Some(id), Some(r)) = (id, result) {
+            let msg = match r {
+                Ok(v) => json!({"jsonrpc": "2.0", "id": id, "result": v}),
+                Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+            };
+            let _ = writeln!(stdout, "{msg}");
+            let _ = stdout.flush();
+        }
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… [cut: {} more bytes]", &s[..end], s.len() - end)
+}
+
+fn summarize(name: &str, a: &Value) -> String {
+    let mut parts = vec![];
+    for k in ["host", "hosts", "command", "path", "from", "to", "remote_path", "local_path", "name", "snippet", "forward", "session_id", "text"] {
+        if let Some(v) = a.get(k) {
+            let t = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            parts.push(format!("{k}={}", t.chars().take(80).collect::<String>()));
+        }
+    }
+    if parts.is_empty() {
+        name.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn arg<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
+    a[k].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("“{k}” is required"))
+}
+
+fn opt(a: &Value, k: &str) -> Option<String> {
+    a[k].as_str().map(|s| s.to_string())
+}
+
+fn host_json(h: &Host, v: &Vault) -> Value {
+    json!({
+        "id": h.id, "label": h.display_name(), "address": h.address, "port": h.port,
+        "username": if h.username.is_empty() { "root" } else { &h.username },
+        "group": h.group, "tags": h.tags, "notes": h.notes, "favorite": h.favorite,
+        "has_password": !h.password.is_empty(),
+        "key": v.keys.iter().find(|k| k.id == h.key_id).map(|k| k.name.clone()),
+        "agent_access": h.agent_access, "last_connected": h.last_connected,
+        "startup_snippet": h.startup_snippet,
+    })
+}
+
+fn exec_text(r: &ssh::ExecResult) -> String {
+    let mut out = format!("exit code: {}\n", r.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into()));
+    if r.timed_out {
+        out.push_str("(stopped waiting: timeout reached)\n");
+    }
+    if !r.stdout.is_empty() {
+        out.push_str("--- stdout ---\n");
+        out.push_str(&r.stdout);
+        if !r.stdout.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if !r.stderr.is_empty() {
+        out.push_str("--- stderr ---\n");
+        out.push_str(&r.stderr);
+    }
+    out
+}
+
+struct Mcp {
+    conns: HashMap<String, Arc<SshHandle>>,
+    sftps: HashMap<String, Arc<SftpConn>>,
+}
+
+impl Mcp {
+    fn check(&self, v: &Vault, need: Need) -> Result<()> {
+        let a = &v.settings.agent;
+        if !a.enabled {
+            bail!("The user has turned AI agent access off in Burrow (AI Agents page).");
+        }
+        let (ok, what) = match need {
+            Need::Read => (true, ""),
+            Need::Exec => (a.allow_exec, "running commands on servers"),
+            Need::FileWrite => (a.allow_file_write, "changing files on servers"),
+            Need::VaultEdit => (a.allow_vault_edit, "changing the vault"),
+            Need::App => (a.allow_app_control, "controlling terminals in the app"),
+        };
+        if !ok {
+            bail!("Not allowed: the user has disabled {what} for agents (Burrow → AI Agents).");
+        }
+        Ok(())
+    }
+
+    fn host(&self, v: &Vault, r: &str) -> Result<Host> {
+        let h = v.find_host(r).cloned().ok_or_else(|| {
+            let names: Vec<String> = v.hosts.iter().map(|h| h.display_name()).collect();
+            anyhow!("No saved host matches “{r}”. Saved hosts: {}", if names.is_empty() { "none".into() } else { names.join(", ") })
+        })?;
+        if !h.agent_access {
+            bail!("The user has blocked agents from using “{}”.", h.display_name());
+        }
+        Ok(h)
+    }
+
+    fn remember(&self, host: &Host, known: Option<model::KnownHost>, kind: &str) {
+        let mut v = Vault::load();
+        if let Some(k) = known {
+            if !v.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
+                v.known_hosts.push(k);
+            }
+        }
+        v.record_history(host, kind, true);
+        let _ = v.save();
+    }
+
+    async fn ssh(&mut self, host: &Host, v: &Vault) -> Result<Arc<SshHandle>> {
+        if let Some(h) = self.conns.get(&host.id) {
+            if !h.is_closed() {
+                return Ok(h.clone());
+            }
+        }
+        let c = ssh::connect(host, v).await?;
+        self.remember(host, c.new_known, "Agent command");
+        let h = Arc::new(c.handle);
+        self.conns.insert(host.id.clone(), h.clone());
+        Ok(h)
+    }
+
+    async fn sftp(&mut self, host: &Host, v: &Vault) -> Result<Arc<SftpConn>> {
+        if let Some(c) = self.sftps.get(&host.id) {
+            if !c.handle.is_closed() {
+                return Ok(c.clone());
+            }
+        }
+        let (c, known) = ssh::open_sftp(host, v).await?;
+        self.remember(host, known, "Agent files");
+        let c = Arc::new(c);
+        self.sftps.insert(host.id.clone(), c.clone());
+        Ok(c)
+    }
+
+    async fn sh(&mut self, host: &Host, v: &Vault, cmd: &str, secs: u64) -> Result<ssh::ExecResult> {
+        let h = self.ssh(host, v).await?;
+        ssh::exec(&h, cmd, Duration::from_secs(secs), None).await
+    }
+
+    async fn sh_ok(&mut self, host: &Host, v: &Vault, cmd: &str) -> Result<String> {
+        let r = self.sh(host, v, cmd, 600).await?;
+        if r.exit_code != Some(0) {
+            bail!("{}", if r.stderr.trim().is_empty() { r.stdout.trim().to_string() } else { r.stderr.trim().to_string() });
+        }
+        Ok(r.stdout)
+    }
+
+    async fn call(&mut self, name: &str, a: &Value) -> Result<Value> {
+        let def = defs().into_iter().find(|d| d.name == name).ok_or_else(|| anyhow!("Unknown tool {name}"))?;
+        let mut v = Vault::load();
+        self.check(&v, def.need)?;
+        let secrets = v.settings.agent.allow_secrets;
+        match name {
+            "list_hosts" => {
+                let q = opt(a, "query").unwrap_or_default();
+                let g = opt(a, "group");
+                let list: Vec<Value> = v.hosts.iter().filter(|h| h.matches(&q)).filter(|h| g.as_ref().map(|g| &h.group == g).unwrap_or(true)).map(|h| host_json(h, &v)).collect();
+                Ok(json!({"hosts": list, "groups": v.groups()}))
+            }
+            "get_host" => {
+                let h = self.host(&v, arg(a, "host")?)?;
+                let mut j = host_json(&h, &v);
+                if secrets {
+                    j["password"] = json!(h.password);
+                }
+                Ok(j)
+            }
+            "add_host" | "update_host" => {
+                let mut h = if name == "add_host" { Host::default() } else { self.host(&v, arg(a, "host")?)? };
+                let old_target = (h.address.clone(), h.port, h.username.clone());
+                if let Some(x) = opt(a, "address") {
+                    match Host::parse_quick(&x) {
+                        Some(q) if x.contains('@') || x.contains(':') => {
+                            h.address = q.address;
+                            if !q.username.is_empty() {
+                                h.username = q.username;
+                            }
+                            h.port = q.port;
+                        }
+                        _ => h.address = x.trim().to_string(),
+                    }
+                }
+                if let Some(x) = opt(a, "label") {
+                    h.label = x;
+                }
+                if let Some(x) = a["port"].as_u64() {
+                    h.port = x as u16;
+                }
+                if let Some(x) = opt(a, "username") {
+                    h.username = x;
+                }
+                if let Some(x) = opt(a, "password") {
+                    if !secrets {
+                        bail!("The user does not allow agents to set passwords. Ask them to enter it in the app, or use a key (generate_key + install_key_on_host).");
+                    }
+                    h.password = x;
+                }
+                if let Some(x) = opt(a, "key") {
+                    h.key_id = if x.is_empty() { String::new() } else { v.find_key(&x).map(|k| k.id.clone()).ok_or_else(|| anyhow!("No key named {x}"))? };
+                }
+                if let Some(x) = opt(a, "group") {
+                    h.group = x;
+                }
+                if let Some(t) = a["tags"].as_array() {
+                    h.tags = t.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+                }
+                if let Some(x) = opt(a, "notes") {
+                    h.notes = x;
+                }
+                if let Some(x) = opt(a, "startup_snippet") {
+                    h.startup_snippet = x;
+                }
+                if let Some(x) = a["favorite"].as_bool() {
+                    h.favorite = x;
+                }
+                if h.address.is_empty() {
+                    bail!("address is required");
+                }
+                // Pointing a host that has a saved password at a different server would
+                // hand that password to whoever runs the new server on the next login.
+                if name == "update_host" && !secrets && !h.password.is_empty() && (h.address.clone(), h.port, h.username.clone()) != old_target {
+                    bail!("This host has a saved password and the user does not allow agents to handle secrets, so an agent can't change its address, port or user.");
+                }
+                if h.label.is_empty() {
+                    h.label = h.address.clone();
+                }
+                match v.hosts.iter_mut().find(|x| x.id == h.id) {
+                    Some(x) => *x = h.clone(),
+                    None => v.hosts.push(h.clone()),
+                }
+                v.save()?;
+                Ok(json!({"saved": host_json(&h, &v)}))
+            }
+            "delete_host" => {
+                let h = self.host(&v, arg(a, "host")?)?;
+                v.hosts.retain(|x| x.id != h.id);
+                v.forwards.retain(|f| f.host_id != h.id);
+                v.save()?;
+                Ok(json!({"deleted": h.display_name()}))
+            }
+            "list_snippets" => Ok(json!(v.snippets.iter().map(|s| json!({"id": s.id, "name": s.name, "command": s.command, "description": s.description})).collect::<Vec<_>>())),
+            "save_snippet" => {
+                let nm = arg(a, "name")?.to_string();
+                let cmd = arg(a, "command")?.to_string();
+                let desc = opt(a, "description").unwrap_or_default();
+                match v.snippets.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&nm)) {
+                    Some(s) => {
+                        s.command = cmd;
+                        if !desc.is_empty() {
+                            s.description = desc;
+                        }
+                    }
+                    None => v.snippets.push(Snippet { name: nm.clone(), command: cmd, description: desc, ..Default::default() }),
+                }
+                v.save()?;
+                Ok(json!({"saved": nm}))
+            }
+            "delete_snippet" => {
+                let s = v.find_snippet(arg(a, "snippet")?).cloned().ok_or_else(|| anyhow!("No such snippet"))?;
+                v.snippets.retain(|x| x.id != s.id);
+                v.save()?;
+                Ok(json!({"deleted": s.name}))
+            }
+            "list_keys" => Ok(json!(v.keys.iter().map(|k| {
+                let mut j = json!({"id": k.id, "name": k.name, "public_key": k.public_key, "fingerprint": k.fingerprint, "created": k.created,
+                    "used_by": v.hosts.iter().filter(|h| h.key_id == k.id).map(|h| h.display_name()).collect::<Vec<_>>()});
+                if secrets { j["private_key"] = json!(k.private_key); }
+                j
+            }).collect::<Vec<_>>())),
+            "generate_key" => {
+                let k = ssh::generate_key(arg(a, "name")?, &opt(a, "type").unwrap_or_else(|| "ed25519".into()))?;
+                let out = json!({"name": k.name, "public_key": k.public_key, "fingerprint": k.fingerprint});
+                v.keys.push(k);
+                v.save()?;
+                Ok(out)
+            }
+            "get_public_key" => {
+                let k = v.find_key(arg(a, "key")?).ok_or_else(|| anyhow!("No such key"))?;
+                Ok(json!(k.public_key))
+            }
+            "install_key_on_host" => {
+                let k = v.find_key(arg(a, "key")?).cloned().ok_or_else(|| anyhow!("No such key"))?;
+                let h = self.host(&v, arg(a, "host")?)?;
+                let handle = self.ssh(&h, &v).await?;
+                let r = ssh::install_public_key(&handle, &k.public_key).await?;
+                if r.exit_code != Some(0) {
+                    bail!("Install failed: {}", r.stderr.trim());
+                }
+                if a["use_for_login"].as_bool().unwrap_or(true) {
+                    let mut v2 = Vault::load();
+                    if let Some(x) = v2.hosts.iter_mut().find(|x| x.id == h.id) {
+                        x.key_id = k.id.clone();
+                    }
+                    v2.save()?;
+                }
+                Ok(json!(format!("Key {} installed on {}", k.name, h.display_name())))
+            }
+            "delete_key" => {
+                let k = v.find_key(arg(a, "key")?).cloned().ok_or_else(|| anyhow!("No such key"))?;
+                v.keys.retain(|x| x.id != k.id);
+                for h in v.hosts.iter_mut().filter(|h| h.key_id == k.id) {
+                    h.key_id.clear();
+                }
+                v.save()?;
+                Ok(json!({"deleted": k.name}))
+            }
+            "list_port_forwards" => Ok(json!(v.forwards.iter().map(|f| json!({"id": f.id, "name": f.name, "host": v.host_by_id(&f.host_id).map(|h| h.display_name()), "kind": f.kind.label(), "rule": f.describe(), "auto_start": f.auto_start})).collect::<Vec<_>>())),
+            "save_port_forward" => {
+                let nm = arg(a, "name")?.to_string();
+                let h = self.host(&v, arg(a, "host")?)?;
+                let mut f = v.forwards.iter().find(|f| f.name.eq_ignore_ascii_case(&nm)).cloned().unwrap_or_default();
+                f.name = nm;
+                f.host_id = h.id.clone();
+                f.kind = if opt(a, "kind").map(|k| k.to_lowercase().starts_with('d')).unwrap_or(false) { ForwardKind::Dynamic } else { ForwardKind::Local };
+                if let Some(x) = opt(a, "bind_address") {
+                    f.bind_address = x;
+                }
+                f.bind_port = a["bind_port"].as_u64().ok_or_else(|| anyhow!("bind_port is required"))? as u16;
+                if let Some(x) = opt(a, "dest_host") {
+                    f.dest_host = x;
+                }
+                if let Some(x) = a["dest_port"].as_u64() {
+                    f.dest_port = x as u16;
+                }
+                if let Some(x) = a["auto_start"].as_bool() {
+                    f.auto_start = x;
+                }
+                let d = f.describe();
+                match v.forwards.iter_mut().find(|x| x.id == f.id) {
+                    Some(x) => *x = f,
+                    None => v.forwards.push(f),
+                }
+                v.save()?;
+                Ok(json!({"saved": d, "hint": "Start it with app_start_tunnel (the app must be open)."}))
+            }
+            "delete_port_forward" => {
+                let f: PortForward = v.find_forward(arg(a, "forward")?).cloned().ok_or_else(|| anyhow!("No such rule"))?;
+                v.forwards.retain(|x| x.id != f.id);
+                v.save()?;
+                Ok(json!({"deleted": f.name}))
+            }
+            "list_known_hosts" => Ok(serde_json::to_value(&v.known_hosts)?),
+            "forget_known_host" => {
+                let addr = arg(a, "address")?.to_string();
+                let port = a["port"].as_u64().unwrap_or(22) as u16;
+                let before = v.known_hosts.len();
+                v.known_hosts.retain(|k| !(k.host.eq_ignore_ascii_case(&addr) && k.port == port));
+                v.save()?;
+                Ok(json!({"removed": before - v.known_hosts.len()}))
+            }
+            "connection_history" => {
+                let lim = a["limit"].as_u64().unwrap_or(30) as usize;
+                Ok(serde_json::to_value(v.history.iter().take(lim).collect::<Vec<_>>())?)
+            }
+            _ => self.call_remote(name, a, &v).await,
+        }
+    }
+}
+
+/// Refuse local paths inside Burrow's own data folder (vault.json has every
+/// password and private key; bridge.json has the app-control token).
+fn guard_data_dir(p: &std::path::Path) -> Result<()> {
+    let dir = model::data_dir();
+    let dir = dir.canonicalize().unwrap_or(dir);
+    // canonicalize needs the path to exist; for a new file, check its parent.
+    let full = match p.canonicalize() {
+        Ok(f) => f,
+        Err(_) => {
+            let parent = p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            parent.canonicalize()?.join(p.file_name().unwrap_or_default())
+        }
+    };
+    if full.starts_with(&dir) {
+        bail!("Agents may not read or write Burrow's own data folder.");
+    }
+    Ok(())
+}
+
+/// A terminal tab can be on a host the user blocked for agents (they opened it
+/// themselves). Agents may only touch it if the host allows agents, or they opened it.
+fn check_session_access(v: &Vault, a: &Value, call: &dyn Fn(&'static str, Value) -> Result<Value>) -> Result<()> {
+    let id = a["session_id"].as_u64().ok_or_else(|| anyhow!("session_id is required"))?;
+    let list = call("list_sessions", json!({}))?;
+    let s = list
+        .as_array()
+        .and_then(|l| l.iter().find(|s| s["session_id"].as_u64() == Some(id)))
+        .ok_or_else(|| anyhow!("No open terminal with id {id}. Use app_list_terminals."))?;
+    if s["opened_by_agent"].as_bool() == Some(true) {
+        return Ok(());
+    }
+    match s["host_id"].as_str().and_then(|hid| v.host_by_id(hid)) {
+        Some(h) if h.agent_access => Ok(()),
+        Some(h) => bail!("The user has blocked agents from using “{}”.", h.display_name()),
+        None => bail!("This terminal is on a host that isn't saved in the vault; agents can only use terminals on saved hosts."),
+    }
+}
+
+fn str_list(a: &Value, k: &str) -> Vec<String> {
+    a[k].as_array().map(|x| x.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+impl Mcp {
+    async fn call_remote(&mut self, name: &str, a: &Value, v: &Vault) -> Result<Value> {
+        let q = ssh::shell_quote;
+        match name {
+            "test_connection" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                self.conns.remove(&h.id);
+                let t = std::time::Instant::now();
+                let r = self.sh(&h, v, "echo ok; uname -sr 2>/dev/null; whoami", 20).await?;
+                Ok(json!({"ok": true, "ms": t.elapsed().as_millis() as u64, "output": r.stdout.trim()}))
+            }
+            "run_command" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let mut cmd = arg(a, "command")?.to_string();
+                if let Some(cwd) = opt(a, "cwd").filter(|s| !s.is_empty()) {
+                    cmd = format!("cd {} && {cmd}", q(&cwd));
+                }
+                let secs = a["timeout_secs"].as_u64().unwrap_or(120);
+                let handle = self.ssh(&h, v).await?;
+                let stdin = opt(a, "stdin");
+                let r = ssh::exec(&handle, &cmd, Duration::from_secs(secs), stdin.as_deref().map(|s| s.as_bytes())).await?;
+                Ok(Value::String(exec_text(&r)))
+            }
+            "run_command_on_many" | "run_snippet" => {
+                let (cmd, refs) = if name == "run_snippet" {
+                    let sn = v.find_snippet(arg(a, "snippet")?).cloned().ok_or_else(|| anyhow!("No such snippet"))?;
+                    (sn.command, str_list(a, "hosts"))
+                } else {
+                    let mut refs = str_list(a, "hosts");
+                    if let Some(g) = opt(a, "group") {
+                        refs.extend(v.hosts.iter().filter(|h| h.group.eq_ignore_ascii_case(&g)).map(|h| h.id.clone()));
+                    }
+                    (arg(a, "command")?.to_string(), refs)
+                };
+                if refs.is_empty() {
+                    bail!("Give hosts (or a group)");
+                }
+                let secs = a["timeout_secs"].as_u64().unwrap_or(120);
+                let mut tasks = vec![];
+                for r in refs {
+                    let h = match self.host(v, &r) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            tasks.push((r.clone(), None, Some(e.to_string())));
+                            continue;
+                        }
+                    };
+                    match self.ssh(&h, v).await {
+                        Ok(handle) => {
+                            let cmd = cmd.clone();
+                            let jh = tokio::spawn(async move { ssh::exec(&handle, &cmd, Duration::from_secs(secs), None).await });
+                            tasks.push((h.display_name(), Some(jh), None));
+                        }
+                        Err(e) => tasks.push((h.display_name(), None, Some(e.to_string()))),
+                    }
+                }
+                let mut out = String::new();
+                for (label, jh, err) in tasks {
+                    out.push_str(&format!("===== {label} =====\n"));
+                    match (jh, err) {
+                        (Some(j), _) => match j.await {
+                            Ok(Ok(r)) => out.push_str(&exec_text(&r)),
+                            Ok(Err(e)) => out.push_str(&format!("error: {e}\n")),
+                            Err(e) => out.push_str(&format!("error: {e}\n")),
+                        },
+                        (None, Some(e)) => out.push_str(&format!("error: {e}\n")),
+                        _ => {}
+                    }
+                    out.push('\n');
+                }
+                Ok(Value::String(out))
+            }
+            "server_overview" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let cmd = "echo '## system'; (. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\"); uname -srm; echo; echo '## uptime'; uptime; echo; echo '## cpus'; nproc 2>/dev/null; echo; echo '## memory'; free -h 2>/dev/null; echo; echo '## disks'; df -h -x tmpfs -x devtmpfs 2>/dev/null || df -h; echo; echo '## top processes'; ps aux --sort=-%cpu 2>/dev/null | head -n 11; echo; echo '## listening ports'; (ss -tulpn 2>/dev/null || netstat -tulpn 2>/dev/null) | head -n 30";
+                let r = self.sh(&h, v, cmd, 60).await?;
+                Ok(Value::String(r.stdout + &r.stderr))
+            }
+            "list_directory" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let c = self.sftp(&h, v).await?;
+                let path = match opt(a, "path").filter(|s| !s.is_empty()) {
+                    Some(p) => p,
+                    None => c.sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into()),
+                };
+                let hidden = a["show_hidden"].as_bool().unwrap_or(true);
+                let list = ssh::list_dir(&c.sftp, &path).await?;
+                let items: Vec<Value> = list
+                    .into_iter()
+                    .filter(|e| hidden || !e.name.starts_with('.'))
+                    .map(|e| json!({"name": e.name, "type": if e.is_dir { "folder" } else if e.is_link { "link" } else { "file" }, "size": e.size, "modified": e.modified, "permissions": e.permissions}))
+                    .collect();
+                Ok(json!({"path": path, "items": items}))
+            }
+            "read_file" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let c = self.sftp(&h, v).await?;
+                let path = arg(a, "path")?.to_string();
+                let max = a["max_bytes"].as_u64().unwrap_or(200_000) as usize;
+                use tokio::io::AsyncReadExt;
+                // Read at most max_bytes: a multi-GB log must not be pulled into memory.
+                let f = c.sftp.open(path.clone()).await.map_err(|e| anyhow!("Cannot read {path}: {e}"))?;
+                let mut data = Vec::new();
+                f.take(max as u64 + 1).read_to_end(&mut data).await.map_err(|e| anyhow!("Cannot read {path}: {e}"))?;
+                if data.len() > max {
+                    data.truncate(max);
+                    let total = c.sftp.metadata(path.clone()).await.ok().and_then(|m| m.size).map(|n| n.to_string()).unwrap_or_else(|| "more".into());
+                    let text = String::from_utf8_lossy(&data).to_string();
+                    return Ok(Value::String(format!("{text}\n… [showing {max} of {total} bytes]")));
+                }
+                Ok(Value::String(String::from_utf8_lossy(&data).to_string()))
+            }
+            "write_file" => {
+                use tokio::io::AsyncWriteExt;
+                let h = self.host(v, arg(a, "host")?)?;
+                let c = self.sftp(&h, v).await?;
+                let path = arg(a, "path")?.to_string();
+                let content = a["content"].as_str().unwrap_or("").to_string();
+                let mut data = Vec::new();
+                if a["append"].as_bool().unwrap_or(false) && c.sftp.try_exists(path.clone()).await.unwrap_or(true) {
+                    // If the existing file can't be read, stop: overwriting it with only
+                    // the new text would destroy its contents.
+                    data = c.sftp.read(path.clone()).await.map_err(|e| anyhow!("Cannot append to {path}: {e}"))?;
+                }
+                data.extend_from_slice(content.as_bytes());
+                let mut f = c.sftp.create(path.clone()).await.map_err(|e| anyhow!("Cannot write {path}: {e}"))?;
+                f.write_all(&data).await?;
+                f.shutdown().await?;
+                Ok(json!({"written": path, "bytes": data.len()}))
+            }
+            "upload" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let c = self.sftp(&h, v).await?;
+                let local = std::path::PathBuf::from(arg(a, "local_path")?);
+                if !local.exists() {
+                    bail!("{} does not exist on this computer", local.display());
+                }
+                guard_data_dir(&local)?;
+                let mut remote = arg(a, "remote_path")?.to_string();
+                let is_dir = remote.ends_with('/') || c.sftp.metadata(remote.clone()).await.map(|m| m.is_dir()).unwrap_or(false);
+                if is_dir {
+                    remote = ssh::join_remote(&remote, &local.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+                }
+                let prog = ssh::Progress::default();
+                ssh::upload(&c.sftp, &local, &remote, &prog).await?;
+                Ok(json!({"uploaded_to": remote, "bytes": prog.done.load(std::sync::atomic::Ordering::Relaxed), "files": prog.files.load(std::sync::atomic::Ordering::Relaxed)}))
+            }
+            "download" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let c = self.sftp(&h, v).await?;
+                let remote = arg(a, "remote_path")?.to_string();
+                let name = remote.trim_end_matches('/').rsplit('/').next().unwrap_or("download").to_string();
+                let mut local = match opt(a, "local_path").filter(|s| !s.is_empty()) {
+                    Some(p) => std::path::PathBuf::from(p),
+                    None => dirs::download_dir().unwrap_or_else(std::env::temp_dir),
+                };
+                if local.is_dir() {
+                    local = local.join(&name);
+                }
+                guard_data_dir(&local)?;
+                let prog = ssh::Progress::default();
+                ssh::download(&c.sftp, &remote, &local, &prog).await?;
+                Ok(json!({"saved_to": local.display().to_string(), "bytes": prog.done.load(std::sync::atomic::Ordering::Relaxed), "files": prog.files.load(std::sync::atomic::Ordering::Relaxed)}))
+            }
+            "make_directory" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                self.sh_ok(&h, v, &format!("mkdir -p {}", q(arg(a, "path")?))).await?;
+                Ok(json!({"created": arg(a, "path")?}))
+            }
+            "delete_path" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let p = arg(a, "path")?;
+                if matches!(p.trim(), "/" | "~" | "") {
+                    bail!("Refusing to delete {p}");
+                }
+                let c = self.sftp(&h, v).await?;
+                ssh::remove_recursive(&c.sftp, p).await?;
+                Ok(json!({"deleted": p}))
+            }
+            "move_path" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let c = self.sftp(&h, v).await?;
+                c.sftp.rename(arg(a, "from")?.to_string(), arg(a, "to")?.to_string()).await.map_err(|e| anyhow!("Move failed: {e}"))?;
+                Ok(json!({"moved_to": arg(a, "to")?}))
+            }
+            "copy_path" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                self.sh_ok(&h, v, &format!("cp -a {} {}", q(arg(a, "from")?), q(arg(a, "to")?))).await?;
+                Ok(json!({"copied_to": arg(a, "to")?}))
+            }
+            "compress" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let items = str_list(a, "items");
+                if items.is_empty() {
+                    bail!("items is required");
+                }
+                let archive = arg(a, "archive")?.to_string();
+                let low = archive.to_lowercase();
+                let zip = !(low.ends_with(".tar.gz") || low.ends_with(".tgz"));
+                self.sh_ok(&h, v, &crate::files::compress_cmd(arg(a, "folder")?, &items, &archive, zip)).await?;
+                Ok(json!({"created": ssh::join_remote(arg(a, "folder")?, &archive)}))
+            }
+            "extract" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let path = arg(a, "archive")?;
+                let dir = ssh::parent_remote(path);
+                let name = path.rsplit('/').next().unwrap_or(path);
+                self.sh_ok(&h, v, &format!("cd {} && {}", q(&dir), crate::files::extract_cmd(name))).await?;
+                Ok(json!({"extracted_into": dir}))
+            }
+            "set_permissions" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let mode = arg(a, "mode")?;
+                if u32::from_str_radix(mode, 8).is_err() {
+                    bail!("mode must be octal like 755");
+                }
+                let r = if a["recursive"].as_bool().unwrap_or(false) { "-R " } else { "" };
+                self.sh_ok(&h, v, &format!("chmod {r}{mode} {}", q(arg(a, "path")?))).await?;
+                Ok(json!({"mode": mode}))
+            }
+            "file_info" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let p = q(arg(a, "path")?);
+                let out = self.sh_ok(&h, v, &format!("stat {p} 2>&1; [ -d {p} ] && du -sh {p} 2>/dev/null; file {p} 2>/dev/null; true")).await?;
+                Ok(Value::String(out))
+            }
+            "search_files" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let max = a["max_results"].as_u64().unwrap_or(200);
+                let mut cmd = format!("find {} ", q(arg(a, "folder")?));
+                if let Some(p) = opt(a, "name_pattern").filter(|s| !s.is_empty()) {
+                    cmd.push_str(&format!("-name {} ", q(&p)));
+                }
+                cmd.push_str("-type f 2>/dev/null");
+                if let Some(t) = opt(a, "contains").filter(|s| !s.is_empty()) {
+                    cmd.push_str(&format!(" | xargs -d '\\n' grep -l -I -F -- {} 2>/dev/null", q(&t)));
+                }
+                cmd.push_str(&format!(" | head -n {max}"));
+                let r = self.sh(&h, v, &cmd, 120).await?;
+                Ok(Value::String(if r.stdout.trim().is_empty() { "No matches".into() } else { r.stdout }))
+            }
+            _ => self.call_app(name, a, v).await,
+        }
+    }
+
+    async fn call_app(&mut self, name: &str, a: &Value, v: &Vault) -> Result<Value> {
+        let a = a.clone();
+        let call = |m: &'static str, p: Value| -> Result<Value> { tokio::task::block_in_place(|| bridge_call(m, p)) };
+        match name {
+            "app_status" => match call("status", json!({})) {
+                Ok(r) => Ok(json!({"window_open": true, "details": r})),
+                Err(_) => Ok(json!({"window_open": false, "hint": "Start Burrow to use app_* tools."})),
+            },
+            "app_list_terminals" => call("list_sessions", json!({})),
+            "app_open_terminal" => {
+                let h = self.host(v, arg(&a, "host")?)?;
+                if a["command"].as_str().is_some_and(|c| !c.is_empty()) && !v.settings.agent.allow_exec {
+                    bail!("Not allowed: the user has disabled running commands for agents.");
+                }
+                call("open_terminal", json!({"host": h.id, "command": a["command"]}))
+            }
+            "app_send_input" | "app_run_in_terminal" | "app_close_terminal" | "app_read_terminal" => {
+                if name != "app_read_terminal" && !v.settings.agent.allow_exec {
+                    bail!("Not allowed: the user has disabled running commands for agents.");
+                }
+                check_session_access(v, &a, &call)?;
+                let m = match name {
+                    "app_send_input" => "send_input",
+                    "app_run_in_terminal" => "run_in_terminal",
+                    "app_close_terminal" => "close_session",
+                    _ => "read_terminal",
+                };
+                call(m, a.clone())
+            }
+            "app_list_tunnels" => call("list_forwards", json!({})),
+            "app_start_tunnel" => {
+                let f = v.find_forward(arg(&a, "forward")?).cloned().ok_or_else(|| anyhow!("No such rule"))?;
+                if let Some(h) = v.host_by_id(&f.host_id) {
+                    if !h.agent_access {
+                        bail!("The user has blocked agents from using “{}”.", h.display_name());
+                    }
+                }
+                call("start_forward", json!({"forward": f.id}))
+            }
+            "app_stop_tunnel" => call("stop_forward", json!({"forward": arg(&a, "forward")?})),
+            "app_open_file_browser" => {
+                let h = self.host(v, arg(&a, "host")?)?;
+                call("open_sftp", json!({"host": h.id}))
+            }
+            "app_notify" => call("notify", json!({"message": arg(&a, "message")?})),
+            _ => Err(anyhow!("Unknown tool {name}")),
+        }
+    }
+}
