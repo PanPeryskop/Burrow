@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "burrow": {
+      "command": "C:\Users\YOU\AppData\Local\Burrow\burrow.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
