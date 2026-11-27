@@ -887,15 +887,19 @@ impl eframe::App for App {
             }
         }
         if let Some(paths) = drag_paths {
-            let r = drag::start_drag(
-                frame,
-                drag::DragItem::Files(paths),
-                drag::Image::Raw(self.drag_icon.clone()),
-                |_, _| {},
-                drag::Options::default(),
-            );
-            if let Err(e) = r {
-                self.toast(format!("Drag out failed: {e}"), false);
+            // The drag crate needs a native window it understands; on Linux it
+            // only supports GTK windows, which egui doesn't use.
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                let r = drag::start_drag(frame, drag::DragItem::Files(paths), drag::Image::Raw(self.drag_icon.clone()), |_, _| {}, drag::Options::default());
+                if let Err(e) = r {
+                    self.toast(format!("Drag out failed: {e}"), false);
+                }
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = (paths, &frame, &self.drag_icon);
+                self.toast("Dragging files out of the window isn't supported on Linux yet. Use Download instead.", false);
             }
         }
 

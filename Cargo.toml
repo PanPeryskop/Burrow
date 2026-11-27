@@ -25,12 +25,14 @@ argon2 = "0.5"
 rand = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-drag = "2"
 raw-window-handle = "0.6"
 egui-phosphor = "0.9"
 tar = "0.4"
 ureq = { version = "2", features = ["json"] }
 flate2 = "1"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+drag = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
