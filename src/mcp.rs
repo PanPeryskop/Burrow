@@ -1,7 +1,8 @@
 //! MCP server (`burrow --mcp`): JSON-RPC over stdin/stdout so AI agents can
 //! do everything the app does: vault, commands, files, keys, tunnels, terminals.
 
-use crate::model::{self, ForwardKind, Host, PortForward, Snippet, Vault};
+use crate::deploy::{self, Job};
+use crate::model::{self, AppDef, AppKind, ForwardKind, Host, PortForward, Snippet, Vault};
 use crate::shared::bridge_call;
 use crate::ssh::{self, SftpConn, SshHandle};
 use anyhow::{anyhow, bail, Result};
@@ -18,6 +19,7 @@ enum Need {
     FileWrite,
     VaultEdit,
     App,
+    Deploy,
 }
 
 struct ToolDef {
@@ -37,11 +39,15 @@ fn n(desc: &str) -> Value {
 fn b(desc: &str) -> Value {
     json!({"type": "boolean", "description": desc})
 }
+fn obj(desc: &str) -> Value {
+    json!({"type": "object", "additionalProperties": {"type": "string"}, "description": desc})
+}
 fn arr(desc: &str) -> Value {
     json!({"type": "array", "items": {"type": "string"}, "description": desc})
 }
 
 const HOST: &str = "Saved host: its label, address or id (see list_hosts)";
+const APP: &str = "App name (see list_apps)";
 
 fn defs() -> Vec<ToolDef> {
     use Need::*;
@@ -115,6 +121,19 @@ fn defs() -> Vec<ToolDef> {
         ToolDef { name: "app_start_tunnel", desc: "Start a saved port-forwarding rule in the app.", props: json!({"forward": s("Rule name or id")}), required: &["forward"], need: App },
         ToolDef { name: "app_stop_tunnel", desc: "Stop a running tunnel.", props: json!({"forward": s("Rule name or id")}), required: &["forward"], need: App },
         ToolDef { name: "app_open_file_browser", desc: "Open the SFTP file browser tab for a host so the user can see the files.", props: json!({"host": s(HOST)}), required: &["host"], need: App },
+        // ---- deploy ----
+        ToolDef { name: "deploy_app", desc: "Deploy a project folder from this computer to a server and keep it running. Detects Node.js (pm2), Python (pm2 + venv), static sites (Caddy) and Docker/Compose. Each deploy is a new release; if the app doesn't answer on its port it is rolled back automatically. Creates or updates the app by name, so later deploys only need the name. Use plan=true first to see what will happen. Long deploys continue in the background: follow them with job_status.", props: json!({"name": s("App name, e.g. my-api"), "host": s("Saved host to deploy to (needed the first time)"), "local_path": s("Project folder on this computer (needed the first time)"), "port": n("Port the app listens on; it gets $PORT (default 3000)"), "kind": s("auto (default), node, python, static or compose"), "install_command": s("Override, e.g. npm ci"), "build_command": s("Override, e.g. npm run build"), "start_command": s("Override, e.g. node dist/server.js (gets $PORT)"), "domain": s("Optional domain served over HTTPS by Caddy, e.g. api.example.com"), "remote_dir": s("Folder on the server (default ~/apps/<name>)"), "env": obj("Environment variables to set, e.g. {\"DATABASE_URL\": \"...\"}"), "plan": b("Only show the plan, change nothing"), "wait_secs": n("How long to wait for the result before returning a job_id (default 120)")}), required: &["name"], need: Deploy },
+        ToolDef { name: "job_status", desc: "Progress and log of a background job (deploy, rollback, prepare_server, expose_app).", props: json!({"job_id": s("From the tool that started it"), "lines": n("Log lines to show (default 60)")}), required: &["job_id"], need: Read },
+        ToolDef { name: "list_apps", desc: "Apps deployed with Burrow: host, kind, port, domain, current release and last deploy result.", props: json!({}), required: &[], need: Read },
+        ToolDef { name: "app_status", desc: "Live status of a deployed app: process state, memory, restarts, whether it answers on its port, releases on the server.", props: json!({"app": s(APP)}), required: &["app"], need: Read },
+        ToolDef { name: "app_logs", desc: "Recent output of a deployed app (pm2 or docker logs).", props: json!({"app": s(APP), "lines": n("How many lines (default 100)")}), required: &["app"], need: Read },
+        ToolDef { name: "app_restart", desc: "Restart a deployed app.", props: json!({"app": s(APP)}), required: &["app"], need: Deploy },
+        ToolDef { name: "app_rollback", desc: "Switch a deployed app back to an earlier release (default: the one before the current).", props: json!({"app": s(APP), "release": s("Release name from app_status (optional)")}), required: &["app"], need: Deploy },
+        ToolDef { name: "app_remove", desc: "Stop a deployed app and forget it. Files on the server are kept unless delete_files=true.", props: json!({"app": s(APP), "delete_files": b("Also delete the app folder on the server")}), required: &["app"], need: Deploy },
+        ToolDef { name: "set_app_env", desc: "Set or remove environment variables of an app and restart it so they apply. Values are stored in the vault and written to .env (chmod 600) on the server.", props: json!({"app": s(APP), "set": obj("Variables to add or change"), "unset": arr("Variable names to remove")}), required: &["app"], need: Deploy },
+        ToolDef { name: "expose_app", desc: "Make an app reachable from outside: serve it on a domain with automatic HTTPS (Caddy) and/or open its port in the ufw firewall.", props: json!({"app": s(APP), "domain": s("Domain whose DNS points at the server, e.g. app.example.com"), "open_port": b("Open the app's port in ufw")}), required: &["app"], need: Deploy },
+        ToolDef { name: "prepare_server", desc: "Check or install what deploys need on a Debian/Ubuntu server: node, pm2, caddy, docker. Needs root or passwordless sudo to install.", props: json!({"host": s(HOST), "components": arr("Any of node, pm2, caddy, docker (default node and pm2)"), "check_only": b("Only report what is installed")}), required: &["host"], need: Deploy },
+        ToolDef { name: "sync_folder", desc: "Upload a local folder to a server, sending only new or changed files and skipping .git, node_modules, .env and .gitignore entries. Optionally delete remote files that no longer exist locally.", props: json!({"host": s(HOST), "local_path": s("Folder on this computer"), "remote_path": s("Folder on the server, e.g. ~/site"), "delete": b("Delete remote files missing locally (default false)")}), required: &["host", "local_path", "remote_path"], need: FileWrite },
         ToolDef { name: "app_notify", desc: "Show a short message to the user in the app.", props: json!({"message": s("Message")}), required: &["message"], need: App },
     ]
 }
@@ -130,7 +149,7 @@ fn tools_json() -> Value {
             .into_iter()
             .map(|d| {
                 let read_only = d.need == Need::Read;
-                let destructive = matches!(d.name, "delete_host" | "delete_path" | "delete_key" | "delete_snippet" | "delete_port_forward" | "write_file" | "forget_known_host");
+                let destructive = matches!(d.name, "delete_host" | "delete_path" | "delete_key" | "delete_snippet" | "delete_port_forward" | "write_file" | "forget_known_host" | "app_remove" | "app_rollback");
                 json!({
                     "name": d.name,
                     "description": d.desc,
@@ -144,7 +163,7 @@ fn tools_json() -> Value {
 
 pub fn serve() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new() };
+    let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new() };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -230,7 +249,7 @@ fn clip(s: &str, max: usize) -> String {
 
 fn summarize(name: &str, a: &Value) -> String {
     let mut parts = vec![];
-    for k in ["host", "hosts", "command", "path", "from", "to", "remote_path", "local_path", "name", "snippet", "forward", "session_id", "text"] {
+    for k in ["app", "host", "hosts", "command", "path", "from", "to", "remote_path", "local_path", "name", "snippet", "forward", "session_id", "text", "domain", "job_id"] {
         if let Some(v) = a.get(k) {
             let t = match v {
                 Value::String(s) => s.clone(),
@@ -288,6 +307,7 @@ fn exec_text(r: &ssh::ExecResult) -> String {
 struct Mcp {
     conns: HashMap<String, Arc<SshHandle>>,
     sftps: HashMap<String, Arc<SftpConn>>,
+    jobs: HashMap<String, Arc<Job>>,
 }
 
 impl Mcp {
@@ -302,6 +322,7 @@ impl Mcp {
             Need::FileWrite => (a.allow_file_write, "changing files on servers"),
             Need::VaultEdit => (a.allow_vault_edit, "changing the vault"),
             Need::App => (a.allow_app_control, "controlling terminals in the app"),
+            Need::Deploy => (a.allow_deploy, "deploying and managing apps"),
         };
         if !ok {
             bail!("Not allowed: the user has disabled {what} for agents (Burrow → AI Agents).");
@@ -620,12 +641,199 @@ fn check_session_access(v: &Vault, a: &Value, call: &dyn Fn(&'static str, Value)
     }
 }
 
+/// Wait up to `secs` for a background job, then report where it is.
+async fn wait_job(job: &Arc<Job>, secs: u64) -> Value {
+    let start = std::time::Instant::now();
+    while !job.is_done() && start.elapsed() < Duration::from_secs(secs) {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    job.summary(60)
+}
+
+fn app_json(app: &AppDef, v: &Vault, secrets: bool) -> Value {
+    let env: Value = if secrets {
+        json!(app.env.iter().cloned().collect::<HashMap<_, _>>())
+    } else {
+        json!(app.env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>())
+    };
+    json!({
+        "name": app.name, "host": v.host_by_id(&app.host_id).map(|h| h.display_name()), "kind": if app.kind == AppKind::Auto { app.detected_kind.label() } else { app.kind.label() },
+        "port": app.port, "domain": app.domain, "local_path": app.local_path, "remote_dir": if app.remote_dir.is_empty() { format!("~/apps/{}", app.slug()) } else { app.remote_dir.clone() },
+        "start_command": app.start_command, "env": env, "current_release": app.current_release, "last_deploy": app.last_deploy, "last_status": app.last_status,
+    })
+}
+
+impl Mcp {
+    /// The app and its host, checking the user still lets agents use that host.
+    fn app_and_host(&self, v: &Vault, a: &Value) -> Result<(AppDef, Host)> {
+        let r = arg(a, "app")?;
+        let app = v.find_app(r).cloned().ok_or_else(|| {
+            let names: Vec<&str> = v.apps.iter().map(|a| a.name.as_str()).collect();
+            anyhow!("No app named “{r}”. Apps: {}", if names.is_empty() { "none yet (use deploy_app)".into() } else { names.join(", ") })
+        })?;
+        let host = self.host(v, &app.host_id)?;
+        Ok((app, host))
+    }
+
+    async fn call_deploy(&mut self, name: &str, a: &Value, v: &Vault) -> Result<Value> {
+        let secrets = v.settings.agent.allow_secrets;
+        let rt = tokio::runtime::Handle::current();
+        let wait = a["wait_secs"].as_u64().unwrap_or(120).min(1800);
+        match name {
+            "job_status" => {
+                let id = arg(a, "job_id")?;
+                let job = self.jobs.get(id).ok_or_else(|| anyhow!("No job {id} in this session"))?;
+                Ok(job.summary(a["lines"].as_u64().unwrap_or(60) as usize))
+            }
+            "list_apps" => Ok(json!(v.apps.iter().map(|app| app_json(app, v, secrets)).collect::<Vec<_>>())),
+            "deploy_app" => {
+                let nm = arg(a, "name")?;
+                let mut app = v.find_app(nm).cloned().unwrap_or_else(|| AppDef { name: nm.trim().to_string(), ..Default::default() });
+                if let Some(h) = opt(a, "host").filter(|s| !s.is_empty()) {
+                    app.host_id = self.host(v, &h)?.id;
+                }
+                if app.host_id.is_empty() {
+                    bail!("host is required the first time you deploy “{nm}”");
+                }
+                let host = self.host(v, &app.host_id)?;
+                if let Some(p) = opt(a, "local_path").filter(|s| !s.is_empty()) {
+                    app.local_path = p;
+                }
+                if app.local_path.is_empty() {
+                    bail!("local_path is required the first time you deploy “{nm}”");
+                }
+                guard_data_dir(std::path::Path::new(&app.local_path))?;
+                if let Some(x) = a["port"].as_u64() {
+                    app.port = x as u16;
+                }
+                if let Some(k) = opt(a, "kind") {
+                    app.kind = AppKind::parse(&k);
+                }
+                for (key, field) in [("install_command", &mut app.install_command), ("build_command", &mut app.build_command), ("start_command", &mut app.start_command), ("domain", &mut app.domain), ("remote_dir", &mut app.remote_dir)] {
+                    if let Some(x) = opt(a, key) {
+                        *field = x.trim().to_string();
+                    }
+                }
+                if let Some(env) = a["env"].as_object() {
+                    for (k, val) in env {
+                        let val = val.as_str().map(String::from).unwrap_or_else(|| val.to_string());
+                        match app.env.iter_mut().find(|(ek, _)| ek == k) {
+                            Some(e) => e.1 = val,
+                            None => app.env.push((k.clone(), val)),
+                        }
+                    }
+                }
+                if a["plan"].as_bool().unwrap_or(false) {
+                    let mut p = deploy::plan(&app)?;
+                    p["host"] = json!(host.display_name());
+                    p["note"] = json!("Nothing was changed. Call deploy_app again without plan to deploy.");
+                    return Ok(p);
+                }
+                let mut v2 = Vault::load();
+                match v2.apps.iter_mut().find(|x| x.id == app.id) {
+                    Some(x) => *x = app.clone(),
+                    None => v2.apps.push(app.clone()),
+                }
+                v2.save()?;
+                let job = deploy::spawn(&rt, &format!("Deploy {}", app.name), |job| deploy::deploy(job, host, v2, app));
+                self.jobs.insert(job.id.clone(), job.clone());
+                Ok(wait_job(&job, wait).await)
+            }
+            "app_status" => {
+                let (app, host) = self.app_and_host(v, a)?;
+                deploy::status(&host, v, &app).await
+            }
+            "app_logs" => {
+                let (app, host) = self.app_and_host(v, a)?;
+                Ok(Value::String(deploy::logs(&host, v, &app, a["lines"].as_u64().unwrap_or(100) as u32).await?))
+            }
+            "app_restart" => {
+                let (app, host) = self.app_and_host(v, a)?;
+                deploy::restart(&host, v, &app).await
+            }
+            "app_rollback" => {
+                let (app, host) = self.app_and_host(v, a)?;
+                let to = opt(a, "release");
+                let vc = v.clone();
+                let job = deploy::spawn(&rt, &format!("Roll back {}", app.name), |job| deploy::rollback(job, host, vc, app, to));
+                self.jobs.insert(job.id.clone(), job.clone());
+                Ok(wait_job(&job, wait).await)
+            }
+            "app_remove" => {
+                let (app, host) = self.app_and_host(v, a)?;
+                let r = deploy::remove(&host, v, &app, a["delete_files"].as_bool().unwrap_or(false)).await?;
+                let mut v2 = Vault::load();
+                v2.apps.retain(|x| x.id != app.id);
+                v2.save()?;
+                Ok(r)
+            }
+            "set_app_env" => {
+                let (mut app, host) = self.app_and_host(v, a)?;
+                if let Some(set) = a["set"].as_object() {
+                    for (k, val) in set {
+                        let val = val.as_str().map(String::from).unwrap_or_else(|| val.to_string());
+                        match app.env.iter_mut().find(|(ek, _)| ek == k) {
+                            Some(e) => e.1 = val,
+                            None => app.env.push((k.clone(), val)),
+                        }
+                    }
+                }
+                let unset = str_list(a, "unset");
+                app.env.retain(|(k, _)| !unset.contains(k));
+                let mut v2 = Vault::load();
+                if let Some(x) = v2.apps.iter_mut().find(|x| x.id == app.id) {
+                    x.env = app.env.clone();
+                }
+                v2.save()?;
+                let mut r = deploy::apply_env(&host, v, &app).await?;
+                r["variables"] = json!(app.env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
+                Ok(r)
+            }
+            "expose_app" => {
+                let (mut app, host) = self.app_and_host(v, a)?;
+                if let Some(d) = opt(a, "domain").filter(|d| !d.trim().is_empty()) {
+                    app.domain = d.trim().to_string();
+                    let mut v2 = Vault::load();
+                    if let Some(x) = v2.apps.iter_mut().find(|x| x.id == app.id) {
+                        x.domain = app.domain.clone();
+                    }
+                    v2.save()?;
+                }
+                let open_port = a["open_port"].as_bool().unwrap_or(false);
+                let vc = v.clone();
+                let job = deploy::spawn(&rt, &format!("Expose {}", app.name), |job| deploy::expose(job, host, vc, app, open_port));
+                self.jobs.insert(job.id.clone(), job.clone());
+                Ok(wait_job(&job, wait).await)
+            }
+            "prepare_server" => {
+                let host = self.host(v, arg(a, "host")?)?;
+                let comps = str_list(a, "components").into_iter().map(|c| c.to_lowercase()).collect();
+                let check_only = a["check_only"].as_bool().unwrap_or(false);
+                let vc = v.clone();
+                let job = deploy::spawn(&rt, &format!("Prepare {}", host.display_name()), |job| deploy::prepare_server(job, host, vc, comps, check_only));
+                self.jobs.insert(job.id.clone(), job.clone());
+                Ok(wait_job(&job, wait.max(if check_only { 30 } else { 300 })).await)
+            }
+            "sync_folder" => {
+                let host = self.host(v, arg(a, "host")?)?;
+                let local = std::path::PathBuf::from(arg(a, "local_path")?);
+                guard_data_dir(&local)?;
+                deploy::sync_folder(&host, v, &local, arg(a, "remote_path")?, a["delete"].as_bool().unwrap_or(false)).await
+            }
+            _ => Err(anyhow!("Unknown tool {name}")),
+        }
+    }
+}
+
 fn str_list(a: &Value, k: &str) -> Vec<String> {
     a[k].as_array().map(|x| x.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
 impl Mcp {
     async fn call_remote(&mut self, name: &str, a: &Value, v: &Vault) -> Result<Value> {
+        if matches!(name, "deploy_app" | "job_status" | "list_apps" | "app_status" | "app_logs" | "app_restart" | "app_rollback" | "app_remove" | "set_app_env" | "expose_app" | "prepare_server" | "sync_folder") {
+            return self.call_deploy(name, a, v).await;
+        }
         let q = ssh::shell_quote;
         match name {
             "test_connection" => {
