@@ -1,6 +1,6 @@
 ---
 name: burrow
-description: Work on the user's SSH servers through the Burrow MCP server. Use when the user asks to run commands on a server, check server health, read/edit/upload/download remote files, manage saved hosts, keys, snippets or tunnels, or work in a visible terminal tab in the Burrow app.
+description: Work on the user's SSH servers through the Burrow MCP server. Use when the user asks to run commands on a server, check server health, read/edit/upload/download remote files, deploy a project to a server (Node, Python, static, Docker), manage deployed apps, manage saved hosts, keys, snippets or tunnels, or work in a visible terminal tab in the Burrow app.
 ---
 
 # Burrow
@@ -28,6 +28,8 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 | Saved commands | `list_snippets`, `run_snippet`, `save_snippet` |
 | Passwordless login | `generate_key`, then `install_key_on_host` |
 | Tunnels | `save_port_forward`, then `app_start_tunnel` |
+| Deploy a project | `deploy_app` (see below) |
+| Upload a folder, only changes | `sync_folder` |
 
 `app_*` tools need the Burrow window open. Check with `app_status`; if it is closed, use the non-app tools or ask the user to open it.
 
@@ -37,11 +39,22 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 - `app_run_in_terminal` types a line and waits until output goes quiet. For long jobs raise `timeout_secs`, and if it returns `finished: false`, poll with `app_read_terminal`.
 - For prompts, pagers and editors use `app_send_input` with `keys` (`enter`, `ctrl-c`, `q`, `escape`, arrows). Always leave programs like `less`, `top` or `vim` before moving on.
 
+## Deploying apps
+
+1. `deploy_app` with `name`, `host`, `local_path`, `port` and `plan: true` first. Show the user the plan (detected type, install, build and start commands).
+2. If it reports missing tools on the server, run `prepare_server` (needs root or passwordless sudo; Debian and Ubuntu only). Ask the user first, it installs packages.
+3. `deploy_app` again without `plan`. It packs the folder (skipping .git, node_modules, .env and .gitignore entries), creates a new release, installs, builds, starts it (pm2, Caddy or docker compose) and checks the port answers. A failed deploy rolls back by itself; read the returned log.
+4. If it returns `done: false`, follow it with `job_status`.
+5. Later deploys only need `name`. Use `app_status`, `app_logs`, `app_restart` and `app_rollback` to manage it, and `set_app_env` for environment variables (never put secrets in the project files).
+6. To make it public, set `domain` (its DNS must point at the server) and call `expose_app`; Caddy gets the HTTPS certificate. Without a domain, `expose_app` with `open_port` opens the port in ufw.
+
+The app must listen on the port from `$PORT`. Ask before `app_remove` with `delete_files`.
+
 ## Rules
 
 - Permissions are set by the user on the app's AI Agents page. If a tool returns "Not allowed" or "blocked", stop and tell the user which permission is needed. Never try to work around it with another tool.
 - Hosts with agent access turned off are off limits, including terminal tabs the user opened on them.
-- Ask before anything destructive or hard to undo: `delete_path`, `delete_host`, `delete_key`, overwriting files with `write_file`, restarting services, package upgrades, `rm`, `reboot`, firewall changes.
+- Ask before anything destructive or hard to undo: `delete_path`, `delete_host`, `delete_key`, `app_remove`, `prepare_server`, overwriting files with `write_file`, restarting services, package upgrades, `rm`, `reboot`, firewall changes.
 - Prefer read-only checks first (`server_overview`, `read_file`, `systemctl status`) and show the user what you found before changing things.
 - Passwords and private keys are hidden unless the user allows secrets. Do not ask the user to paste passwords into chat; suggest a key (`generate_key` + `install_key_on_host`) instead.
 - Use `app_notify` sparingly, for a short heads-up when a long task finishes.
@@ -51,4 +64,5 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 
 - "Is disk filling up on production?" `run_command_on_many` with `group: "Production"`, `command: "df -h -x tmpfs -x devtmpfs"`, then summarize per host.
 - "Tail nginx errors on web" `run_command` with `command: "tail -n 100 /var/log/nginx/error.log"`.
+- "Deploy this project to my VPS on port 3000" `deploy_app` with `plan: true`, show the plan, then deploy and report the URL.
 - "Open a shell on staging and update it" `app_open_terminal`, then `app_run_in_terminal` with `sudo apt update`, show the result, and ask before `apt upgrade`.
