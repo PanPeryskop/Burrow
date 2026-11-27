@@ -22,6 +22,10 @@ pub struct SeenKey {
 pub struct ClientHandler {
     expected: Option<String>,
     seen: Arc<Mutex<Option<SeenKey>>>,
+    /// The jump host session this connection is tunnelled through. The handler
+    /// lives exactly as long as this session, so the jump connection stays open
+    /// while needed and closes with it.
+    _jump: Option<Handle<ClientHandler>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -151,6 +155,17 @@ where
 }
 
 pub async fn connect(host: &Host, vault: &Vault) -> Result<Conn> {
+    connect_via(host, vault, 0).await
+}
+
+type ConnFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Conn>> + Send + 'a>>;
+
+/// Connect, going through the host's jump host first when it has one (ProxyJump).
+fn connect_via<'a>(host: &'a Host, vault: &'a Vault, depth: u8) -> ConnFuture<'a> {
+    Box::pin(connect_inner(host, vault, depth))
+}
+
+async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     if host.address.trim().is_empty() {
         bail!("This host has no address yet");
     }
@@ -162,11 +177,26 @@ pub async fn connect(host: &Host, vault: &Vault) -> Result<Conn> {
         .iter()
         .find(|k| k.host.eq_ignore_ascii_case(address) && k.port == host.port)
         .map(|k| k.fingerprint.clone());
-    let seen = Arc::new(Mutex::new(None));
-    let handler = ClientHandler {
-        expected: expected.clone(),
-        seen: seen.clone(),
+    let jump = if host.jump_host.trim().is_empty() {
+        None
+    } else {
+        if depth >= 3 {
+            bail!("Too many jump hosts in a row (3 at most)");
+        }
+        let j = vault
+            .host_by_id(&host.jump_host)
+            .or_else(|| vault.find_host(&host.jump_host))
+            .cloned()
+            .ok_or_else(|| anyhow!("The jump host set for {} no longer exists", host.display_name()))?;
+        if j.id == host.id {
+            bail!("A host can't use itself as its jump host");
+        }
+        let c = connect_via(&j, vault, depth + 1)
+            .await
+            .map_err(|e| anyhow!("Jump host {}: {e}", j.display_name()))?;
+        Some(c.handle)
     };
+    let seen = Arc::new(Mutex::new(None));
     let config = client::Config {
         inactivity_timeout: None,
         keepalive_interval: if host.keepalive_secs > 0 {
@@ -178,15 +208,27 @@ pub async fn connect(host: &Host, vault: &Vault) -> Result<Conn> {
         ..Default::default()
     };
     let addr = (address.to_string(), host.port);
-    let res = tokio::time::timeout(Duration::from_secs(15), async {
-        // russh's own `connect` leaves Nagle's algorithm on, which holds back each
-        // keystroke until the previous packet is ACKed (tens to hundreds of ms of
-        // typing lag). Interactive SSH needs TCP_NODELAY, as OpenSSH sets it.
-        let sock = tokio::net::TcpStream::connect(addr)
-            .await
-            .map_err(russh::Error::from)?;
-        let _ = sock.set_nodelay(true);
-        client::connect_stream(Arc::new(config), sock, handler).await
+    let (expected2, seen2) = (expected.clone(), seen.clone());
+    let res = tokio::time::timeout(Duration::from_secs(15), async move {
+        match jump {
+            Some(jump) => {
+                // Tunnel to the target through the jump host (like ssh -J).
+                let ch = jump
+                    .channel_open_direct_tcpip(addr.0.clone(), addr.1 as u32, "127.0.0.1", 0)
+                    .await?;
+                let handler = ClientHandler { expected: expected2, seen: seen2, _jump: Some(jump) };
+                client::connect_stream(Arc::new(config), ch.into_stream(), handler).await
+            }
+            None => {
+                // russh's own `connect` leaves Nagle's algorithm on, which holds back
+                // each keystroke until the previous packet is ACKed (tens to hundreds
+                // of ms of typing lag). Interactive SSH needs TCP_NODELAY, as OpenSSH sets.
+                let sock = tokio::net::TcpStream::connect(addr).await.map_err(russh::Error::from)?;
+                let _ = sock.set_nodelay(true);
+                let handler = ClientHandler { expected: expected2, seen: seen2, _jump: None };
+                client::connect_stream(Arc::new(config), sock, handler).await
+            }
+        }
     })
     .await;
     let seen_key = seen.lock().unwrap().clone();

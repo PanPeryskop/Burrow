@@ -37,6 +37,8 @@ pub struct Host {
     /// Whether AI agents (MCP) may use this host.
     pub agent_access: bool,
     pub keepalive_secs: u32,
+    /// Saved host to tunnel through (ProxyJump), by id. Empty: connect directly.
+    pub jump_host: String,
     pub last_connected: String,
     pub connect_count: u32,
 }
@@ -60,6 +62,7 @@ impl Default for Host {
             favorite: false,
             agent_access: true,
             keepalive_secs: 30,
+            jump_host: String::new(),
             last_connected: String::new(),
             connect_count: 0,
         }
@@ -272,6 +275,7 @@ pub struct AgentSettings {
     pub allow_vault_edit: bool,
     pub allow_secrets: bool,
     pub allow_app_control: bool,
+    pub allow_deploy: bool,
 }
 
 impl Default for AgentSettings {
@@ -283,6 +287,7 @@ impl Default for AgentSettings {
             allow_vault_edit: true,
             allow_secrets: false,
             allow_app_control: true,
+            allow_deploy: true,
         }
     }
 }
@@ -296,6 +301,7 @@ pub struct Settings {
     pub scrollback: usize,
     pub confirm_close: bool,
     pub copy_on_select: bool,
+    pub check_updates: bool,
     pub agent: AgentSettings,
 }
 
@@ -308,6 +314,7 @@ impl Default for Settings {
             scrollback: 5000,
             confirm_close: true,
             copy_on_select: false,
+            check_updates: true,
             agent: AgentSettings::default(),
         }
     }
@@ -322,11 +329,103 @@ pub struct Vault {
     pub forwards: Vec<PortForward>,
     pub known_hosts: Vec<KnownHost>,
     pub history: Vec<HistoryEntry>,
+    pub apps: Vec<AppDef>,
     pub settings: Settings,
 }
 
 /// Worked out once: this used to call `create_dir_all` every time, and it runs
 /// from per-frame code (vault mtime checks, log reads).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum AppKind {
+    /// Detect from the project files on deploy.
+    #[default]
+    Auto,
+    Node,
+    Python,
+    Static,
+    Compose,
+}
+
+impl AppKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AppKind::Auto => "Detect automatically",
+            AppKind::Node => "Node.js",
+            AppKind::Python => "Python",
+            AppKind::Static => "Static site",
+            AppKind::Compose => "Docker Compose",
+        }
+    }
+    pub fn parse(s: &str) -> AppKind {
+        match s.trim().to_lowercase().as_str() {
+            "node" | "nodejs" | "node.js" | "js" => AppKind::Node,
+            "python" | "py" => AppKind::Python,
+            "static" | "html" | "site" => AppKind::Static,
+            "compose" | "docker" | "docker-compose" => AppKind::Compose,
+            _ => AppKind::Auto,
+        }
+    }
+}
+
+/// An app deployed to a server with `deploy_app` (or the Apps page).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppDef {
+    pub id: String,
+    pub name: String,
+    pub host_id: String,
+    pub kind: AppKind,
+    /// Project folder on this computer.
+    pub local_path: String,
+    /// Folder on the server; empty means ~/apps/<name>.
+    pub remote_dir: String,
+    pub port: u16,
+    pub install_command: String,
+    pub build_command: String,
+    pub start_command: String,
+    pub domain: String,
+    pub env: Vec<(String, String)>,
+    pub keep_releases: u32,
+    /// What the last deploy actually used (resolved from Auto).
+    pub detected_kind: AppKind,
+    pub current_release: String,
+    pub last_deploy: String,
+    pub last_status: String,
+}
+
+impl Default for AppDef {
+    fn default() -> Self {
+        AppDef {
+            id: new_id(),
+            name: String::new(),
+            host_id: String::new(),
+            kind: AppKind::Auto,
+            local_path: String::new(),
+            remote_dir: String::new(),
+            port: 3000,
+            install_command: String::new(),
+            build_command: String::new(),
+            start_command: String::new(),
+            domain: String::new(),
+            env: vec![],
+            keep_releases: 5,
+            detected_kind: AppKind::Auto,
+            current_release: String::new(),
+            last_deploy: String::new(),
+            last_status: String::new(),
+        }
+    }
+}
+
+impl AppDef {
+    /// A name safe for folders, pm2 and Docker: lowercase letters, digits, dashes.
+    pub fn slug(&self) -> String {
+        let s: String = self.name.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let s = s.trim_matches('-').to_string();
+        if s.is_empty() { "app".into() } else { s }
+    }
+}
+
 pub fn data_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
@@ -373,7 +472,7 @@ impl Vault {
     pub fn load() -> Vault {
         let p = vault_path();
         match std::fs::read_to_string(&p) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+            Ok(s) => crate::secure::open(&s).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())).unwrap_or_else(|e| {
                 // Keep a copy of a damaged file instead of silently losing it.
                 let _ = std::fs::copy(&p, p.with_extension("damaged.json"));
                 eprintln!("vault unreadable ({e}), starting fresh");
@@ -406,7 +505,8 @@ impl Vault {
     pub fn save(&self) -> Result<()> {
         let p = vault_path();
         let tmp = p.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::write(&tmp, crate::secure::seal(&serde_json::to_string_pretty(self)?)?)?;
+        crate::secure::restrict_permissions(&tmp);
         std::fs::rename(&tmp, &p).context("saving vault")?;
         Ok(())
     }
@@ -440,6 +540,11 @@ impl Vault {
             .iter()
             .find(|k| k.id == r)
             .or_else(|| self.keys.iter().find(|k| k.name.to_lowercase() == rl))
+    }
+
+    pub fn find_app(&self, r: &str) -> Option<&AppDef> {
+        let rl = r.trim().to_lowercase();
+        self.apps.iter().find(|a| a.id == r).or_else(|| self.apps.iter().find(|a| a.name.to_lowercase() == rl || a.slug() == rl))
     }
 
     pub fn find_forward(&self, r: &str) -> Option<&PortForward> {
