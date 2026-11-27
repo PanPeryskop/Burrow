@@ -19,13 +19,16 @@ pub enum Page {
     KnownHosts,
     Logs,
     Agents,
+    Apps,
+    Monitor,
     Settings,
 }
 
 pub enum Tab {
     Vault,
     Files(Box<FilesTab>),
-    Term { sess: u64, view: TermView, was_connected: bool },
+    /// `split`: a second session on the same server shown side by side.
+    Term { sess: u64, view: TermView, was_connected: bool, split: Option<(u64, TermView)> },
 }
 
 pub struct HostEditor {
@@ -68,6 +71,7 @@ pub struct App {
     next_files_id: u64,
     pub pages: crate::pages::PageState,
     drag_icon: Vec<u8>,
+    pub updater: crate::update::Updater,
 }
 
 impl App {
@@ -88,6 +92,10 @@ impl App {
             scrollback: std::sync::atomic::AtomicUsize::new(vault.settings.scrollback),
             bridge_port: Default::default(),
         });
+        let updater = crate::update::Updater::default();
+        if vault.settings.check_updates {
+            updater.check(&cc.egui_ctx);
+        }
         crate::shared::start_bridge(shared.clone());
         for f in vault.forwards.iter().filter(|f| f.auto_start) {
             let _ = shared.start_forward(f.clone(), vault.clone(), false);
@@ -118,6 +126,7 @@ impl App {
             agent_log_len: agent_log_len(),
             agent_log_seen: agent_log_len(),
             bell_entries: vec![],
+            updater,
         }
     }
 
@@ -137,7 +146,7 @@ impl App {
 
     pub fn connect_with(&mut self, host: &Host, initial: Option<String>) {
         let s = self.shared.open_session(host.clone(), self.vault.clone(), false, initial);
-        self.tabs.push(Tab::Term { sess: s.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false });
+        self.tabs.push(Tab::Term { sess: s.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false, split: None });
         self.active = self.tabs.len() - 1;
     }
 
@@ -155,8 +164,11 @@ impl App {
         if i == 0 || i >= self.tabs.len() {
             return;
         }
-        if let Tab::Term { sess, .. } = &self.tabs[i] {
+        if let Tab::Term { sess, split, .. } = &self.tabs[i] {
             self.shared.close_session(*sess);
+            if let Some((s2, _)) = split {
+                self.shared.close_session(*s2);
+            }
         }
         self.tabs.remove(i);
         if self.active >= i && self.active > 0 {
@@ -255,8 +267,17 @@ impl App {
     fn sync_tabs(&mut self) {
         let ids: Vec<u64> = self.shared.sessions.lock().unwrap().iter().map(|s| s.id).collect();
         for id in &ids {
-            if !self.tabs.iter().any(|t| matches!(t, Tab::Term { sess, .. } if sess == id)) {
-                self.tabs.push(Tab::Term { sess: *id, view: TermView::default(), was_connected: false });
+            let shown = self.tabs.iter().any(|t| matches!(t, Tab::Term { sess, split, .. } if sess == id || split.as_ref().map(|x| x.0) == Some(*id)));
+            if !shown {
+                self.tabs.push(Tab::Term { sess: *id, view: TermView::default(), was_connected: false, split: None });
+            }
+        }
+        // split panes whose session was closed elsewhere
+        for t in self.tabs.iter_mut() {
+            if let Tab::Term { split, .. } = t {
+                if split.as_ref().is_some_and(|(s2, _)| !ids.contains(s2)) {
+                    *split = None;
+                }
             }
         }
         // tabs whose session was closed by an agent
@@ -350,6 +371,23 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
+                {
+                    use crate::update::State;
+                    match self.updater.get() {
+                        State::Available { version, .. } => {
+                            if ui.add(kit::primary_button(&format!("\u{E030}  Update to {version}"))).on_hover_text("Download and install the new version; Burrow restarts by itself").clicked() {
+                                self.updater.install(ui.ctx());
+                            }
+                        }
+                        State::Downloading { percent, .. } => {
+                            ui.label(RichText::new(format!("Updating {percent}%")).size(12.5).color(pal::ACCENT));
+                        }
+                        State::Installing => {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        _ => {}
+                    }
+                }
                 let bell = kit::ghost(ui, egui::Button::new(RichText::new("\u{E0CE}").size(15.0)).frame(false)).on_hover_text("Agent activity");
                 let bell_popup = egui::Id::new("agent-activity-popup");
                 if self.agent_log_len > self.agent_log_seen {
@@ -394,6 +432,13 @@ impl App {
                         .on_hover_text("Show or hide the side panel (snippets, info, themes)");
                     if b.clicked() {
                         self.side_panel = !self.side_panel;
+                    }
+                    let split_on = matches!(self.tabs.get(self.active), Some(Tab::Term { split: Some(_), .. }));
+                    let sb = kit::ghost(ui, egui::Button::new(RichText::new("\u{E870}").size(15.0)).frame(false).selected(split_on))
+                        .on_hover_text("Split: open a second terminal to the same server side by side (Ctrl+Shift+D)");
+                    if sb.clicked() {
+                        let a = self.active;
+                        self.toggle_split(a);
                     }
                 }
                 if kit::ghost(ui, egui::Button::new(RichText::new("\u{E30C}  Search   Ctrl+K").size(12.0).color(pal::MUTED)).frame(false)).on_hover_text("Search everything").clicked() {
@@ -492,22 +537,44 @@ impl App {
         let theme_idx = self.vault.settings.term_theme.min(self.themes.len() - 1);
         let font = self.vault.settings.font_size;
         let cos = self.vault.settings.copy_on_select;
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(term_rect));
-        let Tab::Term { view, .. } = &mut self.tabs[idx] else { return };
-        let out = term::show(&mut child, &s, view, &self.themes[theme_idx], font, cos);
-        if let Some(t) = out.copied {
-            ui.ctx().copy_text(t);
-            self.toast("Copied", true);
+        let split_sess = match &self.tabs[idx] {
+            Tab::Term { split: Some((id, _)), .. } => self.shared.session(*id),
+            _ => None,
+        };
+        let (left, right) = if split_sess.is_some() {
+            let mid = term_rect.center().x;
+            ui.painter().vline(mid, term_rect.y_range(), (2.0_f32, pal::LINE));
+            (Rect::from_min_max(term_rect.min, Pos2::new(mid - 1.0, term_rect.max.y)), Rect::from_min_max(Pos2::new(mid + 1.0, term_rect.min.y), term_rect.max))
+        } else {
+            (term_rect, Rect::NOTHING)
+        };
+        let mut outs = vec![];
+        {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left));
+            let Tab::Term { view, .. } = &mut self.tabs[idx] else { return };
+            outs.push((s.clone(), term::show(&mut child, &s, view, &self.themes[theme_idx], font, cos)));
         }
-        if !out.input.is_empty() {
-            if self.broadcast {
-                for other in self.shared.sessions.lock().unwrap().iter() {
-                    if other.state() == SessState::Connected {
-                        other.send(out.input.clone());
+        if let Some(s2) = split_sess {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right));
+            if let Tab::Term { split: Some((_, view2)), .. } = &mut self.tabs[idx] {
+                outs.push((s2.clone(), term::show(&mut child, &s2, view2, &self.themes[theme_idx], font, cos)));
+            }
+        }
+        for (target, out) in outs {
+            if let Some(t) = out.copied {
+                ui.ctx().copy_text(t);
+                self.toast("Copied", true);
+            }
+            if !out.input.is_empty() {
+                if self.broadcast {
+                    for other in self.shared.sessions.lock().unwrap().iter() {
+                        if other.state() == SessState::Connected {
+                            other.send(out.input.clone());
+                        }
                     }
+                } else {
+                    target.send(out.input);
                 }
-            } else {
-                s.send(out.input);
             }
         }
         // files dropped on a terminal: offer to upload through SFTP
@@ -519,6 +586,25 @@ impl App {
         }
     }
 
+    /// Open or close the second pane of a terminal tab.
+    pub fn toggle_split(&mut self, idx: usize) {
+        let Some(Tab::Term { sess, split, .. }) = self.tabs.get(idx) else { return };
+        if let Some((s2, _)) = split {
+            let s2 = *s2;
+            self.shared.close_session(s2);
+            if let Some(Tab::Term { split, .. }) = self.tabs.get_mut(idx) {
+                *split = None;
+            }
+            return;
+        }
+        let Some(s) = self.shared.session(*sess) else { return };
+        let host = self.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
+        let ns = self.shared.open_session(host, self.vault.clone(), false, None);
+        if let Some(Tab::Term { split, .. }) = self.tabs.get_mut(idx) {
+            *split = Some((ns.id, TermView { focus_next: true, ..Default::default() }));
+        }
+    }
+
     pub fn reconnect(&mut self, idx: usize) {
         let Tab::Term { sess, .. } = &self.tabs[idx] else { return };
         let old = *sess;
@@ -526,7 +612,7 @@ impl App {
         let host = self.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
         self.shared.close_session(old);
         let ns = self.shared.open_session(host, self.vault.clone(), false, None);
-        self.tabs[idx] = Tab::Term { sess: ns.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false };
+        self.tabs[idx] = Tab::Term { sess: ns.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false, split: None };
     }
 
     pub fn edit_host(&mut self, id: &str) {
@@ -569,6 +655,8 @@ impl App {
             ("Snippets", Page::Snippets),
             ("Known hosts", Page::KnownHosts),
             ("Logs", Page::Logs),
+            ("Apps", Page::Apps),
+            ("Monitor", Page::Monitor),
             ("AI agents (MCP)", Page::Agents),
             ("Settings", Page::Settings),
         ] {
@@ -702,6 +790,11 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        let split_key = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::D));
+        if split_key {
+            let a = self.active;
+            self.toggle_split(a);
+        }
         let (k, w, tab, shift_tab, n) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::K),

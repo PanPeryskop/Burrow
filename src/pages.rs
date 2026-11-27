@@ -28,6 +28,8 @@ pub struct PageState {
     pub side_snip_filter: String,
     pub settings_saved_at: Option<Instant>,
     pub mcp: Arc<Mutex<McpUi>>,
+    pub apps: crate::apps_page::AppsState,
+    pub monitor: crate::apps_page::MonitorState,
 }
 
 /// One-click MCP setup state, filled in by a background thread.
@@ -153,6 +155,8 @@ pub fn vault(app: &mut App, ui: &mut egui::Ui) {
             Page::Snippets => snippets_page(app, ui),
             Page::KnownHosts => known_hosts_page(app, ui),
             Page::Logs => logs_page(app, ui),
+            Page::Apps => crate::apps_page::apps_page(app, ui),
+            Page::Monitor => crate::apps_page::monitor_page(app, ui),
             Page::Agents => agents_page(app, ui),
             Page::Settings => settings_page(app, ui),
         }
@@ -162,6 +166,8 @@ pub fn vault(app: &mut App, ui: &mut egui::Ui) {
 fn sidebar(app: &mut App, ui: &mut egui::Ui) {
     let items = [
         ("\u{E560}", "Hosts", Page::Hosts),
+        ("\u{E3FE}", "Apps", Page::Apps),
+        ("\u{E154}", "Monitor", Page::Monitor),
         ("\u{E2D6}", "Keychain", Page::Keychain),
         ("\u{E0A0}", "Port Forwarding", Page::Forwarding),
         ("\u{E860}", "Snippets", Page::Snippets),
@@ -538,6 +544,7 @@ fn host_editor(app: &mut App, ui: &mut egui::Ui) {
     let keys: Vec<(String, String)> = app.vault.keys.iter().map(|k| (k.id.clone(), k.name.clone())).collect();
     let snippets: Vec<String> = app.vault.snippets.iter().map(|s| s.name.clone()).collect();
     let groups = app.vault.groups();
+    let all_hosts: Vec<(String, String)> = app.vault.hosts.iter().map(|h| (h.id.clone(), h.display_name())).collect();
     let Some(ed) = app.editor.as_mut() else { return };
     let mut save = false;
     let mut close = false;
@@ -652,6 +659,18 @@ fn host_editor(app: &mut App, ui: &mut egui::Ui) {
                     ui.label(RichText::new("Generate or import keys under Keychain").color(pal::MUTED));
                 }
             });
+            let others: Vec<&(String, String)> = all_hosts.iter().filter(|(id, _)| *id != h.id).collect();
+            if !others.is_empty() {
+                let cur = others.iter().find(|(id, _)| *id == h.jump_host).map(|(_, n)| format!("\u{E0A0}  Through {n}")).unwrap_or_else(|| "\u{E0A0}  Direct connection".into());
+                egui::ComboBox::from_id_salt("jump").width(ui.available_width()).selected_text(RichText::new(cur).color(pal::TEXT)).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut h.jump_host, String::new(), "Direct connection");
+                    for (id, n) in &others {
+                        ui.selectable_value(&mut h.jump_host, id.clone(), format!("Through {n}"));
+                    }
+                })
+                .response
+                .on_hover_text("Reach this server through another saved server (a jump host, like ssh -J)");
+            }
             ui.add_space(4.0);
             ui.separator();
             toggle_row(ui, "\u{E40C}", "Also try my SSH agent", &mut h.use_agent);
@@ -1223,6 +1242,7 @@ fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                 changed |= ui.checkbox(&mut a.allow_file_write, "Change files (upload, write, delete, rename, zip)").changed();
                 changed |= ui.checkbox(&mut a.allow_vault_edit, "Add or change hosts, snippets, keys and tunnels").changed();
                 changed |= ui.checkbox(&mut a.allow_app_control, "Open and type into terminals in this window").changed();
+                changed |= ui.checkbox(&mut a.allow_deploy, "Deploy and manage apps on servers").changed();
                 changed |= ui.checkbox(&mut a.allow_secrets, "See and set passwords / private keys (not recommended)").changed();
             });
             if changed {
@@ -1381,6 +1401,45 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                             Err(e) => app.toast(e.to_string(), false),
                         }
                     }
+                }
+            });
+        });
+        ui.add_space(10.0);
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            kit::heading(ui, "Updates");
+            ui.label(RichText::new(format!("You have Burrow {}.", env!("CARGO_PKG_VERSION"))).size(12.5).color(pal::MUTED));
+            if ui.checkbox(&mut app.vault.settings.check_updates, "Check for updates when Burrow starts").changed() {
+                app.dirty = true;
+            }
+            ui.horizontal(|ui| {
+                use crate::update::State;
+                let st = app.updater.get();
+                if ui.add_enabled(!matches!(st, State::Checking | State::Downloading { .. } | State::Installing), egui::Button::new("Check now")).clicked() {
+                    app.updater.check(ui.ctx());
+                }
+                match st {
+                    State::Checking => {
+                        ui.spinner();
+                    }
+                    State::UpToDate => {
+                        ui.label(RichText::new("\u{E182}  You're up to date").color(pal::OK));
+                    }
+                    State::Available { version, .. } => {
+                        if ui.add(kit::primary_button(&format!("Install {version}"))).clicked() {
+                            app.updater.install(ui.ctx());
+                        }
+                    }
+                    State::Downloading { percent, .. } => {
+                        ui.label(RichText::new(format!("Downloading {percent}%")).color(pal::ACCENT));
+                    }
+                    State::Installing => {
+                        ui.label(RichText::new("Installing, Burrow will restart").color(pal::ACCENT));
+                    }
+                    State::Error(e) => {
+                        ui.label(RichText::new(e).size(12.5).color(pal::DANGER));
+                    }
+                    State::Idle => {}
                 }
             });
         });

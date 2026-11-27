@@ -1,15 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod apps_page;
+mod deploy;
 mod files;
 mod integrations;
 mod mcp;
 mod model;
 mod pages;
+mod secure;
 mod shared;
 mod ssh;
 mod term;
 mod ui;
+mod update;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

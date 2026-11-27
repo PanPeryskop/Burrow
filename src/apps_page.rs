@@ -1,0 +1,555 @@
+//! The Apps page (deploy projects, watch and manage them) and the Monitor page
+//! (CPU, memory and disk of every saved server).
+
+use crate::app::App;
+use crate::deploy::{self, Job};
+use crate::model::{AppDef, AppKind, Host};
+use crate::ssh::{self, SshHandle};
+use crate::ui::{self as kit, pal};
+use egui::{Color32, RichText, Vec2};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct AppsState {
+    edit: Option<AppEdit>,
+    /// Latest job per app id (deploy, status, logs...).
+    jobs: HashMap<String, Arc<Job>>,
+    /// Whose job log is expanded.
+    open_log: Option<String>,
+    confirm_remove: Option<(String, bool)>,
+    plan: Option<Result<serde_json::Value, String>>,
+}
+
+struct AppEdit {
+    app: AppDef,
+    is_new: bool,
+    env_text: String,
+}
+
+fn env_to_text(env: &[(String, String)]) -> String {
+    env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n")
+}
+
+fn text_to_env(t: &str) -> Vec<(String, String)> {
+    t.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+fn kind_icon(k: AppKind) -> &'static str {
+    match k {
+        AppKind::Node => "\u{E1BC}",
+        AppKind::Python => "\u{EAE8}",
+        AppKind::Static => "\u{E288}",
+        AppKind::Compose => "\u{E390}",
+        AppKind::Auto => "\u{E398}",
+    }
+}
+
+pub fn apps_page(app: &mut App, ui: &mut egui::Ui) {
+    let rt = app.shared.rt.clone();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.label(RichText::new("Apps").size(20.0).color(pal::TEXT));
+        ui.label(RichText::new("Deploy a project folder from this computer to a server. Burrow keeps it running, keeps old releases and rolls back a deploy that doesn't start.").color(pal::MUTED));
+        ui.add_space(10.0);
+        if app.pages.apps.edit.is_none() && ui.add(kit::primary_button("+ New app")).clicked() {
+            app.pages.apps.edit = Some(AppEdit { app: AppDef { host_id: app.vault.hosts.first().map(|h| h.id.clone()).unwrap_or_default(), ..Default::default() }, is_new: true, env_text: String::new() });
+            app.pages.apps.plan = None;
+        }
+        ui.add_space(10.0);
+        if app.pages.apps.edit.is_some() {
+            editor(app, ui, &rt);
+            ui.add_space(12.0);
+        }
+        if app.vault.apps.is_empty() && app.pages.apps.edit.is_none() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                kit::big_icon(ui, "\u{E398}");
+                ui.add_space(8.0);
+                ui.label(RichText::new("No apps yet").size(17.0).strong().color(pal::TEXT));
+                ui.label(RichText::new("Add one here, or ask your AI assistant to deploy a project: it uses the same tools.").color(pal::MUTED));
+            });
+        }
+        let apps = app.vault.apps.clone();
+        for a in &apps {
+            app_card(app, ui, a, &rt);
+            ui.add_space(10.0);
+        }
+    });
+    confirm_remove(app, ui, &rt);
+}
+
+fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
+    let hosts: Vec<(String, String)> = app.vault.hosts.iter().map(|h| (h.id.clone(), h.display_name())).collect();
+    let mut save = false;
+    let mut deploy_after = false;
+    let mut cancel = false;
+    let mut show_plan = false;
+    let Some(ed) = app.pages.apps.edit.as_mut() else { return };
+    kit::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        kit::heading(ui, if ed.is_new { "New app" } else { "Edit app" });
+        ui.add_space(6.0);
+        egui::Grid::new("app-form").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut ed.app.name).hint_text("my-api").desired_width(320.0));
+            ui.end_row();
+            ui.label("Server");
+            let cur = hosts.iter().find(|(id, _)| *id == ed.app.host_id).map(|(_, n)| n.clone()).unwrap_or_else(|| "Pick a server".into());
+            egui::ComboBox::from_id_salt("app-host").width(320.0).selected_text(cur).show_ui(ui, |ui| {
+                for (id, n) in &hosts {
+                    ui.selectable_value(&mut ed.app.host_id, id.clone(), n);
+                }
+            });
+            ui.end_row();
+            ui.label("Project folder");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut ed.app.local_path).hint_text("C:\\code\\my-api").desired_width(240.0));
+                if ui.button("Browse...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        ed.app.local_path = p.to_string_lossy().to_string();
+                        if ed.app.name.trim().is_empty() {
+                            ed.app.name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        }
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("Type");
+            egui::ComboBox::from_id_salt("app-kind").width(320.0).selected_text(ed.app.kind.label()).show_ui(ui, |ui| {
+                for k in [AppKind::Auto, AppKind::Node, AppKind::Python, AppKind::Static, AppKind::Compose] {
+                    ui.selectable_value(&mut ed.app.kind, k, k.label());
+                }
+            });
+            ui.end_row();
+            ui.label("Port");
+            ui.add(egui::DragValue::new(&mut ed.app.port).range(1..=65535));
+            ui.end_row();
+            ui.label("Domain");
+            ui.add(egui::TextEdit::singleline(&mut ed.app.domain).hint_text("optional: app.example.com").desired_width(320.0));
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("Environment variables, one KEY=value per line").size(12.5).color(pal::MUTED));
+        ui.add(egui::TextEdit::multiline(&mut ed.env_text).font(egui::TextStyle::Monospace).desired_rows(3).desired_width(f32::INFINITY).hint_text("DATABASE_URL=postgres://..."));
+        egui::CollapsingHeader::new(RichText::new("Advanced").color(pal::MUTED)).id_salt("app-adv").show(ui, |ui| {
+            egui::Grid::new("app-adv-grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                for (label, field, hint) in [
+                    ("Install command", &mut ed.app.install_command, "detected, e.g. npm ci"),
+                    ("Build command", &mut ed.app.build_command, "detected, e.g. npm run build"),
+                    ("Start command", &mut ed.app.start_command, "detected, e.g. npm start (gets $PORT)"),
+                    ("Folder on server", &mut ed.app.remote_dir, "~/apps/<name>"),
+                ] {
+                    ui.label(label);
+                    ui.add(egui::TextEdit::singleline(field).hint_text(hint).desired_width(320.0));
+                    ui.end_row();
+                }
+                ui.label("Releases to keep");
+                ui.add(egui::DragValue::new(&mut ed.app.keep_releases).range(2..=50));
+                ui.end_row();
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let ready = !ed.app.name.trim().is_empty() && !ed.app.host_id.is_empty() && !ed.app.local_path.trim().is_empty();
+            if ui.add_enabled(ready, kit::primary_button("Save and deploy")).clicked() {
+                save = true;
+                deploy_after = true;
+            }
+            if ui.add_enabled(ready, egui::Button::new("Save")).clicked() {
+                save = true;
+            }
+            if ui.add_enabled(!ed.app.local_path.trim().is_empty(), egui::Button::new("Show plan")).clicked() {
+                show_plan = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+        if show_plan {
+            ed.app.env = text_to_env(&ed.env_text);
+        }
+    });
+    if show_plan {
+        let a = app.pages.apps.edit.as_ref().map(|e| e.app.clone()).unwrap_or_default();
+        app.pages.apps.plan = Some(deploy::plan(&a).map_err(|e| e.to_string()));
+    }
+    if let Some(p) = &app.pages.apps.plan {
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match p {
+                Ok(v) => {
+                    ui.label(RichText::new(format!("Plan: {} ({} files, {})", v["kind"].as_str().unwrap_or(""), v["files"], v["size"].as_str().unwrap_or(""))).strong().color(pal::TEXT));
+                    for (i, s) in v["steps"].as_array().into_iter().flatten().enumerate() {
+                        ui.label(RichText::new(format!("{}. {}", i + 1, s.as_str().unwrap_or(""))).size(12.5).color(pal::MUTED));
+                    }
+                }
+                Err(e) => {
+                    ui.label(RichText::new(e).color(pal::DANGER));
+                }
+            }
+        });
+    }
+    if cancel {
+        app.pages.apps.edit = None;
+        app.pages.apps.plan = None;
+    }
+    if save {
+        let Some(mut ed) = app.pages.apps.edit.take() else { return };
+        ed.app.name = ed.app.name.trim().to_string();
+        ed.app.env = text_to_env(&ed.env_text);
+        match app.vault.apps.iter_mut().find(|a| a.id == ed.app.id) {
+            Some(x) => *x = ed.app.clone(),
+            None => app.vault.apps.push(ed.app.clone()),
+        }
+        // write now: the deploy job records its result in the file on disk
+        let _ = app.vault.save();
+        app.save();
+        app.pages.apps.plan = None;
+        if deploy_after {
+            start_deploy(app, &ed.app, rt);
+        }
+    }
+}
+
+fn host_of(app: &App, a: &AppDef) -> Option<Host> {
+    app.vault.host_by_id(&a.host_id).cloned()
+}
+
+fn start_deploy(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle) {
+    let Some(host) = host_of(app, a) else {
+        app.toast("This app's server was deleted. Edit the app and pick one.", false);
+        return;
+    };
+    let (vault, a2) = (app.vault.clone(), a.clone());
+    let job = deploy::spawn(rt, &format!("Deploy {}", a.name), |job| deploy::deploy(job, host, vault, a2));
+    app.pages.apps.jobs.insert(a.id.clone(), job);
+    app.pages.apps.open_log = Some(a.id.clone());
+}
+
+/// Run a quick action as a job so the window never waits on the network.
+fn run_action(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle, what: &'static str) {
+    let Some(host) = host_of(app, a) else { return };
+    let (vault, a2) = (app.vault.clone(), a.clone());
+    let title = format!("{what} {}", a.name);
+    let job = match what {
+        "Status" => deploy::spawn(rt, &title, |job| async move {
+            let v = deploy::status(&host, &vault, &a2).await?;
+            job.log(serde_json::to_string_pretty(&v).unwrap_or_default());
+            Ok(v)
+        }),
+        "Logs" => deploy::spawn(rt, &title, |job| async move {
+            let l = deploy::logs(&host, &vault, &a2, 200).await?;
+            job.log(l);
+            Ok(serde_json::json!({"shown": true}))
+        }),
+        "Restart" => deploy::spawn(rt, &title, |job| async move {
+            let v = deploy::restart(&host, &vault, &a2).await?;
+            job.log(serde_json::to_string_pretty(&v).unwrap_or_default());
+            Ok(v)
+        }),
+        "Roll back" => deploy::spawn(rt, &title, |job| deploy::rollback(job, host, vault, a2, None)),
+        "Expose" => deploy::spawn(rt, &title, |job| deploy::expose(job, host, vault, a2, true)),
+        _ => {
+            let comps: Vec<String> = deploy::components_for(if a.kind == AppKind::Auto { a.detected_kind } else { a.kind }, !a.domain.trim().is_empty()).into_iter().map(String::from).collect();
+            deploy::spawn(rt, &title, |job| deploy::prepare_server(job, host, vault, comps, false))
+        }
+    };
+    app.pages.apps.jobs.insert(a.id.clone(), job);
+    app.pages.apps.open_log = Some(a.id.clone());
+}
+
+fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::Handle) {
+    let host = host_of(app, a).map(|h| h.display_name()).unwrap_or_else(|| "server deleted".into());
+    let kind = if a.kind == AppKind::Auto { a.detected_kind } else { a.kind };
+    let job = app.pages.apps.jobs.get(&a.id).cloned();
+    let busy = job.as_ref().is_some_and(|j| !j.is_done());
+    let mut action: Option<&'static str> = None;
+    kit::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            kit::avatar(ui, kind_icon(kind), pal::ACCENT, 38.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&a.name).strong().size(15.0).color(pal::TEXT));
+                let mut sub = format!("{host}  ·  {}  ·  port {}", if kind == AppKind::Auto { "type detected on deploy" } else { kind.label() }, a.port);
+                if !a.domain.is_empty() {
+                    sub.push_str(&format!("  ·  {}", a.domain));
+                }
+                ui.label(RichText::new(sub).size(12.5).color(pal::MUTED));
+                let (status, color) = if a.last_status.is_empty() {
+                    ("Not deployed yet".to_string(), pal::MUTED)
+                } else if a.last_status.starts_with("ok") {
+                    (format!("Running release {}  ·  deployed {}", a.current_release, a.last_deploy), pal::OK)
+                } else {
+                    (format!("Last deploy failed  ·  {}", a.last_deploy), pal::DANGER)
+                };
+                ui.label(RichText::new(status).size(12.5).color(color));
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                if ui.add(kit::primary_button("\u{E092}  Deploy")).clicked() {
+                    action = Some("Deploy");
+                }
+                for (label, icon) in [("Status", "\u{E2CE}"), ("Logs", "\u{EB7A}"), ("Restart", "\u{E036}"), ("Roll back", "\u{E1A0}")] {
+                    if ui.button(format!("{icon}  {label}")).clicked() {
+                        action = Some(label);
+                    }
+                }
+                if !a.domain.is_empty() && ui.button("\u{E288}  Set up domain").on_hover_text("Point the domain at the app with HTTPS (Caddy) and open ports 80/443").clicked() {
+                    action = Some("Expose");
+                }
+                if ui.button("\u{E272}  Prepare server").on_hover_text("Install what this app needs (node and pm2, caddy or docker). Needs root or sudo.").clicked() {
+                    action = Some("Prepare");
+                }
+                if ui.button("\u{E3B4}  Edit").clicked() {
+                    action = Some("Edit");
+                }
+                if ui.button(RichText::new("\u{E4A6}  Remove").color(pal::DANGER)).clicked() {
+                    action = Some("Remove");
+                }
+            });
+            if busy {
+                ui.spinner();
+            }
+        });
+        if let Some(j) = &job {
+            let open = app.pages.apps.open_log.as_deref() == Some(a.id.as_str());
+            let head = match (j.is_done(), j.result()) {
+                (false, _) => format!("{}: running...", j.title),
+                (true, Some(Ok(_))) => format!("{}: done", j.title),
+                (true, _) => format!("{}: failed", j.title),
+            };
+            let color = match j.result() {
+                Some(Err(_)) => pal::DANGER,
+                Some(Ok(_)) => pal::OK,
+                None => pal::ACCENT,
+            };
+            ui.add_space(6.0);
+            if ui.add(egui::Label::new(RichText::new(format!("{}  {head}", if open { "\u{E136}" } else { "\u{E13A}" })).color(color)).sense(egui::Sense::click())).clicked() {
+                app.pages.apps.open_log = if open { None } else { Some(a.id.clone()) };
+            }
+            if open {
+                egui::Frame::new().fill(pal::TOP).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical().max_height(260.0).stick_to_bottom(true).id_salt(("job-log", &a.id)).show(ui, |ui| {
+                        let lines = j.lines();
+                        for l in lines.iter().skip(lines.len().saturating_sub(400)) {
+                            let c = if l.starts_with('>') { pal::ACCENT } else if l.starts_with("FAILED") { pal::DANGER } else { pal::MUTED };
+                            ui.label(RichText::new(l).monospace().size(12.0).color(c));
+                        }
+                        if let Some(Err(e)) = j.result() {
+                            ui.label(RichText::new(e).monospace().size(12.0).color(pal::DANGER));
+                        }
+                    });
+                });
+                if busy {
+                    ui.ctx().request_repaint_after(Duration::from_millis(300));
+                }
+            }
+        }
+    });
+    match action {
+        Some("Deploy") => start_deploy(app, a, rt),
+        Some("Edit") => {
+            app.pages.apps.edit = Some(AppEdit { env_text: env_to_text(&a.env), app: a.clone(), is_new: false });
+            app.pages.apps.plan = None;
+        }
+        Some("Remove") => app.pages.apps.confirm_remove = Some((a.id.clone(), false)),
+        Some(what) => run_action(app, a, rt, what),
+        None => {}
+    }
+}
+
+fn confirm_remove(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
+    let Some((id, mut delete_files)) = app.pages.apps.confirm_remove.clone() else { return };
+    let Some(a) = app.vault.apps.iter().find(|a| a.id == id).cloned() else {
+        app.pages.apps.confirm_remove = None;
+        return;
+    };
+    let mut close = false;
+    let mut go = false;
+    egui::Window::new("Remove app").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+        ui.label(format!("Stop “{}” on the server and remove it from Burrow?", a.name));
+        ui.checkbox(&mut delete_files, "Also delete its files on the server");
+        ui.horizontal(|ui| {
+            if ui.button("Cancel").clicked() {
+                close = true;
+            }
+            if ui.add(egui::Button::new(RichText::new("Remove").color(Color32::WHITE)).fill(pal::DANGER)).clicked() {
+                go = true;
+            }
+        });
+    });
+    app.pages.apps.confirm_remove = if close || go { None } else { Some((id.clone(), delete_files)) };
+    if go {
+        if let Some(host) = host_of(app, &a) {
+            let (vault, a2) = (app.vault.clone(), a.clone());
+            deploy::spawn(rt, "Remove", |_job| async move { deploy::remove(&host, &vault, &a2, delete_files).await });
+        }
+        app.vault.apps.retain(|x| x.id != id);
+        app.pages.apps.jobs.remove(&id);
+        app.save();
+        app.toast(format!("Removed {}", a.name), true);
+    }
+}
+
+// ---------- Monitor ----------
+
+#[derive(Clone)]
+enum Stat {
+    Loading,
+    Ok { load: f32, cpus: u32, mem: (u64, u64), disk: (u64, u64), uptime: u64 },
+    Err(String),
+}
+
+#[derive(Default)]
+pub struct MonitorState {
+    stats: Arc<Mutex<HashMap<String, Stat>>>,
+    conns: Arc<tokio::sync::Mutex<HashMap<String, Arc<SshHandle>>>>,
+    last: Option<Instant>,
+}
+
+const STATS_CMD: &str = "cut -d' ' -f1 /proc/loadavg; nproc; free -b | awk '/^Mem:/{print $2\" \"$3}'; df -B1 / | awk 'NR==2{print $2\" \"$3}'; cut -d. -f1 /proc/uptime";
+
+fn parse_stats(out: &str) -> Option<Stat> {
+    let l: Vec<&str> = out.lines().map(str::trim).collect();
+    let pair = |s: &str| -> Option<(u64, u64)> {
+        let mut it = s.split_whitespace();
+        Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+    };
+    Some(Stat::Ok { load: l.first()?.parse().ok()?, cpus: l.get(1)?.parse().ok()?, mem: pair(l.get(2)?)?, disk: pair(l.get(3)?)?, uptime: l.get(4)?.parse().ok()? })
+}
+
+fn refresh(app: &mut App) {
+    let st = &mut app.pages.monitor;
+    st.last = Some(Instant::now());
+    let hosts: Vec<Host> = app.vault.hosts.clone();
+    let vault = app.vault.clone();
+    let (stats, conns, ctx) = (st.stats.clone(), st.conns.clone(), app.shared.ctx.clone());
+    {
+        let mut s = stats.lock().unwrap();
+        for h in &hosts {
+            s.entry(h.id.clone()).or_insert(Stat::Loading);
+        }
+    }
+    for h in hosts {
+        let (stats, conns, ctx, vault) = (stats.clone(), conns.clone(), ctx.clone(), vault.clone());
+        app.shared.rt.spawn(async move {
+            let res: anyhow::Result<Stat> = async {
+                let handle = {
+                    let mut c = conns.lock().await;
+                    match c.get(&h.id).filter(|x| !x.is_closed()) {
+                        Some(x) => x.clone(),
+                        None => {
+                            let conn = tokio::time::timeout(Duration::from_secs(20), ssh::connect(&h, &vault)).await.map_err(|_| anyhow::anyhow!("timed out"))??;
+                            let x = Arc::new(conn.handle);
+                            c.insert(h.id.clone(), x.clone());
+                            x
+                        }
+                    }
+                };
+                let r = ssh::exec(&handle, STATS_CMD, Duration::from_secs(15), None).await?;
+                parse_stats(&r.stdout).ok_or_else(|| anyhow::anyhow!("not a Linux server (no /proc)"))
+            }
+            .await;
+            stats.lock().unwrap().insert(h.id.clone(), res.unwrap_or_else(|e| Stat::Err(e.to_string())));
+            ctx.request_repaint();
+        });
+    }
+}
+
+fn bar(ui: &mut egui::Ui, label: &str, frac: f32, detail: String) {
+    let frac = frac.clamp(0.0, 1.0);
+    let color = if frac < 0.7 { pal::OK } else if frac < 0.9 { pal::WARN } else { pal::DANGER };
+    ui.horizontal(|ui| {
+        ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(label).size(12.5).color(pal::MUTED)));
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 120.0, 8.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 4.0, pal::TOP);
+        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height())), 4.0, color);
+        ui.label(RichText::new(detail).size(12.0).color(pal::TEXT));
+    });
+}
+
+pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
+    let due = app.pages.monitor.last.map(|t| t.elapsed() > Duration::from_secs(15)).unwrap_or(true);
+    if due && !app.vault.hosts.is_empty() {
+        refresh(app);
+    }
+    ui.ctx().request_repaint_after(Duration::from_secs(1));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Monitor").size(20.0).color(pal::TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("\u{E036}  Refresh").clicked() {
+                app.pages.monitor.last = None;
+            }
+        });
+    });
+    ui.label(RichText::new("Load, memory and disk of every saved server, refreshed every 15 seconds while this page is open.").color(pal::MUTED));
+    ui.add_space(10.0);
+    let stats = app.pages.monitor.stats.lock().unwrap().clone();
+    let hosts = app.vault.hosts.clone();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let w = ui.available_width();
+        let cols = ((w + 12.0) / 380.0).floor().max(1.0);
+        let card_w = (w - 12.0 * (cols - 1.0)) / cols;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
+            for h in &hosts {
+                ui.allocate_ui_with_layout(Vec2::new(card_w, 150.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    kit::card_frame().show(ui, |ui| {
+                        ui.set_width(card_w - 28.0);
+                        ui.horizontal(|ui| {
+                            kit::avatar(ui, &h.initials(), kit::host_color(h), 28.0);
+                            ui.label(RichText::new(h.display_name()).strong().color(pal::TEXT));
+                        });
+                        ui.add_space(6.0);
+                        match stats.get(&h.id).cloned().unwrap_or(Stat::Loading) {
+                            Stat::Loading => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Connecting...").color(pal::MUTED));
+                                });
+                            }
+                            Stat::Err(e) => {
+                                ui.label(RichText::new(e).size(12.5).color(pal::DANGER));
+                            }
+                            Stat::Ok { load, cpus, mem, disk, uptime } => {
+                                let h_ = crate::files::human_size;
+                                bar(ui, "CPU", load / cpus.max(1) as f32, format!("{load:.2} / {cpus} cores"));
+                                bar(ui, "Memory", mem.1 as f32 / mem.0.max(1) as f32, format!("{} / {}", h_(mem.1), h_(mem.0)));
+                                bar(ui, "Disk", disk.1 as f32 / disk.0.max(1) as f32, format!("{} / {}", h_(disk.1), h_(disk.0)));
+                                ui.label(RichText::new(format!("Up {} days {} h", uptime / 86400, (uptime % 86400) / 3600)).size(12.0).color(pal::MUTED));
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        if hosts.is_empty() {
+            ui.label(RichText::new("Add a host first.").color(pal::MUTED));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn env_text_round_trip() {
+        let env = super::text_to_env("A=1\n# comment\n\nB = two words\nbad line");
+        assert_eq!(env, vec![("A".into(), "1".into()), ("B".into(), "two words".into())]);
+        assert_eq!(super::env_to_text(&env), "A=1\nB=two words");
+    }
+
+    #[test]
+    fn stats_parse() {
+        let s = super::parse_stats("0.42\n4\n8000000000 2000000000\n50000000000 10000000000\n123456\n");
+        assert!(matches!(s, Some(super::Stat::Ok { cpus: 4, .. })));
+    }
+}
