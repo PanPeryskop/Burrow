@@ -13,7 +13,7 @@ pub enum State {
     Idle,
     Checking,
     UpToDate,
-    Available { version: String, page: String, asset: Option<String> },
+    Available { version: String, page: String, asset: Option<String>, checksum: Option<String> },
     Downloading { version: String, percent: u8 },
     /// The installer is running; the window should close.
     Installing,
@@ -54,6 +54,11 @@ fn asset_suffix() -> &'static str {
     }
 }
 
+fn parse_checksum(text: &str) -> Option<String> {
+    let token = text.split_whitespace().next()?.to_ascii_lowercase();
+    (token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit())).then_some(token)
+}
+
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(30)).user_agent(concat!("Burrow/", env!("CARGO_PKG_VERSION"))).build()
 }
@@ -82,8 +87,10 @@ impl Updater {
                 if tag.is_empty() || !newer(&tag, env!("CARGO_PKG_VERSION")) {
                     return Ok(State::UpToDate);
                 }
-                let asset = v["assets"].as_array().into_iter().flatten().filter_map(|a| a["browser_download_url"].as_str()).find(|u| u.ends_with(asset_suffix())).map(String::from);
-                Ok(State::Available { version: tag.trim_start_matches('v').to_string(), page: v["html_url"].as_str().unwrap_or("").to_string(), asset })
+                let urls: Vec<&str> = v["assets"].as_array().into_iter().flatten().filter_map(|a| a["browser_download_url"].as_str()).collect();
+                let asset = urls.iter().find(|u| u.ends_with(asset_suffix())).map(|u| u.to_string());
+                let checksum = asset.as_ref().and_then(|a| urls.iter().find(|u| **u == format!("{a}.sha256"))).map(|u| u.to_string());
+                Ok(State::Available { version: tag.trim_start_matches('v').to_string(), page: v["html_url"].as_str().unwrap_or("").to_string(), asset, checksum })
             })();
             me.set(res.unwrap_or_else(|e| State::Error(format!("Could not check for updates: {e}"))), &ctx);
         });
@@ -91,8 +98,8 @@ impl Updater {
 
     /// Download and start the installer (Windows), or open the release page.
     pub fn install(&self, ctx: &egui::Context) {
-        let State::Available { version, page, asset } = self.get() else { return };
-        let Some(url) = asset.filter(|_| cfg!(windows)) else {
+        let State::Available { version, page, asset, checksum } = self.get() else { return };
+        let (Some(url), Some(sum_url)) = (asset.filter(|_| cfg!(windows)), checksum) else {
             crate::files::open_with_system(&page);
             return;
         };
@@ -100,7 +107,9 @@ impl Updater {
         let (me, ctx) = (self.clone(), ctx.clone());
         std::thread::spawn(move || {
             let res = (|| -> anyhow::Result<()> {
+                use sha2::Digest;
                 use std::io::{Read, Write};
+                let expected = parse_checksum(&agent().get(&sum_url).call()?.into_string()?).ok_or_else(|| anyhow::anyhow!("the release has no valid checksum"))?;
                 let resp = agent().get(&url).call()?;
                 let total: u64 = resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0);
                 let path = std::env::temp_dir().join(format!("burrow-{version}-setup.exe"));
@@ -108,11 +117,13 @@ impl Updater {
                 let mut reader = resp.into_reader();
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut done = 0u64;
+                let mut hasher = sha2::Sha256::new();
                 loop {
                     let n = reader.read(&mut buf)?;
                     if n == 0 {
                         break;
                     }
+                    hasher.update(&buf[..n]);
                     file.write_all(&buf[..n])?;
                     done += n as u64;
                     if total > 0 {
@@ -120,6 +131,11 @@ impl Updater {
                     }
                 }
                 drop(file);
+                let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                if actual != expected {
+                    let _ = std::fs::remove_file(&path);
+                    anyhow::bail!("the download does not match the published checksum");
+                }
                 // /P: passive (progress only, closes the running app), /R: start Burrow afterwards
                 std::process::Command::new(&path).args(["/P", "/R"]).spawn()?;
                 Ok(())
@@ -141,5 +157,13 @@ mod tests {
         assert!(!super::newer("v0.1.0", "0.1.0"));
         assert!(!super::newer("0.0.9", "0.1.0"));
         assert!(super::newer("1.0", "0.9.9"));
+    }
+
+    #[test]
+    fn checksum_parse() {
+        let h = "a".repeat(64);
+        assert_eq!(super::parse_checksum(&format!("{h}  burrow_0.3.0_x64-setup.exe\n")), Some(h.clone()));
+        assert_eq!(super::parse_checksum(&h.to_uppercase()), Some(h));
+        assert_eq!(super::parse_checksum("not a hash"), None);
     }
 }
