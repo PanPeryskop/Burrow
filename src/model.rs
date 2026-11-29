@@ -331,6 +331,8 @@ pub struct Vault {
     pub history: Vec<HistoryEntry>,
     pub apps: Vec<AppDef>,
     pub settings: Settings,
+    #[serde(skip)]
+    pub broken: bool,
 }
 
 /// Worked out once: this used to call `create_dir_all` every time, and it runs
@@ -433,6 +435,7 @@ pub fn data_dir() -> PathBuf {
         let d = base.join(APP_NAME);
         migrate_old_data(&base.join("Shellport"), &d);
         let _ = std::fs::create_dir_all(&d);
+        crate::secure::restrict_dir(&d);
         d
     })
     .clone()
@@ -468,17 +471,51 @@ pub fn vault_mtime() -> Option<std::time::SystemTime> {
     std::fs::metadata(vault_path()).and_then(|m| m.modified()).ok()
 }
 
+fn keep_damaged_copy(p: &std::path::Path) {
+    let Ok(data) = std::fs::read(p) else { return };
+    let first = p.with_extension("damaged.json");
+    let target = match std::fs::read(&first) {
+        Ok(old) if old == data => return,
+        Ok(_) => p.with_extension(format!("damaged-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"))),
+        Err(_) => first,
+    };
+    if !target.exists() {
+        let _ = crate::secure::write_private(&target, &data);
+    }
+}
+
 impl Vault {
-    pub fn load() -> Vault {
+    pub fn try_load() -> Result<Vault> {
         let p = vault_path();
-        match std::fs::read_to_string(&p) {
-            Ok(s) => crate::secure::open(&s).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())).unwrap_or_else(|e| {
-                // Keep a copy of a damaged file instead of silently losing it.
-                let _ = std::fs::copy(&p, p.with_extension("damaged.json"));
-                eprintln!("vault unreadable ({e}), starting fresh");
-                Vault::starter()
-            }),
-            Err(_) => Vault::starter(),
+        let mut last = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            let text = match std::fs::read_to_string(&p) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vault::starter()),
+                Err(e) => {
+                    last = Some(anyhow::Error::from(e));
+                    continue;
+                }
+            };
+            match crate::secure::open(&text).and_then(|s| Ok(serde_json::from_str::<Vault>(&s)?)) {
+                Ok(v) => return Ok(v),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow!("unknown error")).context(format!("{} could not be read", p.display())))
+    }
+
+    pub fn load() -> Vault {
+        match Vault::try_load() {
+            Ok(v) => v,
+            Err(e) => {
+                keep_damaged_copy(&vault_path());
+                eprintln!("{e:#}");
+                Vault { broken: true, ..Vault::starter() }
+            }
         }
     }
 
@@ -503,11 +540,27 @@ impl Vault {
     }
 
     pub fn save(&self) -> Result<()> {
+        if self.broken {
+            return Err(anyhow!(
+                "The vault file could not be read, so Burrow will not overwrite it. A copy is kept next to it (vault.damaged.json). Restore a backup or fix the file, then restart Burrow."
+            ));
+        }
         let p = vault_path();
-        let tmp = p.with_extension("tmp");
-        std::fs::write(&tmp, crate::secure::seal(&serde_json::to_string_pretty(self)?)?)?;
-        crate::secure::restrict_permissions(&tmp);
-        std::fs::rename(&tmp, &p).context("saving vault")?;
+        let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), new_id()));
+        let data = crate::secure::seal(&serde_json::to_string_pretty(self)?)?;
+        crate::secure::write_private(&tmp, data.as_bytes()).context("saving vault")?;
+        let mut res = std::fs::rename(&tmp, &p);
+        for _ in 0..4 {
+            if res.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            res = std::fs::rename(&tmp, &p);
+        }
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::Error::from(e).context("saving vault"));
+        }
         Ok(())
     }
 
@@ -756,12 +809,97 @@ pub fn merge(into: &mut Vault, other: Vault) -> usize {
             n += 1;
         }
     }
+    for a in other.apps {
+        if !into.apps.iter().any(|x| x.id == a.id) {
+            into.apps.push(a);
+            n += 1;
+        }
+    }
     for k in other.known_hosts {
         if !into.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
             into.known_hosts.push(k);
         }
     }
     n
+}
+
+fn merge_list<T: Clone + PartialEq, K: PartialEq>(base: &[T], ours: Vec<T>, theirs: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+    let find = |list: &[T], k: &K| list.iter().position(|x| key(x) == *k);
+    let mut out = Vec::with_capacity(theirs.len().max(ours.len()));
+    for t in &theirs {
+        let k = key(t);
+        match (find(base, &k), find(&ours, &k)) {
+            (Some(_), None) => {}
+            (Some(b), Some(o)) => out.push(if ours[o] == base[b] { t.clone() } else { ours[o].clone() }),
+            (None, Some(o)) => out.push(ours[o].clone()),
+            (None, None) => out.push(t.clone()),
+        }
+    }
+    for o in &ours {
+        let k = key(o);
+        if find(&theirs, &k).is_some() {
+            continue;
+        }
+        match find(base, &k) {
+            Some(b) if base[b] == *o => {}
+            _ => out.push(o.clone()),
+        }
+    }
+    out
+}
+
+pub fn merge3(base: &Vault, ours: Vault, theirs: Vault) -> Vault {
+    let mut history: Vec<HistoryEntry> = ours.history.iter().filter(|h| !base.history.contains(h)).cloned().collect();
+    history.extend(theirs.history);
+    history.truncate(300);
+    Vault {
+        hosts: merge_list(&base.hosts, ours.hosts, theirs.hosts, |x| x.id.clone()),
+        keys: merge_list(&base.keys, ours.keys, theirs.keys, |x| x.id.clone()),
+        snippets: merge_list(&base.snippets, ours.snippets, theirs.snippets, |x| x.id.clone()),
+        forwards: merge_list(&base.forwards, ours.forwards, theirs.forwards, |x| x.id.clone()),
+        known_hosts: merge_list(&base.known_hosts, ours.known_hosts, theirs.known_hosts, |x| (x.host.to_lowercase(), x.port)),
+        apps: merge_list(&base.apps, ours.apps, theirs.apps, |x| x.id.clone()),
+        settings: if ours.settings == base.settings { theirs.settings } else { ours.settings },
+        history,
+        broken: false,
+    }
+}
+
+fn resolve_path(p: &std::path::Path) -> Option<PathBuf> {
+    let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().ok()?.join(p) };
+    let mut rest = vec![];
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = cur.canonicalize() {
+            let mut out = c;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        rest.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+fn comparable(p: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(p.to_string_lossy().to_lowercase())
+    } else {
+        p
+    }
+}
+
+pub fn touches_data_dir(p: &std::path::Path) -> bool {
+    let dir = data_dir();
+    let dir = comparable(dir.canonicalize().unwrap_or(dir));
+    match resolve_path(p) {
+        Some(full) => {
+            let full = comparable(full);
+            full.starts_with(&dir) || dir.starts_with(&full)
+        }
+        None => true,
+    }
 }
 
 // ---------- Agent activity log ----------
@@ -788,11 +926,7 @@ pub fn agent_log(tool: &str, summary: &str, ok: bool) {
     if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
         let _ = std::fs::rename(&path, path.with_extension("old.jsonl"));
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(agent_log_path())
-    {
+    if let Ok(mut f) = crate::secure::private_options().create(true).append(true).open(agent_log_path()) {
         let _ = writeln!(f, "{}", serde_json::to_string(&e).unwrap_or_default());
     }
 }
@@ -807,4 +941,67 @@ pub fn read_agent_log(max: usize) -> Vec<AgentLogEntry> {
         .collect();
     v.shrink_to_fit();
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(id: &str, label: &str) -> Host {
+        Host { id: id.into(), label: label.into(), address: format!("{id}.example.com"), ..Default::default() }
+    }
+
+    #[test]
+    fn merge3_keeps_changes_from_both_sides() {
+        let base = Vault { hosts: vec![host("a", "A"), host("b", "B"), host("c", "C")], ..Default::default() };
+        let mut ours = base.clone();
+        ours.hosts.retain(|h| h.id != "b");
+        ours.hosts.push(host("d", "D"));
+        let mut theirs = base.clone();
+        theirs.hosts.retain(|h| h.id != "c");
+        theirs.hosts[0].label = "A renamed".into();
+        theirs.hosts.push(host("e", "E"));
+        let m = merge3(&base, ours, theirs);
+        let ids: Vec<&str> = m.hosts.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, ["a", "e", "d"]);
+        assert_eq!(m.hosts[0].label, "A renamed");
+    }
+
+    #[test]
+    fn merge3_prefers_ours_on_conflict() {
+        let base = Vault { hosts: vec![host("a", "A")], ..Default::default() };
+        let mut ours = base.clone();
+        ours.hosts[0].label = "mine".into();
+        let mut theirs = base.clone();
+        theirs.hosts[0].label = "theirs".into();
+        theirs.settings.font_size = 20.0;
+        let m = merge3(&base, ours, theirs);
+        assert_eq!(m.hosts[0].label, "mine");
+        assert_eq!(m.settings.font_size, 20.0);
+    }
+
+    #[test]
+    fn backup_merge_includes_apps() {
+        let mut into = Vault::default();
+        let other = Vault { apps: vec![AppDef { name: "api".into(), ..Default::default() }], ..Default::default() };
+        assert_eq!(merge(&mut into, other), 1);
+        assert_eq!(into.apps.len(), 1);
+    }
+
+    #[test]
+    fn broken_vault_is_never_saved() {
+        let v = Vault { broken: true, ..Default::default() };
+        assert!(v.save().is_err());
+    }
+
+    #[test]
+    fn data_dir_guard_covers_parents_and_children() {
+        let dir = data_dir();
+        assert!(touches_data_dir(&dir));
+        assert!(touches_data_dir(&dir.join("vault.json")));
+        assert!(touches_data_dir(&dir.join("new-folder").join("x.txt")));
+        assert!(touches_data_dir(dir.parent().unwrap()));
+        assert!(touches_data_dir(&dir.join("..").join("..")));
+        assert!(!touches_data_dir(&std::env::temp_dir().join("burrow-guard-test")));
+    }
 }

@@ -60,6 +60,37 @@ pub fn restrict_permissions(path: &std::path::Path) {
     let _ = path;
 }
 
+pub fn restrict_dir(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+pub fn private_options() -> std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = std::fs::OpenOptions::new();
+        o.mode(0o600);
+        o
+    }
+    #[cfg(not(unix))]
+    std::fs::OpenOptions::new()
+}
+
+pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = private_options().write(true).create(true).truncate(true).open(path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    restrict_permissions(path);
+    Ok(())
+}
+
 #[cfg(windows)]
 fn dpapi(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;

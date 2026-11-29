@@ -119,7 +119,7 @@ pub fn start_bridge(shared: Arc<Shared>) {
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let token = uuid::Uuid::new_v4().simple().to_string();
     let info = BridgeInfo { port, token: token.clone(), pid: std::process::id() };
-    let _ = std::fs::write(model::bridge_path(), serde_json::to_string(&info).unwrap_or_default());
+    let _ = crate::secure::write_private(&model::bridge_path(), serde_json::to_string(&info).unwrap_or_default().as_bytes());
     *shared.bridge_port.lock().unwrap() = Some(port);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {

@@ -47,6 +47,7 @@ pub struct Toast {
 pub struct App {
     pub shared: Arc<Shared>,
     pub vault: Vault,
+    base: Vault,
     pub dirty: bool,
     last_mtime: Option<std::time::SystemTime>,
     last_check: Instant,
@@ -100,9 +101,14 @@ impl App {
         for f in vault.forwards.iter().filter(|f| f.auto_start) {
             let _ = shared.start_forward(f.clone(), vault.clone(), false);
         }
+        let mut toasts = vec![];
+        if vault.broken {
+            toasts.push(Toast { text: "Your vault file could not be read. Burrow will not change it until it is fixed or restored (see vault.damaged.json in the data folder).".into(), ok: false, at: Instant::now() });
+        }
         App {
             shared,
             last_mtime: model::vault_mtime(),
+            base: vault.clone(),
             vault,
             dirty: false,
             last_check: Instant::now(),
@@ -114,7 +120,7 @@ impl App {
             group_filter: String::new(),
             list_view: false,
             editor: None,
-            toasts: vec![],
+            toasts,
             palette: None,
             side_panel: false,
             side_tab: 0,
@@ -136,6 +142,24 @@ impl App {
 
     pub fn save(&mut self) {
         self.dirty = true;
+    }
+
+    pub fn save_now(&mut self) {
+        self.dirty = false;
+        let m = model::vault_mtime();
+        if m.is_some() && m != self.last_mtime {
+            let disk = Vault::load();
+            if !disk.broken {
+                let ours = std::mem::take(&mut self.vault);
+                self.vault = model::merge3(&self.base, ours, disk);
+            }
+        }
+        match self.vault.save() {
+            Ok(()) => self.base = self.vault.clone(),
+            Err(e) => self.toast(format!("Could not save: {e}"), false),
+        }
+        self.last_mtime = model::vault_mtime();
+        self.shared.scrollback.store(self.vault.settings.scrollback, std::sync::atomic::Ordering::Relaxed);
     }
 
     // ----- opening things -----
@@ -232,19 +256,7 @@ impl App {
         }
         self.sync_tabs();
         if self.dirty {
-            self.dirty = false;
-            // An agent (MCP process) may have saved since we last loaded. Saving our
-            // copy as-is would silently drop what it added, so fold that in first.
-            // Our own edits win for items both sides have.
-            let m = model::vault_mtime();
-            if m.is_some() && m != self.last_mtime {
-                model::merge(&mut self.vault, Vault::load());
-            }
-            if let Err(e) = self.vault.save() {
-                self.toast(format!("Could not save: {e}"), false);
-            }
-            self.last_mtime = model::vault_mtime();
-            self.shared.scrollback.store(self.vault.settings.scrollback, std::sync::atomic::Ordering::Relaxed);
+            self.save_now();
         }
         if self.last_check.elapsed() > Duration::from_secs(1) {
             self.last_check = Instant::now();
@@ -254,8 +266,13 @@ impl App {
             }
             let m = model::vault_mtime();
             if m.is_some() && m != self.last_mtime {
-                // changed by an agent (MCP) or another window
-                self.vault = Vault::load();
+                let disk = Vault::load();
+                if disk.broken {
+                    self.toast("The vault file on disk could not be read; keeping what is shown here.", false);
+                } else {
+                    self.base = disk.clone();
+                    self.vault = disk;
+                }
                 self.last_mtime = m;
             }
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -909,7 +926,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.dirty {
-            let _ = self.vault.save();
+            self.save_now();
         }
         crate::shared::remove_bridge_file();
     }
