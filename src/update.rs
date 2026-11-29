@@ -46,7 +46,7 @@ pub fn newer(remote: &str, local: &str) -> bool {
 
 fn asset_suffix() -> &'static str {
     if cfg!(windows) {
-        "-setup.exe"
+        "setup.exe"
     } else if cfg!(target_os = "macos") {
         ".dmg"
     } else {
@@ -247,6 +247,12 @@ mod tests {
         let native_arm = std::env::consts::ARCH == "aarch64";
         assert_eq!(super::matches_arch(x64), !native_arm);
         assert_eq!(super::matches_arch(arm), native_arm);
+        let renamed = "https://x/burrow_0.3.1_arm64_setup.exe";
+        assert!(!renamed.ends_with("-setup.exe"));
+        assert_eq!(super::matches_arch(renamed), native_arm);
+        if cfg!(windows) {
+            assert!(renamed.ends_with(super::asset_suffix()) && x64.ends_with(super::asset_suffix()));
+        }
     }
 
     #[test]
