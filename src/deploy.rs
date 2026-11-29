@@ -445,6 +445,32 @@ fn env_file(app: &AppDef) -> String {
     s
 }
 
+fn node_entry(start: &str) -> Option<String> {
+    let parts: Vec<&str> = start.split_whitespace().collect();
+    match parts.as_slice() {
+        ["node", file] if [".js", ".mjs", ".cjs"].iter().any(|e| file.ends_with(e)) && file.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c)) && !file.starts_with('-') => Some(file.to_string()),
+        _ => None,
+    }
+}
+
+pub fn check_health_path(p: &str) -> Result<()> {
+    let p = p.trim();
+    if p.is_empty() {
+        return Ok(());
+    }
+    if !p.starts_with('/') || p.len() > 200 || !p.chars().all(|c| c.is_ascii_alphanumeric() || "/-._~?=&%+".contains(c)) {
+        bail!("“{p}” is not a valid health check path (it starts with / and has no spaces, e.g. /healthz)");
+    }
+    Ok(())
+}
+
+fn health_path(app: &AppDef) -> &str {
+    match app.health_path.trim() {
+        "" => "/",
+        p => p,
+    }
+}
+
 fn ecosystem(app: &AppDef, base: &str, start: &str, python: bool) -> String {
     let mut env = serde_json::Map::new();
     env.insert("PORT".into(), json!(app.port.to_string()));
@@ -454,12 +480,21 @@ fn ecosystem(app: &AppDef, base: &str, start: &str, python: bool) -> String {
     for (k, v) in &app.env {
         env.insert(k.clone(), json!(v));
     }
-    let cmd = if python { format!("export PATH={}:\"$PATH\"; exec {start}", q(&format!("{base}/shared/venv/bin"))) } else { format!("exec {start}") };
-    let cfg = json!({"apps": [{
-        "name": app.slug(), "cwd": format!("{base}/current"), "script": "/bin/sh", "args": ["-c", cmd],
-        "interpreter": "none", "env": env, "autorestart": true, "max_restarts": 10, "restart_delay": 2000,
-        "burrow_start": start,
-    }]});
+    let cfg = match node_entry(start).filter(|_| !python) {
+        Some(file) => json!({"apps": [{
+            "name": app.slug(), "cwd": format!("{base}/current"), "script": file, "exec_mode": "cluster", "instances": 1,
+            "env": env, "autorestart": true, "max_restarts": 10, "restart_delay": 2000, "kill_timeout": 8000,
+            "burrow_start": start,
+        }]}),
+        None => {
+            let cmd = if python { format!("export PATH={}:\"$PATH\"; exec {start}", q(&format!("{base}/shared/venv/bin"))) } else { format!("exec {start}") };
+            json!({"apps": [{
+                "name": app.slug(), "cwd": format!("{base}/current"), "script": "/bin/sh", "args": ["-c", cmd],
+                "interpreter": "none", "env": env, "autorestart": true, "max_restarts": 10, "restart_delay": 2000,
+                "burrow_start": start,
+            }]})
+        }
+    };
     format!("module.exports = {};\n", serde_json::to_string_pretty(&cfg).unwrap_or_default())
 }
 
@@ -494,9 +529,10 @@ async fn write_caddy_site(s: &Session, job: &Job, app: &AppDef, site: &str) -> R
     Ok(())
 }
 
-async fn health(s: &Session, port: u16, secs: u64) -> (bool, String) {
+async fn health(s: &Session, port: u16, path: &str, secs: u64) -> (bool, String) {
+    let url = q(&format!("http://127.0.0.1:{port}{path}"));
     let cmd = format!(
-        "if command -v curl >/dev/null; then curl -s -o /dev/null -w '%{{http_code}}' --max-time 3 http://127.0.0.1:{port}/ || true; \
+        "if command -v curl >/dev/null; then curl -s -o /dev/null -w '%{{http_code}}' --max-time 3 {url} || true; \
          else (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo 200 || echo 000; fi"
     );
     let start = Instant::now();
@@ -524,7 +560,10 @@ fn qp(base: &str, rest: &str) -> String {
 fn start_cmd(app: &AppDef, kind: AppKind, base: &str, compose_file: Option<&str>) -> String {
     let slug = app.slug();
     match kind {
-        AppKind::Node | AppKind::Python => format!("pm2 delete {slug} >/dev/null 2>&1; pm2 start {} && pm2 save >/dev/null", qp(base, "/shared/ecosystem.config.cjs")),
+        AppKind::Node | AppKind::Python => format!(
+            "E={}; if grep -q '\"exec_mode\": \"cluster\"' \"$E\" 2>/dev/null && pm2 describe {slug} 2>/dev/null | grep -q cluster_mode; then pm2 reload \"$E\" --update-env; else pm2 delete {slug} >/dev/null 2>&1; pm2 start \"$E\"; fi && pm2 save >/dev/null",
+            qp(base, "/shared/ecosystem.config.cjs")
+        ),
         AppKind::Compose => {
             let f = q(compose_file.unwrap_or("burrow.compose.yml"));
             format!("cd {} && docker compose -p {slug} -f {f} --env-file .env up -d --build --remove-orphans", qp(base, "/current"))
@@ -574,6 +613,7 @@ async fn app_logs_raw(s: &Session, app: &AppDef, kind: AppKind, lines: u32) -> S
 /// What a deploy would do, without touching the server.
 pub fn plan(app: &AppDef) -> Result<Value> {
     check_domain(&app.domain)?;
+    check_health_path(&app.health_path)?;
     check_env(&app.env)?;
     let files = collect_files(Path::new(&app.local_path))?;
     let p = plan_for(app, &files)?;
@@ -589,12 +629,16 @@ pub fn plan(app: &AppDef) -> Result<Value> {
         steps.push(format!("Build: {b}"));
     }
     match p.kind {
-        AppKind::Node | AppKind::Python => steps.push(format!("Run with pm2 as \"{}\": {}", app.slug(), p.start.clone().unwrap_or_default())),
+        AppKind::Node | AppKind::Python => {
+            let start = p.start.clone().unwrap_or_default();
+            let how = if p.kind == AppKind::Node && node_entry(&start).is_some() { " (cluster mode: later deploys reload without downtime)" } else { "" };
+            steps.push(format!("Run with pm2 as \"{}\": {start}{how}", app.slug()))
+        }
         AppKind::Static => steps.push("Serve with Caddy".into()),
         AppKind::Compose => steps.push(format!("docker compose up -d --build ({})", p.compose_file.clone().unwrap_or_else(|| "generated from the Dockerfile".into()))),
         AppKind::Auto => {}
     }
-    steps.push(format!("Check http://127.0.0.1:{} answers; roll back to the previous release if not", app.port));
+    steps.push(format!("Check http://127.0.0.1:{}{} answers; roll back to the previous release if not", app.port, health_path(app)));
     if !app.domain.trim().is_empty() {
         steps.push(format!("Serve https://{} through Caddy (automatic certificate)", app.domain.trim()));
     }
@@ -603,6 +647,7 @@ pub fn plan(app: &AppDef) -> Result<Value> {
 
 pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Result<Value> {
     check_domain(&app.domain)?;
+    check_health_path(&app.health_path)?;
     check_env(&app.env)?;
     let files = collect_files(Path::new(&app.local_path))?;
     let p = plan_for(&app, &files)?;
@@ -698,8 +743,8 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
     let (ok, code) = if started.is_err() {
         (false, "start failed".to_string())
     } else if check_port {
-        job.log(format!("> Health check http://127.0.0.1:{}/", app.port));
-        health(&s, app.port, 45).await
+        job.log(format!("> Health check http://127.0.0.1:{}{}", app.port, health_path(&app)));
+        health(&s, app.port, health_path(&app), 45).await
     } else {
         (true, "skipped".into())
     };
@@ -785,7 +830,7 @@ pub async fn status(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
         AppKind::Compose => json!({"containers": run(&s.h, &format!("docker compose -p {slug} ps 2>&1"), 30).await?.stdout}),
         _ => json!({"server": "caddy"}),
     };
-    let (up, code) = health(&s, app.port, 4).await;
+    let (up, code) = health(&s, app.port, health_path(app), 4).await;
     Ok(json!({"app": app.name, "kind": kind.label(), "host": host.display_name(), "folder": base, "current_release": current, "releases": releases,
         "process": process, "responding": up, "http_status": code, "domain": app.domain, "last_deploy": app.last_deploy, "last_status": app.last_status}))
 }
@@ -800,7 +845,7 @@ pub async fn restart(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> 
     let base = base_dir(app, &s.home);
     let kind = kind_of(app);
     let cmd = match kind {
-        AppKind::Node | AppKind::Python => format!("pm2 restart {} --update-env", app.slug()),
+        AppKind::Node | AppKind::Python => format!("pm2 reload {} --update-env", app.slug()),
         AppKind::Compose => format!("docker compose -p {} restart", app.slug()),
         _ => start_cmd(app, kind, &base, None),
     };
@@ -808,7 +853,7 @@ pub async fn restart(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> 
     if r.exit_code != Some(0) {
         bail!("restart failed: {}", r.stderr.trim());
     }
-    let (up, code) = health(&s, app.port, 30).await;
+    let (up, code) = health(&s, app.port, health_path(app), 30).await;
     Ok(json!({"restarted": app.name, "responding": up, "http_status": code}))
 }
 
@@ -826,7 +871,7 @@ pub async fn rollback(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, to: 
     step(&s.h, &job, &format!("Switch to {target}"), &format!("{} && {}", switch_cmd(&base, &target_dir), restore_config_cmd(&base, &target_dir)), 30).await?;
     let compose = if kind == AppKind::Compose { compose_file_in_current(&s, &base).await } else { None };
     step(&s.h, &job, "Restart", &start_cmd(&app, kind, &base, compose.as_deref()), 600).await?;
-    let (up, code) = health(&s, app.port, 30).await;
+    let (up, code) = health(&s, app.port, health_path(&app), 30).await;
     save_status(&host, &app, kind, Some(&target), if up { "ok (rolled back)" } else { "rolled back, not responding" }, None);
     Ok(json!({"app": app.name, "now_running": target, "responding": up, "http_status": code}))
 }
@@ -885,7 +930,7 @@ pub async fn apply_env(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value
         run(&s.h, &snapshot_config_cmd(&base, &current), 20).await?;
     }
     run(&s.h, &cmd, 600).await?;
-    let (up, code) = health(&s, app.port, 30).await;
+    let (up, code) = health(&s, app.port, health_path(app), 30).await;
     Ok(json!({"saved": true, "restarted": app.name, "responding": up, "http_status": code}))
 }
 

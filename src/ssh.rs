@@ -20,7 +20,7 @@ pub struct SeenKey {
 }
 
 pub struct ClientHandler {
-    expected: Option<String>,
+    expected: Option<Vec<String>>,
     seen: Arc<Mutex<Option<SeenKey>>>,
     /// The jump host session this connection is tunnelled through. The handler
     /// lives exactly as long as this session, so the jump connection stays open
@@ -41,7 +41,7 @@ impl client::Handler for ClientHandler {
             fingerprint: fp.clone(),
         });
         Ok(match &self.expected {
-            Some(e) => e == &fp,
+            Some(list) => list.contains(&fp),
             None => true,
         })
     }
@@ -175,8 +175,10 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     let expected = vault
         .known_hosts
         .iter()
-        .find(|k| k.host.eq_ignore_ascii_case(address) && k.port == host.port)
-        .map(|k| k.fingerprint.clone());
+        .filter(|k| k.host.eq_ignore_ascii_case(address) && k.port == host.port)
+        .map(|k| k.fingerprint.clone())
+        .collect::<Vec<_>>();
+    let expected = if expected.is_empty() { None } else { Some(expected) };
     let jump = if host.jump_host.trim().is_empty() {
         None
     } else {
@@ -236,9 +238,10 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
         Err(_) => bail!("Timed out reaching {}:{} (15 s)", host.address, host.port),
         Ok(Err(e)) => {
             if let (Some(exp), Some(s)) = (&expected, &seen_key) {
-                if exp != &s.fingerprint {
+                if !exp.contains(&s.fingerprint) {
                     bail!(
-                        "WARNING: the server's identity changed!\nSaved fingerprint: {exp}\nServer now shows: {}\nThis can mean someone is intercepting the connection. If you rebuilt the server, remove it under Known Hosts and connect again.",
+                        "WARNING: the server's identity changed!\nSaved fingerprint: {}\nServer now shows: {}\nThis can mean someone is intercepting the connection. If you rebuilt the server, remove it under Known Hosts and connect again.",
+                        exp.join(", "),
                         s.fingerprint
                     );
                 }
@@ -348,14 +351,18 @@ pub struct ExecResult {
 pub async fn exec(handle: &SshHandle, cmd: &str, timeout: Duration, stdin: Option<&[u8]>) -> Result<ExecResult> {
     let mut ch = handle.channel_open_session().await?;
     ch.exec(true, cmd).await?;
-    if let Some(input) = stdin {
-        ch.data(input).await?;
-    }
-    ch.eof().await?;
+    let mut writer = ch.make_writer();
+    let input = stdin.map(|s| s.to_vec());
+    let send = async move {
+        if let Some(input) = input {
+            let _ = writer.write_all(&input).await;
+        }
+        let _ = writer.shutdown().await;
+    };
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut code = None;
-    let timed_out = tokio::time::timeout(timeout, async {
+    let read = async {
         while let Some(msg) = ch.wait().await {
             match msg {
                 ChannelMsg::Data { data } => out.extend_from_slice(&data),
@@ -365,9 +372,8 @@ pub async fn exec(handle: &SshHandle, cmd: &str, timeout: Duration, stdin: Optio
                 _ => {}
             }
         }
-    })
-    .await
-    .is_err();
+    };
+    let timed_out = tokio::time::timeout(timeout, async { tokio::join!(send, read) }).await.is_err();
     if timed_out {
         let _ = ch.close().await;
     }
@@ -430,9 +436,14 @@ pub struct TermSession {
     pub output_bytes: AtomicU64,
     pub last_output: Mutex<std::time::Instant>,
     pub started: String,
+    pub local: Option<crate::local::LocalSpec>,
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_session_id() -> u64 {
+    NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+}
 
 impl TermSession {
     pub fn send(&self, data: impl Into<Vec<u8>>) {
@@ -489,7 +500,7 @@ pub fn spawn_session(
 ) -> Arc<TermSession> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let sess = Arc::new(TermSession {
-        id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+        id: next_session_id(),
         host: host.clone(),
         parser: Mutex::new(vt100::Parser::new(rows.max(2), cols.max(10), scrollback)),
         tx,
@@ -498,6 +509,7 @@ pub fn spawn_session(
         output_bytes: AtomicU64::new(0),
         last_output: Mutex::new(std::time::Instant::now()),
         started: now(),
+        local: None,
     });
     let s = sess.clone();
     rt.spawn(async move {
@@ -551,7 +563,14 @@ pub fn spawn_session(
                     },
                     msg = ch.wait() => match msg {
                         Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            s.parser.lock().unwrap().process(&data);
+                            let reply = {
+                                let mut p = s.parser.lock().unwrap();
+                                p.process(&data);
+                                crate::term::replies(&data, p.screen())
+                            };
+                            if !reply.is_empty() {
+                                ch.data(&reply[..]).await?;
+                            }
                             s.output_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                             *s.last_output.lock().unwrap() = std::time::Instant::now();
                             repaint();
@@ -665,7 +684,7 @@ pub struct Progress {
     pub cancel: AtomicBool,
 }
 
-async fn copy_stream<R, W>(mut r: R, mut w: W, prog: &Progress) -> Result<()>
+pub async fn copy_stream<R, W>(mut r: R, mut w: W, prog: &Progress) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,

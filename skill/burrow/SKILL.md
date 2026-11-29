@@ -23,7 +23,7 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 | Read a file | `read_file` (use `max_bytes` for big logs) |
 | Write or append a file | `write_file` |
 | Browse folders | `list_directory`, `file_info`, `search_files` |
-| Move data to or from this PC | `upload`, `download` |
+| Move data to or from this PC | `upload`, `download` (folders go as one compressed stream, so prefer one folder over many single files) |
 | Interactive program, or the user wants to watch | `app_open_terminal`, then `app_run_in_terminal` / `app_send_input` |
 | Saved commands | `list_snippets`, `run_snippet`, `save_snippet` |
 | Passwordless login | `generate_key`, then `install_key_on_host` |
@@ -48,12 +48,13 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 5. Later deploys only need `name`. Use `app_status`, `app_logs`, `app_restart` and `app_rollback` to manage it, and `set_app_env` for environment variables (never put secrets in the project files).
 6. To make it public, set `domain` (its DNS must point at the server) and call `expose_app`; Caddy gets the HTTPS certificate. Without a domain, `expose_app` with `open_port` opens the port in ufw.
 
-The app must listen on the port from `$PORT`. Ask before `app_remove` with `delete_files`.
+The app must listen on the port from `$PORT`. If it has a health endpoint, pass `health_path` (e.g. `/healthz`) so the post-deploy check uses it. Node apps started as `node <file>.js` run in pm2 cluster mode, so later deploys reload without downtime. Ask before `app_remove` with `delete_files`.
 
 ## Rules
 
 - Permissions are set by the user on the app's AI Agents page. If a tool returns "Not allowed" or "blocked", stop and tell the user which permission is needed. Never try to work around it with another tool.
-- Hosts with agent access turned off are off limits, including terminal tabs the user opened on them.
+- Hosts with agent access turned off are off limits, including terminal tabs the user opened on them. Hosts marked read only allow listing, reading files and terminals, but no commands or changes.
+- The user may ask Burrow to confirm actions. A call can then wait while they decide; "The user declined this action" means stop and ask them what to do instead, never retry it another way.
 - Ask before anything destructive or hard to undo: `delete_path`, `delete_host`, `delete_key`, `app_remove`, `prepare_server`, overwriting files with `write_file`, restarting services, package upgrades, `rm`, `reboot`, firewall changes.
 - Prefer read-only checks first (`server_overview`, `read_file`, `systemctl status`) and show the user what you found before changing things.
 - Passwords and private keys are hidden unless the user allows secrets. Do not ask the user to paste passwords into chat; suggest a key (`generate_key` + `install_key_on_host`) instead.

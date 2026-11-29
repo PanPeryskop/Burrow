@@ -2,7 +2,7 @@
 //! do everything the app does: vault, commands, files, keys, tunnels, terminals.
 
 use crate::deploy::{self, Job};
-use crate::model::{self, AppDef, AppKind, ForwardKind, Host, PortForward, Snippet, Vault};
+use crate::model::{self, AppDef, AppKind, ConfirmLevel, ForwardKind, Host, PortForward, Snippet, Vault};
 use crate::shared::bridge_call;
 use crate::ssh::{self, SftpConn, SshHandle};
 use anyhow::{anyhow, bail, Result};
@@ -122,7 +122,7 @@ fn defs() -> Vec<ToolDef> {
         ToolDef { name: "app_stop_tunnel", desc: "Stop a running tunnel.", props: json!({"forward": s("Rule name or id")}), required: &["forward"], need: App },
         ToolDef { name: "app_open_file_browser", desc: "Open the SFTP file browser tab for a host so the user can see the files.", props: json!({"host": s(HOST)}), required: &["host"], need: App },
         // ---- deploy ----
-        ToolDef { name: "deploy_app", desc: "Deploy a project folder from this computer to a server and keep it running. Detects Node.js (pm2), Python (pm2 + venv), static sites (Caddy) and Docker/Compose. Each deploy is a new release; if the app doesn't answer on its port it is rolled back automatically. Creates or updates the app by name, so later deploys only need the name. Use plan=true first to see what will happen. Long deploys continue in the background: follow them with job_status.", props: json!({"name": s("App name, e.g. my-api"), "host": s("Saved host to deploy to (needed the first time)"), "local_path": s("Project folder on this computer (needed the first time)"), "port": n("Port the app listens on; it gets $PORT (default 3000)"), "kind": s("auto (default), node, python, static or compose"), "install_command": s("Override, e.g. npm ci"), "build_command": s("Override, e.g. npm run build"), "start_command": s("Override, e.g. node dist/server.js (gets $PORT)"), "domain": s("Optional domain served over HTTPS by Caddy, e.g. api.example.com"), "remote_dir": s("Folder on the server (default ~/apps/<name>)"), "env": obj("Environment variables to set, e.g. {\"DATABASE_URL\": \"...\"}"), "plan": b("Only show the plan, change nothing"), "wait_secs": n("How long to wait for the result before returning a job_id (default 120)")}), required: &["name"], need: Deploy },
+        ToolDef { name: "deploy_app", desc: "Deploy a project folder from this computer to a server and keep it running. Detects Node.js (pm2), Python (pm2 + venv), static sites (Caddy) and Docker/Compose. Each deploy is a new release; if the app doesn't answer on its port it is rolled back automatically. Creates or updates the app by name, so later deploys only need the name. Use plan=true first to see what will happen. Long deploys continue in the background: follow them with job_status.", props: json!({"name": s("App name, e.g. my-api"), "host": s("Saved host to deploy to (needed the first time)"), "local_path": s("Project folder on this computer (needed the first time)"), "port": n("Port the app listens on; it gets $PORT (default 3000)"), "kind": s("auto (default), node, python, static or compose"), "install_command": s("Override, e.g. npm ci"), "build_command": s("Override, e.g. npm run build"), "start_command": s("Override, e.g. node dist/server.js (gets $PORT)"), "domain": s("Optional domain served over HTTPS by Caddy, e.g. api.example.com"), "remote_dir": s("Folder on the server (default ~/apps/<name>)"), "health_path": s("Path checked after deploy, default / (e.g. /healthz)"), "env": obj("Environment variables to set, e.g. {\"DATABASE_URL\": \"...\"}"), "plan": b("Only show the plan, change nothing"), "wait_secs": n("How long to wait for the result before returning a job_id (default 120)")}), required: &["name"], need: Deploy },
         ToolDef { name: "job_status", desc: "Progress and log of a background job (deploy, rollback, prepare_server, expose_app).", props: json!({"job_id": s("From the tool that started it"), "lines": n("Log lines to show (default 60)")}), required: &["job_id"], need: Read },
         ToolDef { name: "list_apps", desc: "Apps deployed with Burrow: host, kind, port, domain, current release and last deploy result.", props: json!({}), required: &[], need: Read },
         ToolDef { name: "app_status", desc: "Live status of a deployed app: process state, memory, restarts, whether it answers on its port, releases on the server.", props: json!({"app": s(APP)}), required: &["app"], need: Read },
@@ -163,7 +163,7 @@ fn tools_json() -> Value {
 
 pub fn serve() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new() };
+    let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need: Need::Read };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -280,7 +280,7 @@ fn host_json(h: &Host, v: &Vault) -> Value {
         "group": h.group, "tags": h.tags, "notes": h.notes, "favorite": h.favorite,
         "has_password": !h.password.is_empty(),
         "key": v.keys.iter().find(|k| k.id == h.key_id).map(|k| k.name.clone()),
-        "agent_access": h.agent_access, "last_connected": h.last_connected,
+        "agent_access": h.agent_access, "agent_read_only": h.agent_read_only, "last_connected": h.last_connected,
         "startup_snippet": h.startup_snippet,
     })
 }
@@ -308,6 +308,63 @@ struct Mcp {
     conns: HashMap<String, Arc<SshHandle>>,
     sftps: HashMap<String, Arc<SftpConn>>,
     jobs: HashMap<String, Arc<Job>>,
+    need: Need,
+}
+
+fn is_risky(name: &str, a: &Value) -> bool {
+    let flag = |k: &str| a[k].as_bool().unwrap_or(false);
+    match name {
+        "delete_host" | "delete_path" | "delete_key" | "delete_snippet" | "delete_port_forward" | "forget_known_host" | "update_host" | "install_key_on_host" | "run_command_on_many" | "move_path" | "set_permissions" | "app_remove" | "app_rollback" | "expose_app" | "set_app_env" => true,
+        "deploy_app" => !flag("plan"),
+        "prepare_server" => !flag("check_only"),
+        "sync_folder" => flag("delete"),
+        "write_file" => !flag("append"),
+        "run_snippet" => a["hosts"].as_array().is_some_and(|h| h.len() > 1),
+        _ => false,
+    }
+}
+
+fn needs_confirm(level: ConfirmLevel, need: Need, name: &str, a: &Value) -> bool {
+    match level {
+        ConfirmLevel::Off => false,
+        ConfirmLevel::Risky => is_risky(name, a),
+        ConfirmLevel::Changes => {
+            need != Need::Read && name != "app_notify" && !(name == "deploy_app" && a["plan"].as_bool() == Some(true)) && !(name == "prepare_server" && a["check_only"].as_bool() == Some(true))
+        }
+    }
+}
+
+fn approval_details(a: &Value) -> String {
+    let mut shown = a.clone();
+    if let Some(m) = shown.as_object_mut() {
+        for (k, v) in m.iter_mut() {
+            match k.as_str() {
+                "password" => *v = json!("••••••"),
+                "env" | "set" => {
+                    if let Some(o) = v.as_object_mut() {
+                        for val in o.values_mut() {
+                            *val = json!("••••••");
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(t) = v.as_str().filter(|t| t.chars().count() > 1500) {
+                        *v = json!(format!("{}… ({} characters)", t.chars().take(1500).collect::<String>(), t.chars().count()));
+                    }
+                }
+            }
+        }
+    }
+    serde_json::to_string_pretty(&shown).unwrap_or_default()
+}
+
+fn ask_user(name: &str, a: &Value) -> Result<()> {
+    let r = tokio::task::block_in_place(|| bridge_call("approve", json!({"tool": name, "summary": summarize(name, a), "details": approval_details(a)})))
+        .map_err(|_| anyhow!("The user wants to approve this action in Burrow, but the Burrow window is not open. Ask them to open it and try again."))?;
+    if r["approved"].as_bool() != Some(true) {
+        bail!("The user declined this action in Burrow.");
+    }
+    Ok(())
 }
 
 impl Mcp {
@@ -337,6 +394,9 @@ impl Mcp {
         })?;
         if !h.agent_access {
             bail!("The user has blocked agents from using “{}”.", h.display_name());
+        }
+        if h.agent_read_only && self.need != Need::Read {
+            bail!("The user lets agents only look at “{}” (read only): listing and reading files work, changes and commands don't.", h.display_name());
         }
         Ok(h)
     }
@@ -395,6 +455,10 @@ impl Mcp {
         let def = defs().into_iter().find(|d| d.name == name).ok_or_else(|| anyhow!("Unknown tool {name}"))?;
         let mut v = Vault::try_load()?;
         self.check(&v, def.need)?;
+        self.need = def.need;
+        if needs_confirm(v.settings.agent.confirm, def.need, name, a) {
+            ask_user(name, a)?;
+        }
         let secrets = v.settings.agent.allow_secrets;
         match name {
             "list_hosts" => {
@@ -630,7 +694,7 @@ fn is_loopback(addr: &str) -> bool {
     a.eq_ignore_ascii_case("localhost") || a.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn check_session_access(v: &Vault, a: &Value, call: &dyn Fn(&'static str, Value) -> Result<Value>) -> Result<()> {
+fn check_session_access(v: &Vault, a: &Value, need: Need, call: &dyn Fn(&'static str, Value) -> Result<Value>) -> Result<()> {
     let id = a["session_id"].as_u64().ok_or_else(|| anyhow!("session_id is required"))?;
     let list = call("list_sessions", json!({}))?;
     let s = list
@@ -638,6 +702,7 @@ fn check_session_access(v: &Vault, a: &Value, call: &dyn Fn(&'static str, Value)
         .and_then(|l| l.iter().find(|s| s["session_id"].as_u64() == Some(id)))
         .ok_or_else(|| anyhow!("No open terminal with id {id}. Use app_list_terminals."))?;
     match s["host_id"].as_str().and_then(|hid| v.host_by_id(hid)) {
+        Some(h) if h.agent_access && h.agent_read_only && need != Need::Read => bail!("The user lets agents only look at “{}” (read only).", h.display_name()),
         Some(h) if h.agent_access => Ok(()),
         Some(h) => bail!("The user has blocked agents from using “{}”.", h.display_name()),
         None => bail!("This terminal is on a host that isn't saved in the vault; agents can only use terminals on saved hosts."),
@@ -713,7 +778,7 @@ impl Mcp {
                     app.kind = AppKind::parse(&k);
                 }
                 let commands_before = (app.install_command.clone(), app.build_command.clone(), app.start_command.clone());
-                for (key, field) in [("install_command", &mut app.install_command), ("build_command", &mut app.build_command), ("start_command", &mut app.start_command), ("domain", &mut app.domain), ("remote_dir", &mut app.remote_dir)] {
+                for (key, field) in [("install_command", &mut app.install_command), ("build_command", &mut app.build_command), ("start_command", &mut app.start_command), ("domain", &mut app.domain), ("remote_dir", &mut app.remote_dir), ("health_path", &mut app.health_path)] {
                     if let Some(x) = opt(a, key) {
                         *field = x.trim().to_string();
                     }
@@ -722,6 +787,7 @@ impl Mcp {
                     bail!("Not allowed: custom install, build or start commands run on the server, and the user has disabled running commands for agents. Deploy without them, or ask the user.");
                 }
                 deploy::check_domain(&app.domain)?;
+                deploy::check_health_path(&app.health_path)?;
                 if let Some(env) = a["env"].as_object() {
                     for (k, val) in env {
                         let val = val.as_str().map(String::from).unwrap_or_else(|| val.to_string());
@@ -987,7 +1053,7 @@ impl Mcp {
                     remote = ssh::join_remote(&remote, &local.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
                 }
                 let prog = ssh::Progress::default();
-                ssh::upload(&c.sftp, &local, &remote, &prog).await?;
+                crate::transfer::upload(&c, &local, &remote, &prog).await?;
                 Ok(json!({"uploaded_to": remote, "bytes": prog.done.load(std::sync::atomic::Ordering::Relaxed), "files": prog.files.load(std::sync::atomic::Ordering::Relaxed)}))
             }
             "download" => {
@@ -1004,7 +1070,7 @@ impl Mcp {
                 }
                 guard_data_dir(&local)?;
                 let prog = ssh::Progress::default();
-                ssh::download(&c.sftp, &remote, &local, &prog).await?;
+                crate::transfer::download(&c, &remote, &local, &prog).await?;
                 Ok(json!({"saved_to": local.display().to_string(), "bytes": prog.done.load(std::sync::atomic::Ordering::Relaxed), "files": prog.files.load(std::sync::atomic::Ordering::Relaxed)}))
             }
             "make_directory" => {
@@ -1108,7 +1174,7 @@ impl Mcp {
                 if name != "app_read_terminal" && !v.settings.agent.allow_exec {
                     bail!("Not allowed: the user has disabled running commands for agents.");
                 }
-                check_session_access(v, &a, &call)?;
+                check_session_access(v, &a, self.need, &call)?;
                 let m = match name {
                     "app_send_input" => "send_input",
                     "app_run_in_terminal" => "run_in_terminal",
@@ -1121,8 +1187,8 @@ impl Mcp {
             "app_start_tunnel" => {
                 let f = v.find_forward(arg(&a, "forward")?).cloned().ok_or_else(|| anyhow!("No such rule"))?;
                 if let Some(h) = v.host_by_id(&f.host_id) {
-                    if !h.agent_access {
-                        bail!("The user has blocked agents from using “{}”.", h.display_name());
+                    if !h.agent_access || h.agent_read_only {
+                        bail!("The user has blocked agents from starting tunnels on “{}”.", h.display_name());
                     }
                 }
                 call("start_forward", json!({"forward": f.id}))

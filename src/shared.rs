@@ -6,13 +6,21 @@ use crate::ssh::{self, ActiveForward, AppEvent, SessState, TermSession};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub enum UiRequest {
     FocusSession(u64),
     OpenSftp(String),
+}
+
+pub struct Approval {
+    pub id: u64,
+    pub tool: String,
+    pub summary: String,
+    pub details: String,
+    pub reply: mpsc::Sender<bool>,
 }
 
 pub struct Shared {
@@ -24,6 +32,7 @@ pub struct Shared {
     pub requests: Mutex<Vec<UiRequest>>,
     pub scrollback: AtomicUsize,
     pub bridge_port: Mutex<Option<u16>>,
+    pub approvals: Mutex<Vec<Approval>>,
 }
 
 impl Shared {
@@ -43,6 +52,15 @@ impl Shared {
         if let Some(cmd) = initial {
             sess.send(format!("{cmd}\r"));
         }
+        self.sessions.lock().unwrap().push(sess.clone());
+        self.ctx.request_repaint();
+        sess
+    }
+
+    pub fn open_local(self: &Arc<Self>, spec: crate::local::LocalSpec) -> Arc<TermSession> {
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "burrow".into());
+        let ctx = self.ctx.clone();
+        let sess = crate::local::spawn(spec, exe, self.scrollback.load(Ordering::Relaxed), move || ctx.request_repaint());
         self.sessions.lock().unwrap().push(sess.clone());
         self.ctx.request_repaint();
         sess
@@ -348,6 +366,23 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
             shared.requests.lock().unwrap().push(UiRequest::OpenSftp(host.id.clone()));
             shared.ctx.request_repaint();
             Ok(json!({"opened": host.display_name()}))
+        }
+        "approve" => {
+            static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT_APPROVAL.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = mpsc::channel();
+            shared.approvals.lock().unwrap().push(Approval {
+                id,
+                tool: p["tool"].as_str().unwrap_or("").to_string(),
+                summary: p["summary"].as_str().unwrap_or("").to_string(),
+                details: p["details"].as_str().unwrap_or("").to_string(),
+                reply: tx,
+            });
+            shared.ctx.request_repaint();
+            let approved = rx.recv_timeout(Duration::from_secs(180)).unwrap_or(false);
+            shared.approvals.lock().unwrap().retain(|a| a.id != id);
+            shared.ctx.request_repaint();
+            Ok(json!({"approved": approved}))
         }
         "notify" => {
             let m = p["message"].as_str().unwrap_or("").to_string();

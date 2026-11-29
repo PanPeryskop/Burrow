@@ -452,6 +452,13 @@ pub struct Transfer {
     pub state: Arc<Mutex<Option<Result<(), String>>>>,
     pub started: Instant,
     pub finished_at: Option<Instant>,
+    retry: Option<Retry>,
+}
+
+#[derive(Clone)]
+enum Retry {
+    Upload { paths: Vec<PathBuf>, to: usize, dest: String },
+    Download { conn: Arc<SftpConn>, srcs: Vec<String>, dir: PathBuf, refresh: Option<usize> },
 }
 
 enum Dialog {
@@ -1321,6 +1328,7 @@ impl FilesTab {
             });
         });
         let mut remove = None;
+        let mut retry = None;
         let n = self.transfers.len();
         for (k, t) in self.transfers.iter().enumerate().skip(n.saturating_sub(4)) {
             ui.horizontal(|ui| {
@@ -1349,12 +1357,24 @@ impl FilesTab {
                     if ui.small_button("×").on_hover_text("Cancel").clicked() {
                         t.prog.cancel.store(true, Ordering::Relaxed);
                     }
-                } else if ui.small_button("×").on_hover_text("Remove").clicked() {
-                    remove = Some(k);
+                } else {
+                    if ui.small_button("×").on_hover_text("Remove").clicked() {
+                        remove = Some(k);
+                    }
+                    if matches!(state, Some(Err(_))) && t.retry.is_some() && ui.small_button("\u{E036}").on_hover_text("Try again, continuing where it stopped").clicked() {
+                        retry = Some(k);
+                    }
                 }
             });
         }
-        if let Some(k) = remove {
+        if let Some(k) = retry {
+            let t = self.transfers.remove(k);
+            match t.retry {
+                Some(Retry::Upload { paths, to, dest }) => self.start_transfer_paths(paths, to, dest),
+                Some(Retry::Download { conn, srcs, dir, refresh }) => self.download_job(conn, srcs, dir, refresh),
+                None => {}
+            }
+        } else if let Some(k) = remove {
             self.transfers.remove(k);
         }
         if self.transfers.iter().any(|t| t.finished_at.is_none()) {
@@ -1483,24 +1503,25 @@ impl FilesTab {
             state: state.clone(),
             started: Instant::now(),
             finished_at: None,
+            retry: (!local_dest).then(|| Retry::Upload { paths: paths.clone(), to, dest: dest.clone() }),
         });
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
             let r: Result<()> = async {
+                let name_of = |p: &PathBuf| p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                if let (false, Some(c)) = (local_dest, &conn) {
+                    let items = paths.iter().map(|p| (p.clone(), ssh::join_remote(&dest, &name_of(p)))).collect();
+                    return crate::transfer::upload_many(c, items, &prog).await;
+                }
                 for p in &paths {
-                    let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    if local_dest {
-                        let d = PathBuf::from(&dest).join(&name);
-                        if &d == p {
-                            bail!("Source and destination are the same");
-                        }
-                        prog.total.fetch_add(local_size(p), Ordering::Relaxed);
-                        let (p2, prog2) = (p.clone(), prog.clone());
-                        tokio::task::spawn_blocking(move || copy_local_recursive(&p2, &d, &prog2)).await??;
-                    } else if let Some(c) = &conn {
-                        ssh::upload(&c.sftp, p, &ssh::join_remote(&dest, &name), &prog).await?;
+                    let d = PathBuf::from(&dest).join(name_of(p));
+                    if &d == p {
+                        bail!("Source and destination are the same");
                     }
+                    prog.total.fetch_add(local_size(p), Ordering::Relaxed);
+                    let (p2, prog2) = (p.clone(), prog.clone());
+                    tokio::task::spawn_blocking(move || copy_local_recursive(&p2, &d, &prog2)).await??;
                 }
                 Ok(())
             }
@@ -1838,7 +1859,7 @@ impl FilesTab {
                     cx.toasts.push((format!("Opening {name}…"), true));
                     self.rt.spawn(async move {
                         let prog = Progress::default();
-                        match ssh::download(&c.sftp, &full, &local, &prog).await {
+                        match crate::transfer::download_file(&c.sftp, &full, &local, &prog).await {
                             Ok(_) => {
                                 let _ = tx.send(Msg::OpenLocal(local.to_string_lossy().to_string()));
                             }
@@ -2008,16 +2029,18 @@ impl FilesTab {
         let label = if srcs.len() == 1 { srcs[0].rsplit('/').next().unwrap_or("").to_string() } else { format!("{} items", srcs.len()) };
         let prog = Arc::new(Progress::default());
         let state = Arc::new(Mutex::new(None));
-        self.transfers.push(Transfer { label: format!("{label} → {}", dir.display()), prog: prog.clone(), state: state.clone(), started: Instant::now(), finished_at: None });
+        let retry = Retry::Download { conn: c.clone(), srcs: srcs.clone(), dir: dir.clone(), refresh: refresh_pane };
+        self.transfers.push(Transfer { label: format!("{label} → {}", dir.display()), prog: prog.clone(), state: state.clone(), started: Instant::now(), finished_at: None, retry: Some(retry) });
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
             let r: Result<()> = async {
+                let mut items = vec![];
                 for s in &srcs {
                     let name = s.trim_end_matches('/').rsplit('/').next().unwrap_or("download");
-                    ssh::download(&c.sftp, s, &dir.join(ssh::safe_local_name(name)?), &prog).await?;
+                    items.push((s.clone(), dir.join(ssh::safe_local_name(name)?)));
                 }
-                Ok(())
+                crate::transfer::download_many(&c, items, &prog).await
             }
             .await;
             *state.lock().unwrap() = Some(r.map_err(|e| e.to_string()));
@@ -2059,7 +2082,7 @@ impl FilesTab {
                     let label = format!("{} item(s) → {}", srcs.len(), self.panes[to].title());
                     let prog = Arc::new(Progress::default());
                     let state = Arc::new(Mutex::new(None));
-                    self.transfers.push(Transfer { label, prog: prog.clone(), state: state.clone(), started: Instant::now(), finished_at: None });
+                    self.transfers.push(Transfer { label, prog: prog.clone(), state: state.clone(), started: Instant::now(), finished_at: None, retry: None });
                     let tx = self.tx.clone();
                     let ctx = self.ctx.clone();
                     self.rt.spawn(async move {
@@ -2069,8 +2092,8 @@ impl FilesTab {
                             for s in &srcs {
                                 let name = s.trim_end_matches('/').rsplit('/').next().unwrap_or("item").to_string();
                                 let local = tmp.join(ssh::safe_local_name(&name)?);
-                                ssh::download(&a.sftp, s, &local, &prog).await?;
-                                ssh::upload(&b.sftp, &local, &ssh::join_remote(&dest, &name), &prog).await?;
+                                crate::transfer::download(&a, s, &local, &prog).await?;
+                                crate::transfer::upload(&b, &local, &ssh::join_remote(&dest, &name), &prog).await?;
                             }
                             let _ = std::fs::remove_dir_all(&tmp);
                             Ok(())
@@ -2114,7 +2137,7 @@ impl FilesTab {
                     let prog = Progress::default();
                     let mut out = vec![];
                     for (s, l) in &srcs {
-                        tokio::time::timeout(Duration::from_secs(120), ssh::download(&c.sftp, s, l, &prog))
+                        tokio::time::timeout(Duration::from_secs(120), crate::transfer::download(&c, s, l, &prog))
                             .await
                             .map_err(|_| anyhow!("Download took too long"))??;
                         out.push(l.clone());

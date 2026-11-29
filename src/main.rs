@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod agent_page;
 mod apps_page;
 mod deploy;
 mod files;
 mod integrations;
+mod local;
 mod mcp;
 mod model;
 mod pages;
@@ -12,6 +14,7 @@ mod secure;
 mod shared;
 mod ssh;
 mod term;
+mod transfer;
 mod ui;
 mod update;
 
@@ -19,6 +22,29 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--mcp") {
         mcp::serve();
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--gen-update-key") {
+        let dir = std::path::PathBuf::from(args.get(i + 1).map(String::as_str).unwrap_or(".secrets"));
+        match update::generate_key(&dir) {
+            Ok(public) => {
+                let _ = std::fs::write(dir.join("update-key.pub"), &public);
+                println!("{public}");
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--sign-update") {
+        for f in &args[i + 1..] {
+            if let Err(e) = update::sign_file(std::path::Path::new(f)) {
+                eprintln!("{f}: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {

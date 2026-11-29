@@ -19,6 +19,7 @@ pub enum Page {
     KnownHosts,
     Logs,
     Agents,
+    AgentChat,
     Apps,
     Monitor,
     Settings,
@@ -73,6 +74,8 @@ pub struct App {
     pub pages: crate::pages::PageState,
     drag_icon: Vec<u8>,
     pub updater: crate::update::Updater,
+    approval_seen: Option<u64>,
+    paste_confirm: Option<(u64, String, bool)>,
 }
 
 impl App {
@@ -92,6 +95,7 @@ impl App {
             requests: Default::default(),
             scrollback: std::sync::atomic::AtomicUsize::new(vault.settings.scrollback),
             bridge_port: Default::default(),
+            approvals: Default::default(),
         });
         let updater = crate::update::Updater::default();
         if vault.settings.check_updates {
@@ -133,6 +137,8 @@ impl App {
             agent_log_seen: agent_log_len(),
             bell_entries: vec![],
             updater,
+            approval_seen: None,
+            paste_confirm: None,
         }
     }
 
@@ -172,6 +178,13 @@ impl App {
         let s = self.shared.open_session(host.clone(), self.vault.clone(), false, initial);
         self.tabs.push(Tab::Term { sess: s.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false, split: None });
         self.active = self.tabs.len() - 1;
+    }
+
+    pub fn open_agent(&mut self, spec: crate::local::LocalSpec) {
+        let s = self.shared.open_local(spec);
+        self.tabs.push(Tab::Term { sess: s.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false, split: None });
+        self.active = self.tabs.len() - 1;
+        self.side_panel = true;
     }
 
     pub fn open_sftp(&mut self, host: Option<&Host>) {
@@ -554,6 +567,7 @@ impl App {
         let theme_idx = self.vault.settings.term_theme.min(self.themes.len() - 1);
         let font = self.vault.settings.font_size;
         let cos = self.vault.settings.copy_on_select;
+        let confirm_paste = self.vault.settings.confirm_paste;
         let split_sess = match &self.tabs[idx] {
             Tab::Term { split: Some((id, _)), .. } => self.shared.session(*id),
             _ => None,
@@ -569,12 +583,12 @@ impl App {
         {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left));
             let Tab::Term { view, .. } = &mut self.tabs[idx] else { return };
-            outs.push((s.clone(), term::show(&mut child, &s, view, &self.themes[theme_idx], font, cos)));
+            outs.push((s.clone(), term::show(&mut child, &s, view, &self.themes[theme_idx], font, cos, confirm_paste)));
         }
         if let Some(s2) = split_sess {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right));
             if let Tab::Term { split: Some((_, view2)), .. } = &mut self.tabs[idx] {
-                outs.push((s2.clone(), term::show(&mut child, &s2, view2, &self.themes[theme_idx], font, cos)));
+                outs.push((s2.clone(), term::show(&mut child, &s2, view2, &self.themes[theme_idx], font, cos, confirm_paste)));
             }
         }
         for (target, out) in outs {
@@ -582,10 +596,13 @@ impl App {
                 ui.ctx().copy_text(t);
                 self.toast("Copied", true);
             }
+            if let Some(text) = out.paste_to_confirm {
+                self.paste_confirm = Some((target.id, text, false));
+            }
             if !out.input.is_empty() {
                 if self.broadcast {
                     for other in self.shared.sessions.lock().unwrap().iter() {
-                        if other.state() == SessState::Connected {
+                        if other.state() == SessState::Connected && other.local.is_none() {
                             other.send(out.input.clone());
                         }
                     }
@@ -596,7 +613,10 @@ impl App {
         }
         // files dropped on a terminal: offer to upload through SFTP
         let dropped: Vec<std::path::PathBuf> = ui.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && s.local.is_some() {
+            let paths: Vec<String> = dropped.iter().map(|p| shell_words::quote(&p.to_string_lossy()).into_owned()).collect();
+            s.send(format!("{} ", paths.join(" ")));
+        } else if !dropped.is_empty() {
             let host = s.host.clone();
             self.open_sftp(Some(&host));
             self.toast("Opened the file browser. Drop the files on the server side to upload.", true);
@@ -615,6 +635,9 @@ impl App {
             return;
         }
         let Some(s) = self.shared.session(*sess) else { return };
+        if s.local.is_some() {
+            return;
+        }
         let host = self.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
         let ns = self.shared.open_session(host, self.vault.clone(), false, None);
         if let Some(Tab::Term { split, .. }) = self.tabs.get_mut(idx) {
@@ -626,9 +649,14 @@ impl App {
         let Tab::Term { sess, .. } = &self.tabs[idx] else { return };
         let old = *sess;
         let Some(s) = self.shared.session(old) else { return };
-        let host = self.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
         self.shared.close_session(old);
-        let ns = self.shared.open_session(host, self.vault.clone(), false, None);
+        let ns = match s.local.clone() {
+            Some(spec) => self.shared.open_local(spec),
+            None => {
+                let host = self.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
+                self.shared.open_session(host, self.vault.clone(), false, None)
+            }
+        };
         self.tabs[idx] = Tab::Term { sess: ns.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false, split: None };
     }
 
@@ -675,6 +703,7 @@ impl App {
             ("Apps", Page::Apps),
             ("Monitor", Page::Monitor),
             ("AI agents (MCP)", Page::Agents),
+            ("Agent chat (Claude Code, Codex)", Page::AgentChat),
             ("Settings", Page::Settings),
         ] {
             if q.is_empty() || name.to_lowercase().contains(&q.to_lowercase()) {
@@ -786,6 +815,128 @@ impl App {
         let palette = [[88, 140, 255], [240, 120, 90], [120, 200, 140], [170, 130, 240], [90, 200, 220], [230, 110, 170], [240, 170, 90]];
         let color = palette[self.vault.hosts.len() % palette.len()];
         self.editor = Some(HostEditor { host: Host { color, ..Default::default() }, is_new: true, show_pw: false, tags: String::new() });
+    }
+
+    fn paste_confirm_ui(&mut self, ctx: &egui::Context) {
+        let Some((sess, text, mut dont_ask)) = self.paste_confirm.take() else { return };
+        let lines: Vec<&str> = text.trim_end_matches('\r').split('\r').collect();
+        let mut answer = None;
+        egui::Window::new("paste-confirm")
+            .title_bar(false)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size([520.0, 0.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new(format!("Paste {} lines?", lines.len())).strong().size(16.0).color(pal::TEXT));
+                ui.label(RichText::new("Each line runs as a command as soon as it is pasted.").size(12.5).color(pal::MUTED));
+                ui.add_space(6.0);
+                egui::Frame::new().fill(pal::TOP).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for l in lines.iter().take(200) {
+                            ui.label(RichText::new(*l).monospace().size(12.0).color(pal::TEXT));
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.checkbox(&mut dont_ask, "Don't ask again");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(kit::primary_button("Paste")).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            None => self.paste_confirm = Some((sess, text, dont_ask)),
+            Some(go) => {
+                if go {
+                    if let Some(s) = self.shared.session(sess) {
+                        s.send(text);
+                    }
+                }
+                if dont_ask && go {
+                    self.vault.settings.confirm_paste = false;
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn approvals_ui(&mut self, ctx: &egui::Context) {
+        let pending = {
+            let list = self.shared.approvals.lock().unwrap();
+            list.first().map(|a| (a.id, a.tool.clone(), a.summary.clone(), a.details.clone(), list.len()))
+        };
+        let Some((id, tool, summary, details, count)) = pending else {
+            self.approval_seen = None;
+            return;
+        };
+        if self.approval_seen != Some(id) {
+            self.approval_seen = Some(id);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+        }
+        egui::Area::new(egui::Id::new("approval-backdrop")).order(egui::Order::Middle).fixed_pos(Pos2::ZERO).show(ctx, |ui| {
+            let screen = ctx.screen_rect();
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+            ui.allocate_rect(screen, Sense::click());
+        });
+        let mut answer = None;
+        egui::Window::new("approval")
+            .title_bar(false)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size([520.0, 0.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("\u{EB5A}").size(22.0).color(pal::ACCENT));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("An AI agent wants to do something").strong().size(16.0).color(pal::TEXT));
+                        ui.label(RichText::new(if count > 1 { format!("{count} requests are waiting") } else { "Check it before you allow it".into() }).size(12.0).color(pal::MUTED));
+                    });
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new(&tool).monospace().size(14.0).color(pal::ACCENT));
+                ui.add(egui::Label::new(RichText::new(&summary).color(pal::TEXT)).wrap());
+                ui.add_space(6.0);
+                egui::Frame::new().fill(pal::TOP).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&details).monospace().size(11.5).color(pal::MUTED)).wrap());
+                    });
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Allow").strong().color(Color32::WHITE)).fill(pal::ACCENT).min_size(Vec2::new(120.0, 32.0))).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.add(egui::Button::new("Deny").min_size(Vec2::new(100.0, 32.0))).clicked() {
+                        answer = Some(false);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.link(RichText::new("Change when Burrow asks").size(12.0)).clicked() {
+                            self.active = 0;
+                            self.page = Page::Agents;
+                        }
+                    });
+                });
+            });
+        if let Some(ok) = answer {
+            let mut list = self.shared.approvals.lock().unwrap();
+            if let Some(pos) = list.iter().position(|a| a.id == id) {
+                let a = list.remove(pos);
+                let _ = a.reply.send(ok);
+            }
+        }
     }
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
@@ -921,10 +1072,16 @@ impl eframe::App for App {
         }
 
         self.palette_ui(ctx);
+        self.paste_confirm_ui(ctx);
+        self.approvals_ui(ctx);
         self.toasts_ui(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let local: Vec<u64> = self.shared.sessions.lock().unwrap().iter().filter(|s| s.local.is_some()).map(|s| s.id).collect();
+        for id in local {
+            self.shared.close_session(id);
+        }
         if self.dirty {
             self.save_now();
         }

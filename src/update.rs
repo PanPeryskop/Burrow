@@ -13,7 +13,7 @@ pub enum State {
     Idle,
     Checking,
     UpToDate,
-    Available { version: String, page: String, asset: Option<String>, checksum: Option<String> },
+    Available { version: String, page: String, asset: Option<String>, checksum: Option<String>, signature: Option<String> },
     Downloading { version: String, percent: u8 },
     /// The installer is running; the window should close.
     Installing,
@@ -54,9 +54,74 @@ fn asset_suffix() -> &'static str {
     }
 }
 
+fn matches_arch(url: &str) -> bool {
+    let name = url.rsplit('/').next().unwrap_or(url).to_lowercase();
+    let arm = name.contains("arm64") || name.contains("aarch64");
+    if !cfg!(windows) && !arm && !name.contains("x64") && !name.contains("x86_64") && !name.contains("amd64") {
+        return true;
+    }
+    arm == (std::env::consts::ARCH == "aarch64")
+}
+
 fn parse_checksum(text: &str) -> Option<String> {
     let token = text.split_whitespace().next()?.to_ascii_lowercase();
     (token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit())).then_some(token)
+}
+
+const UPDATE_KEY: &str = include_str!("../assets/update-key.pub");
+const SIGNING_ENV: &str = "BURROW_UPDATE_KEY";
+
+fn b64() -> base64::engine::GeneralPurpose {
+    base64::engine::general_purpose::STANDARD
+}
+
+fn verify_with(public_key: &str, data: &[u8], signature: &str) -> anyhow::Result<()> {
+    use base64::Engine;
+    use ed25519_dalek::Verifier;
+    let key: [u8; 32] = b64().decode(public_key.trim())?.try_into().map_err(|_| anyhow::anyhow!("the built-in update key is damaged"))?;
+    let sig: [u8; 64] = b64().decode(signature.trim())?.try_into().map_err(|_| anyhow::anyhow!("the update signature is damaged"))?;
+    ed25519_dalek::VerifyingKey::from_bytes(&key)?
+        .verify(data, &ed25519_dalek::Signature::from_bytes(&sig))
+        .map_err(|_| anyhow::anyhow!("the update is not signed by the Burrow release key"))
+}
+
+fn verify_signature(data: &[u8], signature: &str) -> anyhow::Result<()> {
+    verify_with(UPDATE_KEY, data, signature)
+}
+
+fn signing_key(seed: &str) -> anyhow::Result<ed25519_dalek::SigningKey> {
+    use base64::Engine;
+    let seed: [u8; 32] = b64().decode(seed.trim())?.try_into().map_err(|_| anyhow::anyhow!("{SIGNING_ENV} must be the base64 key written by --gen-update-key"))?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+}
+
+pub fn generate_key(dir: &std::path::Path) -> anyhow::Result<String> {
+    use base64::Engine;
+    use rand::RngCore;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("update-signing.key");
+    if path.exists() {
+        anyhow::bail!("{} already exists; move it away first", path.display());
+    }
+    crate::secure::write_private(&path, b64().encode(seed).as_bytes())?;
+    Ok(b64().encode(key.verifying_key().to_bytes()))
+}
+
+pub fn sign_file(path: &std::path::Path) -> anyhow::Result<()> {
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+    let key = signing_key(&std::env::var(SIGNING_ENV).map_err(|_| anyhow::anyhow!("set {SIGNING_ENV} to the signing key"))?)?;
+    if b64().encode(key.verifying_key().to_bytes()) != UPDATE_KEY.trim() {
+        anyhow::bail!("{SIGNING_ENV} does not match assets/update-key.pub");
+    }
+    let sig = key.sign(&std::fs::read(path)?);
+    let mut out = path.as_os_str().to_owned();
+    out.push(".sig");
+    std::fs::write(std::path::PathBuf::from(out), b64().encode(sig.to_bytes()))?;
+    Ok(())
 }
 
 fn agent() -> ureq::Agent {
@@ -88,9 +153,10 @@ impl Updater {
                     return Ok(State::UpToDate);
                 }
                 let urls: Vec<&str> = v["assets"].as_array().into_iter().flatten().filter_map(|a| a["browser_download_url"].as_str()).collect();
-                let asset = urls.iter().find(|u| u.ends_with(asset_suffix())).map(|u| u.to_string());
+                let asset = urls.iter().find(|u| u.ends_with(asset_suffix()) && matches_arch(u)).map(|u| u.to_string());
                 let checksum = asset.as_ref().and_then(|a| urls.iter().find(|u| **u == format!("{a}.sha256"))).map(|u| u.to_string());
-                Ok(State::Available { version: tag.trim_start_matches('v').to_string(), page: v["html_url"].as_str().unwrap_or("").to_string(), asset, checksum })
+                let signature = checksum.as_ref().and_then(|c| urls.iter().find(|u| **u == format!("{c}.sig"))).map(|u| u.to_string());
+                Ok(State::Available { version: tag.trim_start_matches('v').to_string(), page: v["html_url"].as_str().unwrap_or("").to_string(), asset, checksum, signature })
             })();
             me.set(res.unwrap_or_else(|e| State::Error(format!("Could not check for updates: {e}"))), &ctx);
         });
@@ -98,8 +164,8 @@ impl Updater {
 
     /// Download and start the installer (Windows), or open the release page.
     pub fn install(&self, ctx: &egui::Context) {
-        let State::Available { version, page, asset, checksum } = self.get() else { return };
-        let (Some(url), Some(sum_url)) = (asset.filter(|_| cfg!(windows)), checksum) else {
+        let State::Available { version, page, asset, checksum, signature } = self.get() else { return };
+        let (Some(url), Some(sum_url), Some(sig_url)) = (asset.filter(|_| cfg!(windows)), checksum, signature) else {
             crate::files::open_with_system(&page);
             return;
         };
@@ -109,7 +175,9 @@ impl Updater {
             let res = (|| -> anyhow::Result<()> {
                 use sha2::Digest;
                 use std::io::{Read, Write};
-                let expected = parse_checksum(&agent().get(&sum_url).call()?.into_string()?).ok_or_else(|| anyhow::anyhow!("the release has no valid checksum"))?;
+                let sums = agent().get(&sum_url).call()?.into_string()?;
+                verify_signature(sums.as_bytes(), &agent().get(&sig_url).call()?.into_string()?)?;
+                let expected = parse_checksum(&sums).ok_or_else(|| anyhow::anyhow!("the release has no valid checksum"))?;
                 let resp = agent().get(&url).call()?;
                 let total: u64 = resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0);
                 let path = std::env::temp_dir().join(format!("burrow-{version}-setup.exe"));
@@ -157,6 +225,28 @@ mod tests {
         assert!(!super::newer("v0.1.0", "0.1.0"));
         assert!(!super::newer("0.0.9", "0.1.0"));
         assert!(super::newer("1.0", "0.9.9"));
+    }
+
+    #[test]
+    fn signatures_verify() {
+        use base64::Engine;
+        use ed25519_dalek::Signer;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let public = super::b64().encode(key.verifying_key().to_bytes());
+        let data = b"abc  burrow_x64-setup.exe";
+        let sig = super::b64().encode(key.sign(data).to_bytes());
+        assert!(super::verify_with(&public, data, &sig).is_ok());
+        assert!(super::verify_with(&public, b"tampered", &sig).is_err());
+        assert!(super::signing_key(&super::b64().encode([7u8; 32])).is_ok());
+    }
+
+    #[test]
+    fn picks_installer_for_this_cpu() {
+        let x64 = "https://x/burrow_0.3.0_x64-setup.exe";
+        let arm = "https://x/burrow_0.3.0_arm64-setup.exe";
+        let native_arm = std::env::consts::ARCH == "aarch64";
+        assert_eq!(super::matches_arch(x64), !native_arm);
+        assert_eq!(super::matches_arch(arm), native_arm);
     }
 
     #[test]

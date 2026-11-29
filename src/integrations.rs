@@ -232,6 +232,15 @@ fn claude(args: &[&str]) -> Result<std::process::Output> {
     cmd.output().map_err(|e| anyhow!("could not run claude: {e}"))
 }
 
+pub fn claude_has_burrow(exe: &str) -> bool {
+    let cfg = read_json(&dirs::home_dir().unwrap_or_default().join(".claude.json")).unwrap_or(json!({}));
+    cfg["mcpServers"][SERVER]["command"].as_str().is_some_and(|c| same_path(c, exe))
+}
+
+pub fn codex_has_burrow(exe: &str) -> bool {
+    matches!(codex_status(exe), Ok(Status::Added))
+}
+
 fn claude_code_status(exe: &str) -> Result<Status> {
     let installed = claude(&["--version"]).map(|o| o.status.success()).unwrap_or(false);
     if !installed {

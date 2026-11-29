@@ -5,7 +5,8 @@ Burrow is a desktop app for working with your servers over SSH. Save your server
 ## What you can do
 
 - **Terminals.** Open as many server terminals as you like in tabs, or split one tab into two side by side (Ctrl+Shift+D). Pick a color theme and font size, scroll back through output, and type into all open terminals at once when you need to.
-- **Files.** Browse your computer and a server side by side. Drag and drop to copy, edit text files in place, zip and unzip, change permissions.
+- **Files.** Browse your computer and a server side by side. Drag and drop to copy, edit text files in place, zip and unzip, change permissions. Whole folders travel as one compressed stream, so thousands of small files go over in seconds; single files go several at a time and pick up where they stopped if the connection drops.
+- **Agent chat.** Run Claude Code or Codex in a tab inside Burrow, in the folder you choose. It gets Burrow's tools automatically, and a side panel shows every action it takes on your servers.
 - **Apps.** Deploy a project folder to a server in one click. Burrow recognizes Node.js, Python, static sites and Docker projects, installs dependencies, keeps the app running, keeps older versions and rolls back automatically if a new version doesn't start. Add a domain and it gets HTTPS on its own.
 - **Monitor.** See load, memory and disk of all your servers on one screen.
 - **Tunnels.** Reach a database or web panel on a server as if it ran on your computer, or route your traffic through a server with a SOCKS proxy. Tunnels can start automatically with the app.
@@ -23,7 +24,7 @@ Download the installer for your system from the [Releases](../../releases) page:
 - **macOS:** the `.dmg` file. Open it and drag Burrow to Applications.
 - **Linux:** the `.AppImage` (make it executable and run it) or the `.deb` package.
 
-Burrow checks for new versions when it starts and shows an **Update** button when one is out. On Windows it installs the update and restarts by itself. You can turn this off in Settings.
+Burrow checks for new versions when it starts and shows an **Update** button when one is out. On Windows it installs the update and restarts by itself, but only after checking that the installer is signed with the Burrow release key. You can turn this off in Settings.
 
 ## Getting started
 
@@ -47,7 +48,7 @@ Burrow includes an MCP server, the standard way AI apps connect to tools. Once c
 2. Click **Connect** next to your app: Claude Code, Claude Desktop, Codex, Cursor, Windsurf or Gemini CLI. Burrow updates that app's settings for you and keeps a backup of the old file.
 3. Restart the AI app.
 
-You decide what assistants may do: run commands, change files, deploy apps, edit your saved hosts, control terminals in the app, or see passwords (off by default). You can also block specific servers. Every action an assistant takes is listed under the bell icon at the top right.
+You decide what assistants may do: run commands, change files, deploy apps, edit your saved hosts, control terminals in the app, or see passwords (off by default). Each server can be blocked, read only or fully open to agents. Turn on **Ask me first** and Burrow shows risky actions (or every change) and waits for your Allow or Deny. Every action an assistant takes is listed under the bell icon at the top right.
 
 For other MCP apps, see `mcp/claude_desktop_config.example.json`. The `skill/burrow` folder contains a guide that teaches Claude how to work with Burrow well; copy it to `~/.claude/skills/burrow/`.
 

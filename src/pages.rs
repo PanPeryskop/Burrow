@@ -30,6 +30,7 @@ pub struct PageState {
     pub mcp: Arc<Mutex<McpUi>>,
     pub apps: crate::apps_page::AppsState,
     pub monitor: crate::apps_page::MonitorState,
+    pub agent_chat: crate::agent_page::AgentChatState,
 }
 
 /// One-click MCP setup state, filled in by a background thread.
@@ -158,6 +159,7 @@ pub fn vault(app: &mut App, ui: &mut egui::Ui) {
             Page::Apps => crate::apps_page::apps_page(app, ui),
             Page::Monitor => crate::apps_page::monitor_page(app, ui),
             Page::Agents => agents_page(app, ui),
+            Page::AgentChat => crate::agent_page::agent_page(app, ui),
             Page::Settings => settings_page(app, ui),
         }
     });
@@ -195,6 +197,8 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(10.0);
     ui.separator();
     ui.add_space(6.0);
+    nav(ui, app, egui_phosphor::regular::ROBOT, "Agent chat", Page::AgentChat);
+    ui.add_space(2.0);
     nav(ui, app, "\u{EB5A}", "AI Agents (MCP)", Page::Agents);
     ui.add_space(2.0);
     nav(ui, app, "\u{E272}", "Settings", Page::Settings);
@@ -698,6 +702,9 @@ fn host_editor(app: &mut App, ui: &mut egui::Ui) {
         section(ui, "More", |ui| {
             toggle_row(ui, "\u{E46A}", "Favorite", &mut h.favorite);
             toggle_row(ui, "\u{EB5A}", "AI agents may use this host", &mut h.agent_access);
+            if h.agent_access {
+                toggle_row(ui, "\u{E220}", "Agents may only look (read only)", &mut h.agent_read_only);
+            }
             ui.add_space(4.0);
             ui.add(egui::TextEdit::multiline(&mut h.notes).hint_text("Notes").desired_rows(3).desired_width(f32::INFINITY));
         });
@@ -1124,7 +1131,25 @@ fn run_snippet(app: &mut App, s: &Snippet) {
 }
 
 fn known_hosts_page(app: &mut App, ui: &mut egui::Ui) {
-    page_title(ui, "Known Hosts", "Server identities seen before. If one changes unexpectedly you will be warned before connecting.");
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| page_title(ui, "Known Hosts", "Server identities seen before. If one changes unexpectedly you will be warned before connecting."));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("\u{E030}  Import ~/.ssh/known_hosts").on_hover_text("Trust the servers your other SSH tools already know").clicked() {
+                let path = dirs::home_dir().unwrap_or_default().join(".ssh").join("known_hosts");
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let found = model::parse_known_hosts(&text);
+                        let before = app.vault.known_hosts.len();
+                        model::merge(&mut app.vault, model::Vault { known_hosts: found, ..Default::default() });
+                        let added = app.vault.known_hosts.len() - before;
+                        app.save();
+                        app.toast(format!("Imported {added} server identit{}", if added == 1 { "y" } else { "ies" }), true);
+                    }
+                    Err(e) => app.toast(format!("{}: {e}", path.display()), false),
+                }
+            }
+        });
+    });
     let mut remove = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         if app.vault.known_hosts.is_empty() {
@@ -1245,18 +1270,35 @@ fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                 changed |= ui.checkbox(&mut a.allow_deploy, "Deploy and manage apps on servers").changed();
                 changed |= ui.checkbox(&mut a.allow_secrets, "See and set passwords / private keys (not recommended)").changed();
             });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Ask me first").strong().color(pal::TEXT));
+            ui.label(RichText::new("Burrow shows the action and waits for your Allow or Deny. The window has to be open for that.").size(12.0).color(pal::MUTED));
+            for level in [model::ConfirmLevel::Off, model::ConfirmLevel::Risky, model::ConfirmLevel::Changes] {
+                changed |= ui.radio_value(&mut app.vault.settings.agent.confirm, level, level.label()).changed();
+            }
             if changed {
                 app.dirty = true;
             }
-            ui.add_space(6.0);
-            ui.label(RichText::new("Per server: open a host and switch “AI agents may use this host” off to keep it private.").size(12.0).color(pal::MUTED));
-            ui.horizontal_wrapped(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Per server").strong().color(pal::TEXT));
+            ui.label(RichText::new("Read only lets agents list and read files and terminals, but not change anything or run commands.").size(12.0).color(pal::MUTED));
+            egui::Grid::new("agent-hosts").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                let levels = ["Blocked", "Read only", "Full access"];
                 for h in app.vault.hosts.iter_mut() {
-                    let mut on = h.agent_access;
-                    if ui.checkbox(&mut on, h.display_name()).changed() {
-                        h.agent_access = on;
+                    ui.label(RichText::new(h.display_name()).color(pal::TEXT));
+                    let current = if !h.agent_access { 0 } else if h.agent_read_only { 1 } else { 2 };
+                    let mut pick = current;
+                    egui::ComboBox::from_id_salt(("agent-level", &h.id)).width(150.0).selected_text(levels[pick]).show_ui(ui, |ui| {
+                        for (i, label) in levels.iter().enumerate() {
+                            ui.selectable_value(&mut pick, i, *label);
+                        }
+                    });
+                    if pick != current {
+                        h.agent_access = pick > 0;
+                        h.agent_read_only = pick == 1;
                         app.dirty = true;
                     }
+                    ui.end_row();
                 }
             });
         });
@@ -1359,6 +1401,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                 changed |= ui.add(egui::DragValue::new(&mut s.scrollback).range(500..=100000).speed(100)).changed();
             });
             changed |= ui.checkbox(&mut s.copy_on_select, "Copy text as soon as it is selected").changed();
+            changed |= ui.checkbox(&mut s.confirm_paste, "Ask before pasting several lines (they would run as commands)").changed();
             ui.add_space(8.0);
             let theme = &app.themes[s.term_theme.min(app.themes.len() - 1)];
             crate::term::preview(ui, theme, s.font_size);
@@ -1458,6 +1501,10 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui) {
 
 /// Right-hand panel next to a terminal: snippets, session info, look.
 pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
+    if s.local.is_some() {
+        crate::agent_page::agent_side(app, ui, s);
+        return;
+    }
     ui.horizontal(|ui| {
         for (i, (icon, tip)) in [("\u{E860}", "Snippets"), ("\u{E2CE}", "Session"), ("\u{E6C8}", "Look")].iter().enumerate() {
             let sel = app.side_tab == i as u8;

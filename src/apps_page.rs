@@ -144,6 +144,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
                     ("Build command", &mut ed.app.build_command, "detected, e.g. npm run build"),
                     ("Start command", &mut ed.app.start_command, "detected, e.g. npm start (gets $PORT)"),
                     ("Folder on server", &mut ed.app.remote_dir, "~/apps/<name>"),
+                    ("Health check path", &mut ed.app.health_path, "/ or e.g. /healthz"),
                 ] {
                     ui.label(label);
                     ui.add(egui::TextEdit::singleline(field).hint_text(hint).desired_width(320.0));

@@ -1,0 +1,297 @@
+use crate::model::{self, AgentKind, Host};
+use crate::ssh::{SessState, TermCmd, TermSession};
+use anyhow::{anyhow, bail, Result};
+use portable_pty::{CommandBuilder, PtySize};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalSpec {
+    pub kind: AgentKind,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub custom: String,
+}
+
+impl LocalSpec {
+    pub fn title(&self) -> String {
+        match self.kind {
+            AgentKind::Custom => self.custom.split_whitespace().next().unwrap_or("Command").to_string(),
+            k => k.label().to_string(),
+        }
+    }
+}
+
+struct Launch {
+    program: PathBuf,
+    args: Vec<String>,
+    type_prompt: Option<String>,
+}
+
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".claude").join("local"));
+        dirs.push(home.join(".npm-global").join("bin"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    dirs
+}
+
+pub fn find_program(name: &str) -> Option<PathBuf> {
+    let candidate = Path::new(name);
+    if candidate.components().count() > 1 {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()).split(';').filter(|e| !e.is_empty()).map(|e| e.to_lowercase()).collect()
+    } else {
+        vec![String::new()]
+    };
+    for dir in search_dirs() {
+        for ext in &exts {
+            let p = dir.join(format!("{name}{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn npm_script(shim: &Path, package: &str, files: &[&str]) -> Option<PathBuf> {
+    let base = shim.parent()?.join("node_modules").join(package);
+    files.iter().map(|f| base.join(f)).find(|p| p.is_file())
+}
+
+fn resolve(name: &str, package: Option<(&str, &[&str])>, mut args: Vec<String>, prompt: &str) -> Result<Launch> {
+    let found = find_program(name).ok_or_else(|| anyhow!("“{name}” was not found on this computer"))?;
+    let ext = found.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let shim = cfg!(windows) && (ext == "cmd" || ext == "bat" || ext == "ps1");
+    if !shim {
+        if !prompt.is_empty() {
+            args.insert(0, prompt.to_string());
+        }
+        return Ok(Launch { program: found, args, type_prompt: None });
+    }
+    if let (Some((pkg, files)), Some(node)) = (package, find_program("node")) {
+        if let Some(script) = npm_script(&found, pkg, files) {
+            let mut all = vec![script.to_string_lossy().to_string()];
+            if !prompt.is_empty() {
+                all.push(prompt.to_string());
+            }
+            all.extend(args);
+            return Ok(Launch { program: node, args: all, type_prompt: None });
+        }
+    }
+    let mut all = vec!["/C".to_string(), found.to_string_lossy().to_string()];
+    all.extend(args);
+    Ok(Launch { program: PathBuf::from("cmd.exe"), args: all, type_prompt: (!prompt.is_empty()).then(|| prompt.to_string()) })
+}
+
+fn claude_mcp_config(exe: &str) -> Result<Vec<String>> {
+    if crate::integrations::claude_has_burrow(exe) {
+        return Ok(vec![]);
+    }
+    let path = model::data_dir().join("agent-mcp.json");
+    let cfg = serde_json::json!({"mcpServers": {"burrow": {"command": exe, "args": ["--mcp"]}}});
+    std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
+    Ok(vec!["--mcp-config".into(), path.to_string_lossy().to_string()])
+}
+
+fn codex_mcp_config(exe: &str) -> Vec<String> {
+    if crate::integrations::codex_has_burrow(exe) {
+        return vec![];
+    }
+    let command = serde_json::to_string(exe).unwrap_or_default();
+    vec!["-c".into(), format!("mcp_servers.burrow.command={command}"), "-c".into(), "mcp_servers.burrow.args=[\"--mcp\"]".into()]
+}
+
+fn launch(spec: &LocalSpec, exe: &str) -> Result<Launch> {
+    let prompt = spec.prompt.trim();
+    match spec.kind {
+        AgentKind::ClaudeCode => resolve("claude", Some(("@anthropic-ai/claude-code", &["cli.js"])), claude_mcp_config(exe)?, prompt),
+        AgentKind::Codex => resolve("codex", Some(("@openai/codex", &["bin/codex.js", "bin/codex"])), codex_mcp_config(exe), prompt),
+        AgentKind::Custom => {
+            let words = shell_words::split(&spec.custom).map_err(|e| anyhow!("Could not read the command: {e}"))?;
+            let Some((program, args)) = words.split_first() else { bail!("Type the command to run") };
+            let mut l = resolve(program, None, args.to_vec(), "")?;
+            if !prompt.is_empty() {
+                l.type_prompt = Some(prompt.to_string());
+            }
+            Ok(l)
+        }
+    }
+}
+
+pub fn spawn(spec: LocalSpec, exe: String, scrollback: usize, repaint: impl Fn() + Send + Sync + 'static) -> Arc<TermSession> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let host = Host {
+        id: format!("local-{}", uuid::Uuid::new_v4().simple()),
+        label: spec.title(),
+        address: "this computer".into(),
+        color: [217, 119, 87],
+        agent_access: false,
+        ..Default::default()
+    };
+    let sess = Arc::new(TermSession {
+        id: crate::ssh::next_session_id(),
+        host,
+        parser: Mutex::new(vt100::Parser::new(32, 120, scrollback)),
+        tx,
+        state: Mutex::new(SessState::Connecting),
+        by_agent: false,
+        output_bytes: AtomicU64::new(0),
+        last_output: Mutex::new(Instant::now()),
+        started: model::now(),
+        local: Some(spec.clone()),
+    });
+    let s = sess.clone();
+    let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(repaint);
+    std::thread::spawn(move || {
+        if let Err(e) = run(&s, &spec, &exe, rx, repaint.clone()) {
+            s.parser.lock().unwrap().process(format!("\x1b[31m{e}\x1b[0m\r\n").as_bytes());
+            *s.state.lock().unwrap() = SessState::Closed(e.to_string());
+            repaint();
+        }
+    });
+    sess
+}
+
+fn run(s: &Arc<TermSession>, spec: &LocalSpec, exe: &str, mut rx: tokio::sync::mpsc::UnboundedReceiver<TermCmd>, repaint: Arc<dyn Fn() + Send + Sync>) -> Result<()> {
+    if !spec.cwd.is_dir() {
+        bail!("The folder {} does not exist", spec.cwd.display());
+    }
+    let l = launch(spec, exe)?;
+    let (rows, cols) = s.parser.lock().unwrap().screen().size();
+    let pair = portable_pty::native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| anyhow!("Could not open a terminal: {e}"))?;
+    let mut cmd = CommandBuilder::new(&l.program);
+    cmd.args(&l.args);
+    cmd.cwd(&spec.cwd);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("BURROW_AGENT", "1");
+    let mut child = pair.slave.spawn_command(cmd).map_err(|e| anyhow!("Could not start {}: {e}", l.program.display()))?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow!("{e}"))?;
+    let mut writer = pair.master.take_writer().map_err(|e| anyhow!("{e}"))?;
+    let master = Arc::new(Mutex::new(Some(pair.master)));
+    let mut killer = child.clone_killer();
+    *s.state.lock().unwrap() = SessState::Connected;
+    repaint();
+
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (s2, m2, r2, title, stopped2) = (s.clone(), master.clone(), repaint.clone(), spec.title(), stopped.clone());
+    std::thread::spawn(move || {
+        let status = child.wait();
+        std::thread::sleep(Duration::from_millis(300));
+        m2.lock().unwrap().take();
+        let why = match status {
+            _ if stopped2.load(Ordering::Relaxed) => format!("{title} stopped"),
+            Ok(st) if st.success() => format!("{title} finished"),
+            Ok(st) => format!("{title} exited with code {}", st.exit_code()),
+            Err(e) => format!("{title} stopped: {e}"),
+        };
+        s2.parser.lock().unwrap().process(format!("\r\n\x1b[90m[{why}. Press Enter or click Reconnect to start it again]\x1b[0m\r\n").as_bytes());
+        *s2.state.lock().unwrap() = SessState::Closed(why);
+        r2();
+    });
+
+    let m3 = master.clone();
+    std::thread::spawn(move || {
+        while let Some(cmd) = rx.blocking_recv() {
+            match cmd {
+                TermCmd::Data(b) => {
+                    if writer.write_all(&b).and_then(|_| writer.flush()).is_err() {
+                        break;
+                    }
+                }
+                TermCmd::Resize(c, r) => {
+                    if let Some(m) = m3.lock().unwrap().as_ref() {
+                        let _ = m.resize(PtySize { rows: r, cols: c, pixel_width: 0, pixel_height: 0 });
+                    }
+                }
+                TermCmd::Close => break,
+            }
+        }
+        stopped.store(true, Ordering::Relaxed);
+        let _ = killer.kill();
+    });
+
+    if let Some(text) = l.type_prompt {
+        let s3 = s.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(100));
+                let got = s3.output_bytes.load(Ordering::Relaxed) > 0;
+                if got && s3.last_output.lock().unwrap().elapsed() > Duration::from_millis(1500) {
+                    break;
+                }
+            }
+            s3.send(text.replace('\n', " "));
+            std::thread::sleep(Duration::from_millis(150));
+            s3.send("\r");
+        });
+    }
+
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let reply = {
+            let mut p = s.parser.lock().unwrap();
+            p.process(&buf[..n]);
+            crate::term::replies(&buf[..n], p.screen())
+        };
+        if !reply.is_empty() {
+            s.send(reply);
+        }
+        s.output_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        *s.last_output.lock().unwrap() = Instant::now();
+        repaint();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles() {
+        let mut spec = LocalSpec { kind: AgentKind::ClaudeCode, cwd: PathBuf::from("."), prompt: String::new(), custom: String::new() };
+        assert_eq!(spec.title(), "Claude Code");
+        spec.kind = AgentKind::Custom;
+        spec.custom = "aider --model sonnet".into();
+        assert_eq!(spec.title(), "aider");
+    }
+
+    #[test]
+    fn runs_a_program_in_a_pty() {
+        let custom = if cfg!(windows) { "cmd /C echo burrow-pty-ok" } else { "sh -c 'echo burrow-pty-ok'" };
+        let spec = LocalSpec { kind: AgentKind::Custom, cwd: std::env::temp_dir(), prompt: String::new(), custom: custom.into() };
+        let s = spawn(spec, "burrow".into(), 100, || {});
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) && !matches!(s.state(), SessState::Closed(_)) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(matches!(s.state(), SessState::Closed(_)), "process did not finish");
+        assert!(s.screen_text().contains("burrow-pty-ok"), "{}", s.screen_text());
+    }
+
+    #[test]
+    fn missing_programs_are_reported() {
+        assert!(find_program("burrow-surely-not-installed-xyz").is_none());
+        let spec = LocalSpec { kind: AgentKind::Custom, cwd: std::env::temp_dir(), prompt: String::new(), custom: "burrow-surely-not-installed-xyz".into() };
+        assert!(launch(&spec, "burrow").is_err());
+    }
+}

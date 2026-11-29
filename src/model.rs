@@ -36,6 +36,7 @@ pub struct Host {
     pub favorite: bool,
     /// Whether AI agents (MCP) may use this host.
     pub agent_access: bool,
+    pub agent_read_only: bool,
     pub keepalive_secs: u32,
     /// Saved host to tunnel through (ProxyJump), by id. Empty: connect directly.
     pub jump_host: String,
@@ -61,6 +62,7 @@ impl Default for Host {
             startup_snippet: String::new(),
             favorite: false,
             agent_access: true,
+            agent_read_only: false,
             keepalive_secs: 30,
             jump_host: String::new(),
             last_connected: String::new(),
@@ -266,10 +268,56 @@ pub struct HistoryEntry {
     pub by_agent: bool,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfirmLevel {
+    #[default]
+    Off,
+    Risky,
+    Changes,
+}
+
+impl ConfirmLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            ConfirmLevel::Off => "Never ask",
+            ConfirmLevel::Risky => "Ask before deleting, deploying and other risky actions",
+            ConfirmLevel::Changes => "Ask before anything that changes something",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum AgentKind {
+    #[default]
+    ClaudeCode,
+    Codex,
+    Custom,
+}
+
+impl AgentKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentKind::ClaudeCode => "Claude Code",
+            AgentKind::Codex => "Codex",
+            AgentKind::Custom => "Other command",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AgentChatSettings {
+    pub kind: AgentKind,
+    pub folder: String,
+    pub custom_command: String,
+    pub recent_folders: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AgentSettings {
     pub enabled: bool,
+    pub confirm: ConfirmLevel,
     pub allow_exec: bool,
     pub allow_file_write: bool,
     pub allow_vault_edit: bool,
@@ -282,6 +330,7 @@ impl Default for AgentSettings {
     fn default() -> Self {
         AgentSettings {
             enabled: true,
+            confirm: ConfirmLevel::Off,
             allow_exec: true,
             allow_file_write: true,
             allow_vault_edit: true,
@@ -302,7 +351,9 @@ pub struct Settings {
     pub confirm_close: bool,
     pub copy_on_select: bool,
     pub check_updates: bool,
+    pub confirm_paste: bool,
     pub agent: AgentSettings,
+    pub agent_chat: AgentChatSettings,
 }
 
 impl Default for Settings {
@@ -315,7 +366,9 @@ impl Default for Settings {
             confirm_close: true,
             copy_on_select: false,
             check_updates: true,
+            confirm_paste: true,
             agent: AgentSettings::default(),
+            agent_chat: AgentChatSettings::default(),
         }
     }
 }
@@ -382,6 +435,7 @@ pub struct AppDef {
     /// Folder on the server; empty means ~/apps/<name>.
     pub remote_dir: String,
     pub port: u16,
+    pub health_path: String,
     pub install_command: String,
     pub build_command: String,
     pub start_command: String,
@@ -405,6 +459,7 @@ impl Default for AppDef {
             local_path: String::new(),
             remote_dir: String::new(),
             port: 3000,
+            health_path: "/".into(),
             install_command: String::new(),
             build_command: String::new(),
             start_command: String::new(),
@@ -816,11 +871,47 @@ pub fn merge(into: &mut Vault, other: Vault) -> usize {
         }
     }
     for k in other.known_hosts {
-        if !into.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
+        if !into.known_hosts.iter().any(|x| x.host.eq_ignore_ascii_case(&k.host) && x.port == k.port && x.fingerprint == k.fingerprint) {
             into.known_hosts.push(k);
         }
     }
     n
+}
+
+pub fn parse_known_hosts(text: &str) -> Vec<KnownHost> {
+    use base64::Engine;
+    use sha2::Digest;
+    let mut out: Vec<KnownHost> = vec![];
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(hosts), Some(key_type), Some(blob)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        if hosts.starts_with('|') {
+            continue;
+        }
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(blob) else { continue };
+        let fingerprint = format!("SHA256:{}", base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(&raw)));
+        for h in hosts.split(',') {
+            if h.contains(['*', '?', '!']) {
+                continue;
+            }
+            let (host, port) = match h.strip_prefix('[').and_then(|r| r.split_once("]:")) {
+                Some((host, port)) => match port.parse::<u16>() {
+                    Ok(p) => (host.to_string(), p),
+                    Err(_) => continue,
+                },
+                None => (h.to_string(), 22),
+            };
+            if host.is_empty() || out.iter().any(|k| k.host.eq_ignore_ascii_case(&host) && k.port == port && k.fingerprint == fingerprint) {
+                continue;
+            }
+            out.push(KnownHost { host, port, key_type: key_type.to_string(), fingerprint: fingerprint.clone(), added: now() });
+        }
+    }
+    out
 }
 
 fn merge_list<T: Clone + PartialEq, K: PartialEq>(base: &[T], ours: Vec<T>, theirs: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
@@ -857,7 +948,7 @@ pub fn merge3(base: &Vault, ours: Vault, theirs: Vault) -> Vault {
         keys: merge_list(&base.keys, ours.keys, theirs.keys, |x| x.id.clone()),
         snippets: merge_list(&base.snippets, ours.snippets, theirs.snippets, |x| x.id.clone()),
         forwards: merge_list(&base.forwards, ours.forwards, theirs.forwards, |x| x.id.clone()),
-        known_hosts: merge_list(&base.known_hosts, ours.known_hosts, theirs.known_hosts, |x| (x.host.to_lowercase(), x.port)),
+        known_hosts: merge_list(&base.known_hosts, ours.known_hosts, theirs.known_hosts, |x| (x.host.to_lowercase(), x.port, x.fingerprint.clone())),
         apps: merge_list(&base.apps, ours.apps, theirs.apps, |x| x.id.clone()),
         settings: if ours.settings == base.settings { theirs.settings } else { ours.settings },
         history,

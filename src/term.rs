@@ -155,6 +155,7 @@ pub struct TermResult {
     /// Bytes the user typed (the caller sends them, possibly to many sessions).
     pub input: Vec<u8>,
     pub copied: Option<String>,
+    pub paste_to_confirm: Option<String>,
 }
 
 fn key_bytes(key: Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
@@ -254,6 +255,24 @@ fn key_bytes(key: Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> 
     Some(s.into_bytes())
 }
 
+pub fn replies(data: &[u8], screen: &vt100::Screen) -> Vec<u8> {
+    let mut out = vec![];
+    let mut i = 0;
+    while let Some(pos) = data[i..].iter().position(|&b| b == 0x1b) {
+        let rest = &data[i + pos..];
+        if rest.starts_with(b"\x1b[6n") {
+            let (r, c) = screen.cursor_position();
+            out.extend_from_slice(format!("\x1b[{};{}R", r + 1, c + 1).as_bytes());
+        } else if rest.starts_with(b"\x1b[5n") {
+            out.extend_from_slice(b"\x1b[0n");
+        } else if rest.starts_with(b"\x1b[c") || rest.starts_with(b"\x1b[0c") {
+            out.extend_from_slice(b"\x1b[?1;2c");
+        }
+        i += pos + 1;
+    }
+    out
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     sess: &TermSession,
@@ -261,8 +280,9 @@ pub fn show(
     theme: &Theme,
     font_size: f32,
     copy_on_select: bool,
+    confirm_paste: bool,
 ) -> TermResult {
-    let mut out = TermResult { input: vec![], copied: None };
+    let mut out = TermResult { input: vec![], copied: None, paste_to_confirm: None };
     let rect = ui.available_rect_before_wrap();
     let id = ui.id().with(("term", sess.id));
     let resp = ui.interact(rect, id, Sense::click_and_drag());
@@ -535,7 +555,9 @@ pub fn show(
                 egui::Event::Cut => out.input.push(0x18),
                 egui::Event::Paste(s) => {
                     let s = s.replace("\x1b[200~", "").replace("\x1b[201~", "").replace("\r\n", "\r").replace('\n', "\r");
-                    if bracketed {
+                    if !bracketed && confirm_paste && s.trim_end_matches('\r').contains('\r') {
+                        out.paste_to_confirm = Some(s);
+                    } else if bracketed {
                         out.input.extend_from_slice(b"\x1b[200~");
                         out.input.extend_from_slice(s.as_bytes());
                         out.input.extend_from_slice(b"\x1b[201~");
