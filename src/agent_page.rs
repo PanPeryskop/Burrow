@@ -1,7 +1,8 @@
 use crate::app::{App, Page};
 use crate::local::{self, LocalSpec};
-use crate::model::{self, AgentKind};
+use crate::model::{self, AgentKind, Host};
 use crate::ssh::{SessState, TermCmd, TermSession};
+use crate::term::TermView;
 use crate::ui::{self as kit, pal};
 use egui::{RichText, Sense, Vec2};
 use std::path::PathBuf;
@@ -200,6 +201,150 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
         let spec = LocalSpec { kind: chat.kind, cwd: folder, prompt: std::mem::take(&mut app.pages.agent_chat.prompt), custom: chat.custom_command.clone() };
         app.dirty = true;
         app.open_agent(spec);
+    }
+}
+
+fn context_text(host: &Host, session_id: u64) -> String {
+    format!(
+        "# Working next to a Burrow terminal\n\n\
+         You run inside Burrow, in a panel beside the user's SSH terminal.\n\n\
+         - Server: {name} ({target}), Burrow host id `{id}`.\n\
+         - The user's terminal is Burrow session `{sid}`. If it is gone (they reconnected), call `app_list_terminals` and use the open one on this host.\n\n\
+         Use the Burrow MCP tools:\n\n\
+         - `app_read_terminal` with `session_id: {sid}` (add `scrollback_lines: 200` for history) to see what the user sees. When they say \"this\", \"here\", \"that error\" or \"what just happened\", read their terminal first.\n\
+         - `app_run_in_terminal` or `app_send_input` with `session_id: {sid}` to run something in their terminal, where they can watch it and where their current folder and shell state apply.\n\
+         - `run_command` with `host: \"{id}\"` for quick checks that don't need to appear in their terminal.\n\
+         - `read_file`, `write_file`, `list_directory`, `upload`, `download` with `host: \"{id}\"` for files.\n\n\
+         Keep answers short; the panel is narrow. Ask before anything destructive or hard to undo.\n",
+        name = host.display_name(),
+        target = host.target(),
+        id = host.id,
+        sid = session_id,
+    )
+}
+
+pub fn side_workspace(host: &Host, session_id: u64) -> std::io::Result<PathBuf> {
+    let slug: String = host.display_name().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let short: String = host.id.chars().take(6).collect();
+    let dir = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("BurrowAgents").join(format!("{}-{short}", slug.trim_matches('-')));
+    std::fs::create_dir_all(&dir)?;
+    let text = context_text(host, session_id);
+    std::fs::write(dir.join("CLAUDE.md"), &text)?;
+    std::fs::write(dir.join("AGENTS.md"), &text)?;
+    Ok(dir)
+}
+
+fn start_side_agent(app: &mut App, s: &Arc<TermSession>) {
+    let host = app.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
+    let dir = match side_workspace(&host, s.id) {
+        Ok(d) => d,
+        Err(e) => {
+            app.toast(format!("Could not prepare the agent folder: {e}"), false);
+            return;
+        }
+    };
+    let chat = &app.vault.settings.agent_chat;
+    let kind = if chat.kind == AgentKind::Custom && chat.custom_command.trim().is_empty() { AgentKind::ClaudeCode } else { chat.kind };
+    let a = app.shared.open_local(LocalSpec { kind, cwd: dir, prompt: String::new(), custom: chat.custom_command.clone() });
+    app.side_agents.insert(s.id, a.id);
+    app.side_views.insert(a.id, TermView { focus_next: true, ..Default::default() });
+}
+
+pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
+    if app.pages.agent_chat.found.is_none() {
+        refresh(&mut app.pages.agent_chat);
+    }
+    let agent = app.side_agents.get(&s.id).and_then(|id| app.shared.session(*id));
+    let host = app.vault.host_by_id(&s.host.id).cloned();
+    let Some(agent) = agent else {
+        ui.label(RichText::new(format!("Agent for {}", s.host.display_name())).strong().size(15.0).color(pal::TEXT));
+        ui.label(RichText::new("Claude Code or Codex beside this terminal. It sees what your terminal shows and can run commands in it, so you can just say \"fix this error\".").size(12.0).color(pal::MUTED));
+        ui.add_space(8.0);
+        match &host {
+            None => {
+                ui.label(RichText::new("Save this server as a host first; agents only work on saved hosts.").size(12.0).color(pal::WARN));
+            }
+            Some(h) if !h.agent_access => {
+                ui.label(RichText::new("Agents are blocked on this host. Allow them on the AI Agents page.").size(12.0).color(pal::WARN));
+            }
+            Some(h) if h.agent_read_only => {
+                ui.label(RichText::new("This host is read only for agents: it can look, but not run commands.").size(12.0).color(pal::WARN));
+            }
+            _ => {}
+        }
+        let chat = &mut app.vault.settings.agent_chat;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            for kind in [AgentKind::ClaudeCode, AgentKind::Codex] {
+                changed |= ui.selectable_value(&mut chat.kind, kind, kind.label()).changed();
+            }
+        });
+        if changed {
+            app.dirty = true;
+        }
+        let kind = app.vault.settings.agent_chat.kind;
+        let ready = installed(&app.pages.agent_chat, kind).unwrap_or(!app.vault.settings.agent_chat.custom_command.trim().is_empty());
+        ui.add_space(6.0);
+        if !ready {
+            ui.label(RichText::new(format!("{} is not installed: {}", kind.label(), install_hint(kind))).monospace().size(11.5).color(pal::WARN));
+        }
+        if ui.add_enabled(ready, kit::primary_button(&format!("{}  Start {}", egui_phosphor::regular::PLAY, kind.label()))).clicked() {
+            start_side_agent(app, s);
+        }
+        return;
+    };
+    let spec = agent.local.clone().unwrap_or(LocalSpec { kind: AgentKind::ClaudeCode, cwd: PathBuf::new(), prompt: String::new(), custom: String::new() });
+    let state = agent.state();
+    let mut restart = false;
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(spec.title()).strong().color(pal::TEXT));
+        let (text, color) = match &state {
+            SessState::Connecting => ("starting", pal::ACCENT),
+            SessState::Connected => ("running", pal::OK),
+            SessState::Closed(_) => ("stopped", pal::MUTED),
+        };
+        ui.label(RichText::new(text).size(11.5).color(color));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("×").on_hover_text("Close the agent").clicked() {
+                close = true;
+            }
+            if matches!(state, SessState::Closed(_)) {
+                if ui.small_button("\u{E036}").on_hover_text("Start it again").clicked() {
+                    restart = true;
+                }
+            } else if ui.small_button("Stop").clicked() {
+                let _ = agent.tx.send(TermCmd::Close);
+            }
+        });
+    });
+    ui.add_space(4.0);
+    if close || restart {
+        app.shared.close_session(agent.id);
+        app.side_agents.remove(&s.id);
+        app.side_views.remove(&agent.id);
+        if restart {
+            start_side_agent(app, s);
+        }
+        return;
+    }
+    let theme = app.themes[app.vault.settings.term_theme.min(app.themes.len() - 1)].clone();
+    let font = (app.vault.settings.font_size - 1.0).max(10.0);
+    let (copy_on_select, confirm_paste) = (app.vault.settings.copy_on_select, app.vault.settings.confirm_paste);
+    let rect = ui.available_rect_before_wrap();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let view = app.side_views.entry(agent.id).or_default();
+    let out = crate::term::show(&mut child, &agent, view, &theme, font, copy_on_select, confirm_paste);
+    ui.allocate_rect(rect, Sense::hover());
+    if let Some(t) = out.copied {
+        ui.ctx().copy_text(t);
+        app.toast("Copied", true);
+    }
+    if let Some(text) = out.paste_to_confirm {
+        app.ask_paste(agent.id, text);
+    }
+    if !out.input.is_empty() {
+        agent.send(out.input);
     }
 }
 

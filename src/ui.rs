@@ -65,7 +65,8 @@ pub fn apply_style(ctx: &egui::Context) {
     v.extreme_bg_color = pal::TOP;
     v.faint_bg_color = pal::PANEL2;
     v.window_stroke = Stroke::new(1.0_f32, pal::LINE);
-    v.selection.bg_fill = pal::ACCENT.gamma_multiply(0.6);
+    v.selection.bg_fill = pal::ACCENT.gamma_multiply(0.3);
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xD6, 0xE8, 0xFF));
     v.hyperlink_color = pal::ACCENT;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal::LINE);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal::TEXT);
@@ -117,6 +118,23 @@ pub fn ghost_enabled(ui: &mut egui::Ui, enabled: bool, button: egui::Button<'_>)
         return resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+pub fn icon_toggle(ui: &mut egui::Ui, icon: &str, selected: bool, size: Vec2) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let t = ui.ctx().animate_bool_with_time(resp.id, selected, 0.12);
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    if hovered && t < 1.0 {
+        painter.rect_filled(rect, 8.0, pal::CARD_HOVER.gamma_multiply(1.0 - t));
+    }
+    if t > 0.0 {
+        painter.rect_filled(rect, 8.0, pal::ACCENT.gamma_multiply(0.16 * t));
+        painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, pal::ACCENT.gamma_multiply(0.38 * t)), egui::StrokeKind::Inside);
+    }
+    let idle = if hovered { pal::TEXT } else { pal::MUTED };
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(15.0), idle.lerp_to_gamma(pal::ACCENT, t));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn primary_button(text: &str) -> egui::Button<'static> {

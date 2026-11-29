@@ -1506,14 +1506,18 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         return;
     }
     ui.horizontal(|ui| {
-        for (i, (icon, tip)) in [("\u{E860}", "Snippets"), ("\u{E2CE}", "Session"), ("\u{E6C8}", "Look")].iter().enumerate() {
+        for (i, (icon, tip)) in [("\u{E860}", "Snippets"), ("\u{E2CE}", "Session"), ("\u{E6C8}", "Look"), (egui_phosphor::regular::ROBOT, "Agent: Claude Code or Codex that sees this terminal")].iter().enumerate() {
             let sel = app.side_tab == i as u8;
-            if ui.add(egui::Button::new(RichText::new(*icon).size(15.0)).selected(sel).min_size(Vec2::new(38.0, 30.0))).on_hover_text(*tip).clicked() {
+            if kit::icon_toggle(ui, icon, sel, Vec2::new(38.0, 30.0)).on_hover_text(*tip).clicked() {
                 app.side_tab = i as u8;
             }
         }
     });
     ui.add_space(10.0);
+    if app.side_tab == 3 {
+        crate::agent_page::side_agent_tab(app, ui, s);
+        return;
+    }
     match app.side_tab {
         0 => {
             let w = ui.available_width();

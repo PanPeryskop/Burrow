@@ -3,6 +3,7 @@
 use crate::ssh::TermSession;
 use egui::{Color32, FontId, Key, Pos2, Rect, Sense, Vec2};
 
+#[derive(Clone)]
 pub struct Theme {
     pub name: &'static str,
     pub bg: Color32,

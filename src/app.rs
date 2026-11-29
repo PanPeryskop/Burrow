@@ -76,6 +76,8 @@ pub struct App {
     pub updater: crate::update::Updater,
     approval_seen: Option<u64>,
     paste_confirm: Option<(u64, String, bool)>,
+    pub side_agents: std::collections::HashMap<u64, u64>,
+    pub side_views: std::collections::HashMap<u64, TermView>,
 }
 
 impl App {
@@ -139,6 +141,8 @@ impl App {
             updater,
             approval_seen: None,
             paste_confirm: None,
+            side_agents: Default::default(),
+            side_views: Default::default(),
         }
     }
 
@@ -148,6 +152,10 @@ impl App {
 
     pub fn save(&mut self) {
         self.dirty = true;
+    }
+
+    pub fn ask_paste(&mut self, session: u64, text: String) {
+        self.paste_confirm = Some((session, text, false));
     }
 
     pub fn save_now(&mut self) {
@@ -203,6 +211,10 @@ impl App {
         }
         if let Tab::Term { sess, split, .. } = &self.tabs[i] {
             self.shared.close_session(*sess);
+            if let Some(agent) = self.side_agents.remove(sess) {
+                self.shared.close_session(agent);
+                self.side_views.remove(&agent);
+            }
             if let Some((s2, _)) = split {
                 self.shared.close_session(*s2);
             }
@@ -296,7 +308,8 @@ impl App {
     /// Terminals opened by agents get their own tab automatically.
     fn sync_tabs(&mut self) {
         let ids: Vec<u64> = self.shared.sessions.lock().unwrap().iter().map(|s| s.id).collect();
-        for id in &ids {
+        let side: std::collections::HashSet<u64> = self.side_agents.values().copied().collect();
+        for id in ids.iter().filter(|id| !side.contains(id)) {
             let shown = self.tabs.iter().any(|t| matches!(t, Tab::Term { sess, split, .. } if sess == id || split.as_ref().map(|x| x.0) == Some(*id)));
             if !shown {
                 self.tabs.push(Tab::Term { sess: *id, view: TermView::default(), was_connected: false, split: None });
@@ -458,15 +471,23 @@ impl App {
                     self.page = Page::Agents;
                 }
                 if matches!(self.tabs.get(self.active), Some(Tab::Term { .. })) {
-                    let b = kit::ghost(ui, egui::Button::new(RichText::new("\u{E2F0}").size(15.0)).frame(false).selected(self.side_panel))
-                        .on_hover_text("Show or hide the side panel (snippets, info, themes)");
-                    if b.clicked() {
-                        self.side_panel = !self.side_panel;
+                    let size = Vec2::new(30.0, 28.0);
+                    let panel_on = self.side_panel && self.side_tab != 3;
+                    if kit::icon_toggle(ui, "\u{E2F0}", panel_on, size).on_hover_text("Show or hide the side panel (snippets, info, themes)").clicked() {
+                        self.side_panel = !panel_on;
+                        if self.side_tab == 3 {
+                            self.side_tab = 0;
+                        }
+                    }
+                    if self.active_session().is_some_and(|s| s.local.is_none()) {
+                        let agent_on = self.side_panel && self.side_tab == 3;
+                        if kit::icon_toggle(ui, egui_phosphor::regular::ROBOT, agent_on, size).on_hover_text("Agent beside this terminal: Claude Code or Codex that sees what you see").clicked() {
+                            self.side_panel = !agent_on;
+                            self.side_tab = 3;
+                        }
                     }
                     let split_on = matches!(self.tabs.get(self.active), Some(Tab::Term { split: Some(_), .. }));
-                    let sb = kit::ghost(ui, egui::Button::new(RichText::new("\u{E870}").size(15.0)).frame(false).selected(split_on))
-                        .on_hover_text("Split: open a second terminal to the same server side by side (Ctrl+Shift+D)");
-                    if sb.clicked() {
+                    if kit::icon_toggle(ui, "\u{E870}", split_on, size).on_hover_text("Split: open a second terminal to the same server side by side (Ctrl+Shift+D)").clicked() {
                         let a = self.active;
                         self.toggle_split(a);
                     }
@@ -500,8 +521,8 @@ impl App {
         if self.side_panel {
             egui::SidePanel::right(egui::Id::new("term-side"))
                 .resizable(true)
-                .min_width(220.0)
-                .max_width(420.0)
+                .min_width(if self.side_tab == 3 { 380.0 } else { 220.0 })
+                .max_width((ui.available_width() * 0.65).max(420.0))
                 .default_width(280.0)
                 .frame(egui::Frame::new().fill(pal::SIDEBAR).inner_margin(12.0))
                 .show_inside(ui, |ui| crate::pages::terminal_side(self, ui, &s));
@@ -650,6 +671,7 @@ impl App {
         let old = *sess;
         let Some(s) = self.shared.session(old) else { return };
         self.shared.close_session(old);
+        let agent = self.side_agents.remove(&old);
         let ns = match s.local.clone() {
             Some(spec) => self.shared.open_local(spec),
             None => {
@@ -657,6 +679,9 @@ impl App {
                 self.shared.open_session(host, self.vault.clone(), false, None)
             }
         };
+        if let Some(a) = agent {
+            self.side_agents.insert(ns.id, a);
+        }
         self.tabs[idx] = Tab::Term { sess: ns.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false, split: None };
     }
 
