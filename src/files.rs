@@ -446,6 +446,9 @@ enum Msg {
     OpenLocal(String),
 }
 
+const TRANSFER_HEAD: f32 = 36.0;
+const TRANSFER_ROW: f32 = 34.0;
+
 pub struct Transfer {
     pub label: String,
     pub prog: Arc<Progress>,
@@ -483,6 +486,7 @@ struct Editor {
 struct Drag {
     from: usize,
     names: Vec<String>,
+    last: Option<Pos2>,
 }
 
 pub struct FilesCx<'a> {
@@ -753,7 +757,7 @@ impl FilesTab {
         self.poll(cx);
 
         let full = ui.available_rect_before_wrap();
-        let transfers_h = if self.transfers.is_empty() { 0.0 } else { 34.0 + 30.0 * self.transfers.len().min(4) as f32 };
+        let transfers_h = self.transfers_height();
         let body = Rect::from_min_max(full.min, Pos2::new(full.max.x, full.max.y - transfers_h));
         let mid = body.center().x;
         let rects = [
@@ -851,12 +855,12 @@ impl FilesTab {
             ui.add_space(4.0);
             if let Some(mut s) = self.panes[i].editing_path.take() {
                 let r = ui.add(egui::TextEdit::singleline(&mut s).desired_width(ui.available_width() - 10.0));
-                r.request_focus();
                 if r.lost_focus() {
                     if ui.input(|i| i.key_pressed(Key::Enter)) {
-                        self.acts.push(Act::Navigate(i, s));
+                        self.acts.push(Act::Navigate(i, s.trim().to_string()));
                     }
                 } else {
+                    r.request_focus();
                     self.panes[i].editing_path = Some(s);
                 }
             } else {
@@ -1112,7 +1116,7 @@ impl FilesTab {
                 p.selected.insert(e.name.clone());
             }
             let names: Vec<String> = p.selected.iter().cloned().collect();
-            self.drag = Some(Drag { from: i, names });
+            self.drag = Some(Drag { from: i, names, last: None });
         }
         resp.context_menu(|ui| self.row_menu(ui, i, e));
     }
@@ -1312,60 +1316,90 @@ impl FilesTab {
         }
     }
 
+    fn transfers_height(&self) -> f32 {
+        if self.transfers.is_empty() {
+            0.0
+        } else {
+            TRANSFER_HEAD + TRANSFER_ROW * self.transfers.len().min(4) as f32 + 8.0
+        }
+    }
+
     fn transfers_ui(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
-        ui.painter().rect_filled(rect, 0.0, pal::PANEL);
-        ui.painter().hline(rect.x_range(), rect.top(), (1.0, pal::LINE));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(14.0, 6.0))));
-        let ui = &mut child;
-        ui.horizontal(|ui| {
-            let active = self.transfers.iter().filter(|t| t.finished_at.is_none()).count();
-            ui.label(RichText::new(format!("Transfers ({active} running)")).strong().color(pal::TEXT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Clear finished").clicked() {
-                    self.transfers.retain(|t| t.finished_at.is_none());
-                }
-            });
-        });
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, pal::PANEL);
+        painter.hline(rect.x_range(), rect.top(), (1.0, pal::LINE));
+        let inner = rect.shrink2(Vec2::new(14.0, 0.0));
+        let head = Rect::from_min_size(inner.min, Vec2::new(inner.width(), TRANSFER_HEAD));
+        let active = self.transfers.iter().filter(|t| t.finished_at.is_none()).count();
+        let title = if active > 0 { format!("Transfers · {active} running") } else { "Transfers".to_string() };
+        painter.text(head.left_center(), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(13.5), pal::TEXT);
+        let mut clear = false;
+        if self.transfers.iter().any(|t| t.finished_at.is_some()) {
+            let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(head).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            clear = head_ui.small_button("Clear finished").clicked();
+        }
         let mut remove = None;
         let mut retry = None;
         let n = self.transfers.len();
-        for (k, t) in self.transfers.iter().enumerate().skip(n.saturating_sub(4)) {
-            ui.horizontal(|ui| {
-                ui.set_height(26.0);
-                let done = t.prog.done.load(Ordering::Relaxed);
-                let total = t.prog.total.load(Ordering::Relaxed);
-                let state = t.state.lock().unwrap().clone();
-                let (icon, color) = match &state {
-                    None => ("\u{E2B2}", pal::ACCENT),
-                    Some(Ok(())) => ("\u{E182}", pal::OK),
-                    Some(Err(_)) => ("\u{E4F6}", pal::DANGER),
-                };
-                ui.label(RichText::new(icon).color(color));
-                ui.add_sized([280.0, 20.0], egui::Label::new(RichText::new(&t.label).color(pal::TEXT)).truncate());
-                let frac = if total > 0 { done as f32 / total as f32 } else if state.is_some() { 1.0 } else { 0.0 };
-                let secs = t.finished_at.unwrap_or_else(Instant::now).duration_since(t.started).as_secs_f32().max(0.1);
-                let speed = human_size((done as f32 / secs) as u64);
-                let txt = match &state {
-                    Some(Err(e)) => e.clone(),
-                    Some(Ok(())) => format!("Done · {} · {} files", human_size(done), t.prog.files.load(Ordering::Relaxed)),
-                    None => format!("{} / {} · {speed}/s", human_size(done), human_size(total)),
-                };
-                ui.add(egui::ProgressBar::new(frac.min(1.0)).desired_width((ui.available_width() - 260.0).max(60.0)).fill(color));
-                ui.add_sized([220.0, 20.0], egui::Label::new(RichText::new(txt).size(11.5).color(pal::MUTED)).truncate());
-                if state.is_none() {
-                    if ui.small_button("×").on_hover_text("Cancel").clicked() {
-                        t.prog.cancel.store(true, Ordering::Relaxed);
-                    }
-                } else {
-                    if ui.small_button("×").on_hover_text("Remove").clicked() {
-                        remove = Some(k);
-                    }
-                    if matches!(state, Some(Err(_))) && t.retry.is_some() && ui.small_button("\u{E036}").on_hover_text("Try again, continuing where it stopped").clicked() {
-                        retry = Some(k);
-                    }
+        for (row_i, k) in (n.saturating_sub(4)..n).enumerate() {
+            let t = &self.transfers[k];
+            let row = Rect::from_min_size(Pos2::new(inner.left(), head.bottom() + row_i as f32 * TRANSFER_ROW), Vec2::new(inner.width(), TRANSFER_ROW));
+            let done = t.prog.done.load(Ordering::Relaxed);
+            let total = t.prog.total.load(Ordering::Relaxed);
+            let state = t.state.lock().unwrap().clone();
+            let (icon, color) = match &state {
+                None => ("\u{E2B2}", pal::ACCENT),
+                Some(Ok(())) => ("\u{E182}", pal::OK),
+                Some(Err(_)) => ("\u{E4F6}", pal::DANGER),
+            };
+            let frac = match &state {
+                Some(Ok(())) => 1.0,
+                _ if total > 0 => (done as f32 / total as f32).clamp(0.0, 1.0),
+                _ => 0.0,
+            };
+            let secs = t.finished_at.unwrap_or_else(Instant::now).duration_since(t.started).as_secs_f32().max(0.1);
+            let txt = match &state {
+                Some(Err(e)) => e.clone(),
+                Some(Ok(())) => format!("{} · {} files · {:.0}s", human_size(done), t.prog.files.load(Ordering::Relaxed), secs),
+                None if total > 0 => format!("{} of {} · {}/s", human_size(done), human_size(total), human_size((done as f32 / secs) as u64)),
+                None => format!("{} · {}/s", human_size(done), human_size((done as f32 / secs) as u64)),
+            };
+            painter.text(Pos2::new(row.left() + 8.0, row.center().y), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(14.0), color);
+            let name_w = (row.width() * 0.3).clamp(140.0, 380.0);
+            let name_rect = Rect::from_min_max(Pos2::new(row.left() + 24.0, row.top()), Pos2::new(row.left() + 24.0 + name_w, row.bottom()));
+            painter.with_clip_rect(name_rect).text(name_rect.left_center(), egui::Align2::LEFT_CENTER, &t.label, egui::FontId::proportional(13.0), pal::TEXT);
+            let buttons_w = 64.0;
+            let status_w = (row.width() * 0.24).clamp(150.0, 320.0);
+            let status_rect = Rect::from_min_max(Pos2::new(row.right() - buttons_w - status_w, row.top()), Pos2::new(row.right() - buttons_w - 8.0, row.bottom()));
+            let status_color = if matches!(state, Some(Err(_))) { pal::DANGER } else { pal::MUTED };
+            painter.with_clip_rect(status_rect).text(status_rect.right_center(), egui::Align2::RIGHT_CENTER, &txt, egui::FontId::proportional(11.5), status_color);
+            let bar = Rect::from_min_max(Pos2::new(name_rect.right() + 14.0, row.center().y - 3.0), Pos2::new(status_rect.left() - 14.0, row.center().y + 3.0));
+            if bar.width() > 24.0 {
+                painter.rect_filled(bar, 3.0, pal::CARD_HOVER);
+                if frac > 0.0 {
+                    painter.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height())), 3.0, color);
                 }
-            });
+            }
+            ui.interact(Rect::from_min_max(row.min, Pos2::new(status_rect.right(), row.bottom())), ui.id().with(("transfer-row", k)), Sense::hover()).on_hover_text(format!("{}\n{txt}", t.label));
+            let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(row.right() - buttons_w, row.top()), row.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            let size = Vec2::new(26.0, 24.0);
+            if state.is_none() {
+                if kit::icon_toggle(&mut buttons, "×", false, size).on_hover_text("Cancel").clicked() {
+                    t.prog.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                if kit::icon_toggle(&mut buttons, "×", false, size).on_hover_text("Remove from the list").clicked() {
+                    remove = Some(k);
+                }
+                if matches!(state, Some(Err(_))) && t.retry.is_some() && kit::icon_toggle(&mut buttons, "\u{E036}", false, size).on_hover_text("Try again, continuing where it stopped").clicked() {
+                    retry = Some(k);
+                }
+            }
+        }
+        if clear {
+            self.transfers.retain(|t| t.finished_at.is_none());
+            return;
         }
         if let Some(k) = retry {
             let t = self.transfers.remove(k);
@@ -1399,15 +1433,21 @@ impl FilesTab {
     }
 
     fn handle_drag(&mut self, ui: &mut egui::Ui) {
-        let Some(drag) = &self.drag else { return };
         let (pos, released, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released(), i.pointer.primary_down()));
         let screen = ui.ctx().screen_rect();
-        let outside = match pos {
-            Some(p) => !screen.shrink(2.0).contains(p),
-            None => true,
+        let outside = {
+            let Some(drag) = self.drag.as_mut() else { return };
+            let outside = match pos {
+                Some(p) => !screen.shrink(2.0).contains(p),
+                None => drag.last.is_some_and(|p| !screen.shrink(24.0).contains(p)),
+            };
+            if pos.is_some() {
+                drag.last = pos;
+            }
+            outside
         };
+        let Some(drag) = &self.drag else { return };
         if outside && down {
-            // Leaving the window: hand the files to the operating system (Explorer, desktop...).
             let (from, names) = (drag.from, drag.names.clone());
             self.drag = None;
             self.acts.push(Act::DragOut(from, names));
@@ -1518,6 +1558,10 @@ impl FilesTab {
                     let d = PathBuf::from(&dest).join(name_of(p));
                     if &d == p {
                         bail!("Source and destination are the same");
+                    }
+                    let (src_full, dst_full) = (p.canonicalize().unwrap_or_else(|_| p.clone()), PathBuf::from(&dest).canonicalize().unwrap_or_else(|_| PathBuf::from(&dest)));
+                    if p.is_dir() && dst_full.starts_with(&src_full) {
+                        bail!("Can't copy {} into itself", name_of(p));
                     }
                     prog.total.fetch_add(local_size(p), Ordering::Relaxed);
                     let (p2, prog2) = (p.clone(), prog.clone());
@@ -2120,12 +2164,18 @@ impl FilesTab {
             }
             Mode::Remote => {
                 let Some(c) = self.panes[i].conn() else { return };
-                let total: u64 = self.panes[i].entries.iter().filter(|e| names.contains(&e.name)).map(|e| e.size).sum();
-                if total > 300_000_000 {
-                    cx.toasts.push(("That is too big to drag out (over 300 MB). Use Download to… instead.".into(), false));
+                let picked: Vec<&Entry> = self.panes[i].entries.iter().filter(|e| names.contains(&e.name)).collect();
+                let total: u64 = picked.iter().map(|e| e.size).sum();
+                if total > 20_000_000 || picked.iter().any(|e| e.is_dir || e.is_link) {
+                    let Some(dir) = dirs::download_dir() else {
+                        cx.toasts.push(("Use Download to… for folders and large files.".into(), false));
+                        return;
+                    };
+                    let srcs = names.iter().map(|n| self.panes[i].full(n)).collect();
+                    self.download_job(c, srcs, dir.clone(), None);
+                    cx.toasts.push((format!("Folders and large files download in the background to {}", dir.display()), true));
                     return;
                 }
-                // Explorer needs real files, so fetch them to a temporary folder first.
                 let tmp = std::env::temp_dir().join("Burrow").join(uuid::Uuid::new_v4().simple().to_string());
                 let _ = std::fs::create_dir_all(&tmp);
                 if let Some(bad) = names.iter().find(|n| ssh::safe_local_name(n).is_err()) {
@@ -2137,7 +2187,7 @@ impl FilesTab {
                     let prog = Progress::default();
                     let mut out = vec![];
                     for (s, l) in &srcs {
-                        tokio::time::timeout(Duration::from_secs(120), crate::transfer::download(&c, s, l, &prog))
+                        tokio::time::timeout(Duration::from_secs(20), crate::transfer::download(&c, s, l, &prog))
                             .await
                             .map_err(|_| anyhow!("Download took too long"))??;
                         out.push(l.clone());

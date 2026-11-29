@@ -331,11 +331,15 @@ pub async fn download_tree(h: &SshHandle, remote: &str, local: &Path, prog: &Pro
     let top = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
     ssh::safe_local_name(&top)?;
     let (parent_q, top_q) = (remote_shell_path(&parent), remote_shell_path(&top));
-    if let Ok(r) = ssh::exec(h, &format!("cd {parent_q} && du -sk -- {top_q} 2>/dev/null | cut -f1"), std::time::Duration::from_secs(60), None).await {
-        if let Ok(kb) = r.stdout.trim().parse::<u64>() {
-            prog.total.fetch_add(kb * 1024, Ordering::Relaxed);
-        }
-    }
+    let size_cmd = format!(
+        "cd {parent_q} && S=$(find {top_q} -type f -printf '%s\\n' 2>/dev/null | awk '{{s+=$1}} END {{print s+0}}'); \
+         if [ \"${{S:-0}}\" -gt 0 ]; then echo \"$S\"; else echo $(( $(du -sk -- {top_q} 2>/dev/null | cut -f1) * 1024 )); fi"
+    );
+    let estimate = match ssh::exec(h, &size_cmd, std::time::Duration::from_secs(60), None).await {
+        Ok(r) => r.stdout.trim().parse::<u64>().unwrap_or(0),
+        Err(_) => 0,
+    };
+    prog.total.fetch_add(estimate, Ordering::Relaxed);
     let mut ch = h.channel_open_session().await?;
     ch.exec(true, format!("cd {parent_q} && tar -cf - -- {top_q} | gzip -1")).await?;
     let _ = ch.eof().await;
@@ -374,6 +378,7 @@ pub async fn download_tree(h: &SshHandle, remote: &str, local: &Path, prog: &Pro
     let now = (done.load(Ordering::Relaxed), files.load(Ordering::Relaxed));
     prog.done.fetch_add(now.0 - seen.0, Ordering::Relaxed);
     prog.files.fetch_add(now.1 - seen.1, Ordering::Relaxed);
+    let _ = prog.total.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| Some(t.saturating_sub(estimate) + now.0));
     if cancelled {
         bail!("Cancelled");
     }
