@@ -207,9 +207,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
             Some(x) => *x = ed.app.clone(),
             None => app.vault.apps.push(ed.app.clone()),
         }
-        // write now: the deploy job records its result in the file on disk
-        let _ = app.vault.save();
-        app.save();
+        app.save_now();
         app.pages.apps.plan = None;
         if deploy_after {
             start_deploy(app, &ed.app, rt);
@@ -412,7 +410,8 @@ enum Stat {
 #[derive(Default)]
 pub struct MonitorState {
     stats: Arc<Mutex<HashMap<String, Stat>>>,
-    conns: Arc<tokio::sync::Mutex<HashMap<String, Arc<SshHandle>>>>,
+    conns: Arc<Mutex<HashMap<String, Arc<SshHandle>>>>,
+    busy: Arc<Mutex<std::collections::HashSet<String>>>,
     last: Option<Instant>,
 }
 
@@ -432,7 +431,7 @@ fn refresh(app: &mut App) {
     st.last = Some(Instant::now());
     let hosts: Vec<Host> = app.vault.hosts.clone();
     let vault = app.vault.clone();
-    let (stats, conns, ctx) = (st.stats.clone(), st.conns.clone(), app.shared.ctx.clone());
+    let (stats, conns, busy, ctx) = (st.stats.clone(), st.conns.clone(), st.busy.clone(), app.shared.ctx.clone());
     {
         let mut s = stats.lock().unwrap();
         for h in &hosts {
@@ -440,19 +439,23 @@ fn refresh(app: &mut App) {
         }
     }
     for h in hosts {
-        let (stats, conns, ctx, vault) = (stats.clone(), conns.clone(), ctx.clone(), vault.clone());
+        if !busy.lock().unwrap().insert(h.id.clone()) {
+            continue;
+        }
+        let (stats, conns, busy, ctx, vault, events) = (stats.clone(), conns.clone(), busy.clone(), ctx.clone(), vault.clone(), app.shared.events.clone());
         app.shared.rt.spawn(async move {
             let res: anyhow::Result<Stat> = async {
-                let handle = {
-                    let mut c = conns.lock().await;
-                    match c.get(&h.id).filter(|x| !x.is_closed()) {
-                        Some(x) => x.clone(),
-                        None => {
-                            let conn = tokio::time::timeout(Duration::from_secs(20), ssh::connect(&h, &vault)).await.map_err(|_| anyhow::anyhow!("timed out"))??;
-                            let x = Arc::new(conn.handle);
-                            c.insert(h.id.clone(), x.clone());
-                            x
+                let cached = conns.lock().unwrap().get(&h.id).filter(|x| !x.is_closed()).cloned();
+                let handle = match cached {
+                    Some(x) => x,
+                    None => {
+                        let conn = tokio::time::timeout(Duration::from_secs(20), ssh::connect(&h, &vault)).await.map_err(|_| anyhow::anyhow!("timed out"))??;
+                        if conn.new_known.is_some() {
+                            let _ = events.send(ssh::AppEvent::Connected { host: h.clone(), known: conn.new_known.clone(), kind: "Monitor", by_agent: false });
                         }
+                        let x = Arc::new(conn.handle);
+                        conns.lock().unwrap().insert(h.id.clone(), x.clone());
+                        x
                     }
                 };
                 let r = ssh::exec(&handle, STATS_CMD, Duration::from_secs(15), None).await?;
@@ -460,6 +463,7 @@ fn refresh(app: &mut App) {
             }
             .await;
             stats.lock().unwrap().insert(h.id.clone(), res.unwrap_or_else(|e| Stat::Err(e.to_string())));
+            busy.lock().unwrap().remove(&h.id);
             ctx.request_repaint();
         });
     }

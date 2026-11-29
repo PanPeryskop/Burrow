@@ -156,6 +156,38 @@ pub async fn open(host: &Host, vault: &Vault) -> Result<Session> {
     Ok(Session { h: c.handle, sftp, home, new_known: c.new_known })
 }
 
+pub fn check_domain(d: &str) -> Result<()> {
+    let d = d.trim();
+    if d.is_empty() {
+        return Ok(());
+    }
+    let labels: Vec<&str> = d.split('.').collect();
+    let ok = d.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().enumerate().all(|(i, l)| {
+            (i == 0 && *l == "*") || (!l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        });
+    if !ok {
+        bail!("“{d}” is not a valid domain name (letters, digits, dashes and dots, e.g. app.example.com)");
+    }
+    Ok(())
+}
+
+pub fn check_env(env: &[(String, String)]) -> Result<()> {
+    for (k, _) in env {
+        let valid = !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            bail!("“{k}” is not a valid environment variable name (letters, digits and _, not starting with a digit)");
+        }
+    }
+    Ok(())
+}
+
+fn risky_dir(path: &str, home: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    p.is_empty() || p == home.trim_end_matches('/') || p.matches('/').count() < 2 || p.split('/').any(|c| c == "..")
+}
+
 pub fn base_dir(app: &AppDef, home: &str) -> String {
     let d = app.remote_dir.trim();
     if d.is_empty() {
@@ -422,7 +454,7 @@ fn ecosystem(app: &AppDef, base: &str, start: &str, python: bool) -> String {
     for (k, v) in &app.env {
         env.insert(k.clone(), json!(v));
     }
-    let cmd = if python { format!("export PATH={base}/shared/venv/bin:$PATH; exec {start}") } else { format!("exec {start}") };
+    let cmd = if python { format!("export PATH={}:\"$PATH\"; exec {start}", q(&format!("{base}/shared/venv/bin"))) } else { format!("exec {start}") };
     let cfg = json!({"apps": [{
         "name": app.slug(), "cwd": format!("{base}/current"), "script": "/bin/sh", "args": ["-c", cmd],
         "interpreter": "none", "env": env, "autorestart": true, "max_restarts": 10, "restart_delay": 2000,
@@ -438,7 +470,8 @@ fn caddy_site(app: &AppDef, kind: AppKind, base: &str, static_root: &str) -> Str
     let addr = if app.domain.trim().is_empty() { format!(":{}", app.port) } else { app.domain.trim().to_string() };
     if kind == AppKind::Static {
         let root = if static_root.is_empty() { format!("{base}/current") } else { format!("{base}/current/{static_root}") };
-        format!("{addr} {{\n\troot * {root}\n\tencode gzip\n\ttry_files {{path}} /index.html\n\tfile_server\n}}\n")
+        let root = root.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("{addr} {{\n\troot * \"{root}\"\n\tencode gzip\n\ttry_files {{path}} /index.html\n\tfile_server\n}}\n")
     } else {
         format!("{addr} {{\n\tencode gzip\n\treverse_proxy 127.0.0.1:{}\n}}\n", app.port)
     }
@@ -447,9 +480,14 @@ fn caddy_site(app: &AppDef, kind: AppKind, base: &str, static_root: &str) -> Str
 async fn write_caddy_site(s: &Session, job: &Job, app: &AppDef, site: &str) -> Result<()> {
     let path = format!("{CADDY_DIR}/{}.caddy", app.slug());
     let cmd = format!(
-        "{SUDO} set -e; $S mkdir -p {CADDY_DIR}; printf '%s' {} | $S tee {path} >/dev/null; \
+        "{SUDO} set -e; $S mkdir -p {CADDY_DIR}; P={path}; \
+         if [ -f \"$P\" ]; then $S cp \"$P\" \"$P.prev\"; fi; \
+         printf '%s' {} | $S tee \"$P\" >/dev/null; \
          grep -qF 'import {CADDY_DIR}/*.caddy' /etc/caddy/Caddyfile || echo 'import {CADDY_DIR}/*.caddy' | $S tee -a /etc/caddy/Caddyfile >/dev/null; \
-         $S caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null; $S systemctl reload caddy",
+         if ! OUT=$($S caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1); then \
+           if [ -f \"$P.prev\" ]; then $S mv \"$P.prev\" \"$P\"; else $S rm -f \"$P\"; fi; echo \"$OUT\" | tail -n 5 >&2; exit 1; \
+         fi; \
+         $S rm -f \"$P.prev\"; $S systemctl reload caddy",
         q(site)
     );
     step(&s.h, job, "Configure Caddy", &cmd, 60).await.map_err(|e| anyhow!("{e}\n(Caddy changes need root or passwordless sudo.)"))?;
@@ -479,20 +517,47 @@ async fn health(s: &Session, port: u16, secs: u64) -> (bool, String) {
     }
 }
 
+fn qp(base: &str, rest: &str) -> String {
+    q(&format!("{base}{rest}"))
+}
+
 fn start_cmd(app: &AppDef, kind: AppKind, base: &str, compose_file: Option<&str>) -> String {
     let slug = app.slug();
     match kind {
-        AppKind::Node | AppKind::Python => format!("pm2 delete {slug} >/dev/null 2>&1; pm2 start {base}/shared/ecosystem.config.cjs && pm2 save >/dev/null"),
+        AppKind::Node | AppKind::Python => format!("pm2 delete {slug} >/dev/null 2>&1; pm2 start {} && pm2 save >/dev/null", qp(base, "/shared/ecosystem.config.cjs")),
         AppKind::Compose => {
-            let f = compose_file.map(|f| format!("-f {f}")).unwrap_or_else(|| "-f burrow.compose.yml".into());
-            format!("cd {base}/current && docker compose -p {slug} {f} --env-file .env up -d --build --remove-orphans")
+            let f = q(compose_file.unwrap_or("burrow.compose.yml"));
+            format!("cd {} && docker compose -p {slug} -f {f} --env-file .env up -d --build --remove-orphans", qp(base, "/current"))
         }
         AppKind::Static | AppKind::Auto => format!("{SUDO} $S systemctl reload caddy"),
     }
 }
 
+fn snapshot_config_cmd(base: &str, rel_dir: &str) -> String {
+    let snap = q(&format!("{rel_dir}/.burrow"));
+    let eco = qp(base, "/shared/ecosystem.config.cjs");
+    format!(
+        "mkdir -p {snap} && chmod 700 {snap} && cp {} {snap}/env && if [ -f {eco} ]; then cp {eco} {snap}/ecosystem.config.cjs; fi",
+        qp(base, "/shared/.env")
+    )
+}
+
+fn restore_config_cmd(base: &str, release_dir: &str) -> String {
+    let snap = format!("{release_dir}/.burrow");
+    let (env, eco) = (q(&format!("{snap}/env")), q(&format!("{snap}/ecosystem.config.cjs")));
+    format!(
+        "if [ -f {env} ]; then cp {env} {}; fi; if [ -f {eco} ]; then cp {eco} {}; fi; true",
+        qp(base, "/shared/.env"),
+        qp(base, "/shared/ecosystem.config.cjs")
+    )
+}
+
+fn switch_cmd(base: &str, target: &str) -> String {
+    format!("ln -sfn {} {tmp} && mv -Tf {tmp} {}", q(target), qp(base, "/current"), tmp = qp(base, "/current.tmp"))
+}
+
 async fn compose_file_in_current(s: &Session, base: &str) -> Option<String> {
-    let files = run(&s.h, &format!("ls {base}/current 2>/dev/null"), 20).await.ok()?.stdout;
+    let files = run(&s.h, &format!("ls {} 2>/dev/null", qp(base, "/current")), 20).await.ok()?.stdout;
     COMPOSE_FILES.iter().find(|f| files.lines().any(|l| l == **f)).map(|f| f.to_string())
 }
 
@@ -508,6 +573,8 @@ async fn app_logs_raw(s: &Session, app: &AppDef, kind: AppKind, lines: u32) -> S
 
 /// What a deploy would do, without touching the server.
 pub fn plan(app: &AppDef) -> Result<Value> {
+    check_domain(&app.domain)?;
+    check_env(&app.env)?;
     let files = collect_files(Path::new(&app.local_path))?;
     let p = plan_for(app, &files)?;
     let bytes: u64 = files.iter().filter_map(|(_, a)| std::fs::metadata(a).ok()).map(|m| m.len()).sum();
@@ -535,6 +602,8 @@ pub fn plan(app: &AppDef) -> Result<Value> {
 }
 
 pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Result<Value> {
+    check_domain(&app.domain)?;
+    check_env(&app.env)?;
     let files = collect_files(Path::new(&app.local_path))?;
     let p = plan_for(&app, &files)?;
     job.log(format!("{} as {} on {}", app.name, p.kind.label(), host.display_name()));
@@ -566,27 +635,29 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
 
     let release = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let rel_dir = format!("{base}/releases/{release}");
-    let previous = run(&s.h, &format!("readlink {base}/current 2>/dev/null || true"), 20).await?.stdout.trim().to_string();
+    let qrel = q(&rel_dir);
+    let previous = run(&s.h, &format!("readlink {} 2>/dev/null || true", qp(&base, "/current")), 20).await?.stdout.trim().to_string();
 
-    step(&s.h, &job, "Create release folder", &format!("mkdir -p {rel_dir} {base}/shared"), 30).await?;
+    step(&s.h, &job, "Create release folder", &format!("mkdir -p {qrel} {}", qp(&base, "/shared")), 30).await?;
     let upload = format!("{base}/.incoming-{release}.tgz");
     job.log("> Upload");
     write_remote(&s.sftp, &upload, &archive).await?;
-    step(&s.h, &job, "Unpack", &format!("tar -xzf {upload} -C {rel_dir} && rm -f {upload}"), 120).await?;
+    step(&s.h, &job, "Unpack", &format!("tar -xzf {u} -C {qrel} && rm -f {u}", u = q(&upload)), 120).await?;
 
     job.log("> Write environment (.env)");
     write_remote(&s.sftp, &format!("{base}/shared/.env"), env_file(&app).as_bytes()).await?;
-    run(&s.h, &format!("chmod 600 {base}/shared/.env && ln -sfn {base}/shared/.env {rel_dir}/.env"), 20).await?;
+    run(&s.h, &format!("chmod 600 {env} && ln -sfn {env} {}", q(&format!("{rel_dir}/.env")), env = qp(&base, "/shared/.env")), 20).await?;
 
-    let in_rel = |c: &str| format!("cd {rel_dir} && {c}");
+    let in_rel = |c: &str| format!("cd {qrel} && {c}");
+    let venv_path = format!("export PATH={}:\"$PATH\"", qp(&base, "/shared/venv/bin"));
     match p.kind {
         AppKind::Python => {
-            step(&s.h, &job, "Python environment", &format!("[ -x {base}/shared/venv/bin/python ] || python3 -m venv {base}/shared/venv"), 300).await?;
+            step(&s.h, &job, "Python environment", &format!("[ -x {} ] || python3 -m venv {}", qp(&base, "/shared/venv/bin/python"), qp(&base, "/shared/venv")), 300).await?;
             if let Some(i) = &p.install {
-                step(&s.h, &job, "Install dependencies", &in_rel(&format!("export PATH={base}/shared/venv/bin:$PATH && {i}")), 900).await?;
+                step(&s.h, &job, "Install dependencies", &in_rel(&format!("{venv_path} && {i}")), 900).await?;
             }
             if let Some(b) = &p.build {
-                step(&s.h, &job, "Build", &in_rel(&format!("export PATH={base}/shared/venv/bin:$PATH && {b}")), 900).await?;
+                step(&s.h, &job, "Build", &in_rel(&format!("{venv_path} && {b}")), 900).await?;
             }
         }
         AppKind::Compose => {
@@ -613,8 +684,9 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
         let eco = ecosystem(&app, &base, p.start.as_deref().unwrap_or("npm start"), p.kind == AppKind::Python);
         write_remote(&s.sftp, &format!("{base}/shared/ecosystem.config.cjs"), eco.as_bytes()).await?;
     }
+    run(&s.h, &snapshot_config_cmd(&base, &rel_dir), 20).await?;
 
-    step(&s.h, &job, "Switch to the new release", &format!("ln -sfn {rel_dir} {base}/current.tmp && mv -Tf {base}/current.tmp {base}/current"), 30).await?;
+    step(&s.h, &job, "Switch to the new release", &switch_cmd(&base, &rel_dir), 30).await?;
     if p.kind == AppKind::Static || !app.domain.trim().is_empty() {
         write_caddy_site(&s, &job, &app, &caddy_site(&app, p.kind, &base, &p.static_root)).await?;
     }
@@ -639,7 +711,7 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
         let mut msg = format!("The app did not come up on port {} (last answer: {code}).", app.port);
         if !previous.is_empty() && previous != rel_dir {
             job.log("> Rolling back to the previous release");
-            let _ = run(&s.h, &format!("ln -sfn {previous} {base}/current.tmp && mv -Tf {base}/current.tmp {base}/current && rm -rf {rel_dir}"), 60).await;
+            let _ = run(&s.h, &format!("{} && rm -rf {qrel}; {}", switch_cmd(&base, &previous), restore_config_cmd(&base, &previous)), 60).await;
             let back = start_cmd(&app, p.kind, &base, compose_file_in_current(&s, &base).await.as_deref());
             let _ = run(&s.h, &back, 600).await;
             msg.push_str(&format!(" Rolled back to {}.", previous.rsplit('/').next().unwrap_or(&previous)));
@@ -653,7 +725,7 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
     }
 
     let keep = app.keep_releases.max(2);
-    let _ = run(&s.h, &format!("cd {base}/releases && ls -1t | tail -n +{} | xargs -r rm -rf", keep + 1), 60).await;
+    let _ = run(&s.h, &format!("cd {} && ls -1t | tail -n +{} | xargs -r rm -rf --", qp(&base, "/releases"), keep + 1), 60).await;
     save_status(&host, &app, p.kind, Some(&release), "ok", s.new_known.clone());
 
     let mut urls = vec![format!("http://{}:{}", host.address.trim(), app.port)];
@@ -699,8 +771,8 @@ pub async fn status(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
     let base = base_dir(app, &s.home);
     let kind = kind_of(app);
     let slug = app.slug();
-    let releases: Vec<String> = run(&s.h, &format!("ls -1t {base}/releases 2>/dev/null"), 20).await?.stdout.lines().map(String::from).collect();
-    let current = run(&s.h, &format!("readlink {base}/current 2>/dev/null"), 20).await?.stdout.trim().rsplit('/').next().unwrap_or("").to_string();
+    let releases: Vec<String> = run(&s.h, &format!("ls -1t {} 2>/dev/null", qp(&base, "/releases")), 20).await?.stdout.lines().map(String::from).collect();
+    let current = run(&s.h, &format!("readlink {} 2>/dev/null", qp(&base, "/current")), 20).await?.stdout.trim().rsplit('/').next().unwrap_or("").to_string();
     let process = match kind {
         AppKind::Node | AppKind::Python => {
             let r = run(&s.h, "pm2 jlist 2>/dev/null", 30).await?;
@@ -744,13 +816,14 @@ pub async fn rollback(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, to: 
     let s = open(&host, &vault).await?;
     let base = base_dir(&app, &s.home);
     let kind = kind_of(&app);
-    let releases: Vec<String> = run(&s.h, &format!("ls -1t {base}/releases 2>/dev/null"), 20).await?.stdout.lines().map(String::from).collect();
-    let current = run(&s.h, &format!("readlink {base}/current 2>/dev/null"), 20).await?.stdout.trim().rsplit('/').next().unwrap_or("").to_string();
+    let releases: Vec<String> = run(&s.h, &format!("ls -1t {} 2>/dev/null", qp(&base, "/releases")), 20).await?.stdout.lines().map(String::from).collect();
+    let current = run(&s.h, &format!("readlink {} 2>/dev/null", qp(&base, "/current")), 20).await?.stdout.trim().rsplit('/').next().unwrap_or("").to_string();
     let target = match to.filter(|t| !t.trim().is_empty()) {
         Some(t) => releases.iter().find(|r| **r == t).cloned().ok_or_else(|| anyhow!("No release {t}. Releases: {}", releases.join(", ")))?,
         None => releases.iter().skip_while(|r| **r != current).nth(1).cloned().ok_or_else(|| anyhow!("There is no older release to roll back to"))?,
     };
-    step(&s.h, &job, &format!("Switch to {target}"), &format!("ln -sfn {base}/releases/{target} {base}/current.tmp && mv -Tf {base}/current.tmp {base}/current"), 30).await?;
+    let target_dir = format!("{base}/releases/{target}");
+    step(&s.h, &job, &format!("Switch to {target}"), &format!("{} && {}", switch_cmd(&base, &target_dir), restore_config_cmd(&base, &target_dir)), 30).await?;
     let compose = if kind == AppKind::Compose { compose_file_in_current(&s, &base).await } else { None };
     step(&s.h, &job, "Restart", &start_cmd(&app, kind, &base, compose.as_deref()), 600).await?;
     let (up, code) = health(&s, app.port, 30).await;
@@ -761,14 +834,17 @@ pub async fn rollback(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, to: 
 pub async fn remove(host: &Host, vault: &Vault, app: &AppDef, delete_files: bool) -> Result<Value> {
     let s = open(host, vault).await?;
     let base = base_dir(app, &s.home);
+    if delete_files && risky_dir(&base, &s.home) {
+        bail!("Refusing to delete {base}: it is not an app folder. Remove the files by hand if you really mean it.");
+    }
     let slug = app.slug();
     let mut cmds = vec![
         format!("pm2 delete {slug} >/dev/null 2>&1 && pm2 save >/dev/null 2>&1"),
-        format!("[ -d {base}/current ] && cd {base}/current && docker compose -p {slug} down >/dev/null 2>&1"),
+        format!("[ -d {cur} ] && cd {cur} && docker compose -p {slug} down >/dev/null 2>&1", cur = qp(&base, "/current")),
         format!("{SUDO} [ -f {CADDY_DIR}/{slug}.caddy ] && $S rm -f {CADDY_DIR}/{slug}.caddy && $S systemctl reload caddy"),
     ];
     if delete_files {
-        cmds.push(format!("rm -rf {base}"));
+        cmds.push(format!("rm -rf -- {}", q(&base)));
     }
     for c in &cmds {
         let _ = run(&s.h, &format!("{c}; true"), 120).await;
@@ -778,18 +854,19 @@ pub async fn remove(host: &Host, vault: &Vault, app: &AppDef, delete_files: bool
 
 /// Rewrite .env (and the pm2 config) after env changes and restart the app.
 pub async fn apply_env(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
+    check_env(&app.env)?;
     let s = open(host, vault).await?;
     let base = base_dir(app, &s.home);
     let kind = kind_of(app);
-    if run(&s.h, &format!("[ -d {base}/current ]"), 20).await?.exit_code != Some(0) {
+    if run(&s.h, &format!("[ -d {} ]", qp(&base, "/current")), 20).await?.exit_code != Some(0) {
         return Ok(json!({"saved": true, "note": "Not deployed yet; the variables are used on the next deploy."}));
     }
     write_remote(&s.sftp, &format!("{base}/shared/.env"), env_file(app).as_bytes()).await?;
-    run(&s.h, &format!("chmod 600 {base}/shared/.env"), 20).await?;
+    run(&s.h, &format!("chmod 600 {}", qp(&base, "/shared/.env")), 20).await?;
     let cmd = match kind {
         AppKind::Node | AppKind::Python => {
             let eco_path = format!("{base}/shared/ecosystem.config.cjs");
-            let old = run(&s.h, &format!("cat {eco_path}"), 20).await?.stdout;
+            let old = run(&s.h, &format!("cat {}", q(&eco_path)), 20).await?.stdout;
             // keep the start command the last deploy used
             let start = old
                 .split("module.exports = ")
@@ -800,15 +877,20 @@ pub async fn apply_env(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value
             write_remote(&s.sftp, &eco_path, ecosystem(app, &base, &start, kind == AppKind::Python).as_bytes()).await?;
             start_cmd(app, kind, &base, None)
         }
-        AppKind::Compose => format!("cd {base}/current && docker compose -p {} up -d", app.slug()),
+        AppKind::Compose => format!("cd {} && docker compose -p {} up -d", qp(&base, "/current"), app.slug()),
         _ => "true".into(),
     };
+    let current = run(&s.h, &format!("readlink {}", qp(&base, "/current")), 20).await?.stdout.trim().to_string();
+    if !current.is_empty() {
+        run(&s.h, &snapshot_config_cmd(&base, &current), 20).await?;
+    }
     run(&s.h, &cmd, 600).await?;
     let (up, code) = health(&s, app.port, 30).await;
     Ok(json!({"saved": true, "restarted": app.name, "responding": up, "http_status": code}))
 }
 
 pub async fn expose(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, open_port: bool) -> Result<Value> {
+    check_domain(&app.domain)?;
     let s = open(&host, &vault).await?;
     let base = base_dir(&app, &s.home);
     let kind = kind_of(&app);
@@ -819,7 +901,7 @@ pub async fn expose(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, open_p
             bail!("Caddy is not installed. Run prepare_server with caddy first.");
         }
         let root = if kind == AppKind::Static {
-            let files = run(&s.h, &format!("ls {base}/current"), 20).await?.stdout;
+            let files = run(&s.h, &format!("ls {}", qp(&base, "/current")), 20).await?.stdout;
             if files.lines().any(|l| l == "index.html") {
                 ""
             } else if files.lines().any(|l| l == "dist") {
@@ -922,8 +1004,22 @@ pub async fn prepare_server(job: Arc<Job>, host: Host, vault: Vault, components:
 pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str, delete: bool) -> Result<Value> {
     let files = collect_files(local)?;
     let s = open(host, vault).await?;
-    let remote = if let Some(r) = remote.strip_prefix("~/") { format!("{}/{r}", s.home) } else { remote.trim_end_matches('/').to_string() };
-    run(&s.h, &format!("mkdir -p {}", q(&remote)), 20).await?;
+    let remote = remote.trim();
+    let remote = if remote == "~" {
+        s.home.clone()
+    } else if let Some(r) = remote.strip_prefix("~/") {
+        format!("{}/{r}", s.home)
+    } else {
+        remote.to_string()
+    };
+    let remote = match remote.trim_end_matches('/') {
+        "" => "/".to_string(),
+        r => r.to_string(),
+    };
+    if delete && risky_dir(&remote, &s.home) {
+        bail!("Refusing to delete files in {remote}: sync into the project's own folder (e.g. ~/site) when delete is on.");
+    }
+    run(&s.h, &format!("mkdir -p -- {}", q(&remote)), 20).await?;
     let listing = run(&s.h, &format!("cd {} && find . -type f -printf '%P\\t%s\\t%T@\\n'", q(&remote)), 120).await?.stdout;
     let mut remote_files = std::collections::HashMap::new();
     for l in listing.lines() {
@@ -1006,6 +1102,40 @@ mod tests {
         assert!(e.contains("\"name\": \"my-app\""));
         assert!(e.contains("a\\\"b"));
         assert!(e.contains("\"PORT\": \"4000\""));
+    }
+
+    #[test]
+    fn domains_are_validated() {
+        for ok in ["", "app.example.com", "*.example.com", "a-b.example.co.uk"] {
+            assert!(check_domain(ok).is_ok(), "{ok}");
+        }
+        for bad in ["localhost", "a b.com", "x.com {\n}", "-a.com", "a..com", "a.*.com"] {
+            assert!(check_domain(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn env_names_are_validated() {
+        assert!(check_env(&[("DATABASE_URL".into(), "x\ny".into())]).is_ok());
+        assert!(check_env(&[("A\nB".into(), String::new())]).is_err());
+        assert!(check_env(&[("1A".into(), String::new())]).is_err());
+    }
+
+    #[test]
+    fn risky_dirs() {
+        assert!(risky_dir("/", "/home/u"));
+        assert!(risky_dir("/home/u/", "/home/u"));
+        assert!(risky_dir("/srv", "/home/u"));
+        assert!(risky_dir("/home/u/apps/../..", "/home/u"));
+        assert!(!risky_dir("/home/u/apps/site", "/home/u"));
+        assert!(!risky_dir("/var/www", "/home/u"));
+    }
+
+    #[test]
+    fn paths_with_spaces_are_quoted() {
+        let app = AppDef { name: "x".into(), ..Default::default() };
+        assert!(start_cmd(&app, AppKind::Node, "/home/a b/apps/x", None).contains("'/home/a b/apps/x/shared/ecosystem.config.cjs'"));
+        assert_eq!(switch_cmd("/b", "/b/releases/1"), "ln -sfn '/b/releases/1' '/b/current.tmp' && mv -Tf '/b/current.tmp' '/b/current'");
     }
 
     #[test]
