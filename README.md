@@ -45,7 +45,7 @@ If the server is missing something (for example Node.js or Caddy), click **Prepa
 Burrow includes an MCP server, the standard way AI apps connect to tools. Once connected, you can ask your assistant things like "check disk space on all production servers" or "deploy this project to my VPS on port 3000", and it does the work through Burrow.
 
 1. Open **AI Agents (MCP)** in the sidebar.
-2. Click **Connect** next to your app: Claude Code, Claude Desktop, Codex, Cursor, Windsurf or Gemini CLI. Burrow updates that app's settings for you and keeps a backup of the old file.
+2. Click **Connect** next to your app: Claude Code, Claude Desktop, Codex, Cursor, Windsurf or Antigravity (agy). Burrow updates that app's settings for you and keeps a backup of the old file.
 3. Restart the AI app.
 
 You decide what assistants may do: run commands, change files, deploy apps, edit your saved hosts, control terminals in the app, or see passwords (off by default). Each server can be blocked, read only or fully open to agents. Turn on **Ask me first** and Burrow shows risky actions (or every change) and waits for your Allow or Deny. Every action an assistant takes is listed under the bell icon at the top right.

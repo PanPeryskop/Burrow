@@ -1,5 +1,5 @@
 //! One-click MCP setup for AI clients: Claude Code, Claude Desktop, Codex,
-//! Cursor, Windsurf and Gemini CLI. Each client's own config format is edited in
+//! Cursor, Windsurf and Antigravity (agy). Each client's own config format is edited in
 //! place; other settings are kept and a `.bak` copy is written first.
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -26,10 +26,10 @@ pub enum Client {
     Codex,
     Cursor,
     Windsurf,
-    Gemini,
+    Antigravity,
 }
 
-pub const ALL: [Client; 6] = [Client::ClaudeCode, Client::ClaudeDesktop, Client::Codex, Client::Cursor, Client::Windsurf, Client::Gemini];
+pub const ALL: [Client; 6] = [Client::ClaudeCode, Client::ClaudeDesktop, Client::Codex, Client::Cursor, Client::Windsurf, Client::Antigravity];
 
 impl Client {
     pub fn name(self) -> &'static str {
@@ -39,7 +39,7 @@ impl Client {
             Client::Codex => "Codex",
             Client::Cursor => "Cursor",
             Client::Windsurf => "Windsurf",
-            Client::Gemini => "Gemini CLI",
+            Client::Antigravity => "Antigravity (agy)",
         }
     }
 
@@ -100,7 +100,7 @@ impl Client {
         match self {
             Client::Cursor => in_dir(home.join(".cursor"), "mcp.json"),
             Client::Windsurf => in_dir(home.join(".codeium").join("windsurf"), "mcp_config.json"),
-            Client::Gemini => in_dir(home.join(".gemini"), "settings.json"),
+            Client::Antigravity => in_dir(home.join(".gemini").join("config"), "mcp_config.json"),
             Client::ClaudeDesktop => claude_desktop_dirs().into_iter().map(|d| d.join("claude_desktop_config.json")).collect(),
             Client::ClaudeCode | Client::Codex => vec![],
         }
@@ -235,6 +235,10 @@ fn claude(args: &[&str]) -> Result<std::process::Output> {
 pub fn claude_has_burrow(exe: &str) -> bool {
     let cfg = read_json(&dirs::home_dir().unwrap_or_default().join(".claude.json")).unwrap_or(json!({}));
     cfg["mcpServers"][SERVER]["command"].as_str().is_some_and(|c| same_path(c, exe))
+}
+
+pub fn antigravity_has_burrow(exe: &str) -> bool {
+    matches!(Client::Antigravity.status(exe), Status::Added)
 }
 
 pub fn codex_has_burrow(exe: &str) -> bool {

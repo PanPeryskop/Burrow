@@ -70,22 +70,23 @@ fn npm_script(shim: &Path, package: &str, files: &[&str]) -> Option<PathBuf> {
     files.iter().map(|f| base.join(f)).find(|p| p.is_file())
 }
 
-fn resolve(name: &str, package: Option<(&str, &[&str])>, mut args: Vec<String>, prompt: &str) -> Result<Launch> {
+fn resolve(name: &str, package: Option<(&str, &[&str])>, mut args: Vec<String>, prompt: &str, prompt_flag: Option<&str>) -> Result<Launch> {
+    let prompt_args: Vec<String> = match (prompt.is_empty(), prompt_flag) {
+        (true, _) => vec![],
+        (false, Some(flag)) => vec![flag.to_string(), prompt.to_string()],
+        (false, None) => vec![prompt.to_string()],
+    };
     let found = find_program(name).ok_or_else(|| anyhow!("“{name}” was not found on this computer"))?;
     let ext = found.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let shim = cfg!(windows) && (ext == "cmd" || ext == "bat" || ext == "ps1");
     if !shim {
-        if !prompt.is_empty() {
-            args.insert(0, prompt.to_string());
-        }
+        args.splice(0..0, prompt_args);
         return Ok(Launch { program: found, args, type_prompt: None });
     }
     if let (Some((pkg, files)), Some(node)) = (package, find_program("node")) {
         if let Some(script) = npm_script(&found, pkg, files) {
             let mut all = vec![script.to_string_lossy().to_string()];
-            if !prompt.is_empty() {
-                all.push(prompt.to_string());
-            }
+            all.extend(prompt_args);
             all.extend(args);
             return Ok(Launch { program: node, args: all, type_prompt: None });
         }
@@ -116,12 +117,13 @@ fn codex_mcp_config(exe: &str) -> Vec<String> {
 fn launch(spec: &LocalSpec, exe: &str) -> Result<Launch> {
     let prompt = spec.prompt.trim();
     match spec.kind {
-        AgentKind::ClaudeCode => resolve("claude", Some(("@anthropic-ai/claude-code", &["cli.js"])), claude_mcp_config(exe)?, prompt),
-        AgentKind::Codex => resolve("codex", Some(("@openai/codex", &["bin/codex.js", "bin/codex"])), codex_mcp_config(exe), prompt),
+        AgentKind::ClaudeCode => resolve("claude", Some(("@anthropic-ai/claude-code", &["cli.js"])), claude_mcp_config(exe)?, prompt, None),
+        AgentKind::Codex => resolve("codex", Some(("@openai/codex", &["bin/codex.js", "bin/codex"])), codex_mcp_config(exe), prompt, None),
+        AgentKind::Antigravity => resolve("agy", None, vec![], prompt, Some("-i")),
         AgentKind::Custom => {
             let words = shell_words::split(&spec.custom).map_err(|e| anyhow!("Could not read the command: {e}"))?;
             let Some((program, args)) = words.split_first() else { bail!("Type the command to run") };
-            let mut l = resolve(program, None, args.to_vec(), "")?;
+            let mut l = resolve(program, None, args.to_vec(), "", None)?;
             if !prompt.is_empty() {
                 l.type_prompt = Some(prompt.to_string());
             }

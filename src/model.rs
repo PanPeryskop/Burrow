@@ -291,6 +291,7 @@ pub enum AgentKind {
     #[default]
     ClaudeCode,
     Codex,
+    Antigravity,
     Custom,
 }
 
@@ -299,6 +300,7 @@ impl AgentKind {
         match self {
             AgentKind::ClaudeCode => "Claude Code",
             AgentKind::Codex => "Codex",
+            AgentKind::Antigravity => "Antigravity",
             AgentKind::Custom => "Other command",
         }
     }

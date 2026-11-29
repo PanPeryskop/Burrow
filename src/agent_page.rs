@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const KINDS: [AgentKind; 3] = [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Custom];
+const KINDS: [AgentKind; 4] = [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Antigravity, AgentKind::Custom];
 
 #[derive(Default)]
 pub struct AgentChatState {
@@ -21,6 +21,7 @@ fn install_hint(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::ClaudeCode => "npm install -g @anthropic-ai/claude-code",
         AgentKind::Codex => "npm install -g @openai/codex",
+        AgentKind::Antigravity => "install the Antigravity CLI (agy) from Google",
         AgentKind::Custom => "",
     }
 }
@@ -29,12 +30,34 @@ fn program_name(kind: AgentKind) -> Option<&'static str> {
     match kind {
         AgentKind::ClaudeCode => Some("claude"),
         AgentKind::Codex => Some("codex"),
+        AgentKind::Antigravity => Some("agy"),
         AgentKind::Custom => None,
     }
 }
 
 fn refresh(state: &mut AgentChatState) {
     state.found = Some(KINDS.iter().map(|k| (*k, program_name(*k).and_then(local::find_program))).collect());
+}
+
+fn antigravity_connect(ui: &mut egui::Ui, kind: AgentKind, ready: bool) -> Option<(String, bool)> {
+    if kind != AgentKind::Antigravity || !ready {
+        return None;
+    }
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    if crate::integrations::antigravity_has_burrow(&exe) {
+        return None;
+    }
+    let mut out = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Antigravity doesn't have Burrow's tools yet.").size(12.0).color(pal::WARN));
+        if ui.small_button("Connect").clicked() {
+            out = Some(match crate::integrations::Client::Antigravity.add(&exe) {
+                Ok(()) => ("Antigravity can now use Burrow's tools".to_string(), true),
+                Err(e) => (format!("Antigravity: {e}"), false),
+            });
+        }
+    });
+    out
 }
 
 fn installed(state: &AgentChatState, kind: AgentKind) -> Option<bool> {
@@ -47,6 +70,7 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
         refresh(&mut app.pages.agent_chat);
     }
     let mut start = false;
+    let mut note: Option<(String, bool)> = None;
     let mut show = None;
     let mut stop = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -92,6 +116,7 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new(format!("Install it first, for example with:  {}", install_hint(chat.kind))).monospace().size(12.0).color(pal::WARN));
                 ui.add_space(4.0);
             }
+            note = antigravity_connect(ui, chat.kind, installed(&app.pages.agent_chat, chat.kind) == Some(true));
             egui::Grid::new("agent-start").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 if chat.kind == AgentKind::Custom {
                     ui.label("Command");
@@ -180,6 +205,9 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
             });
         }
     });
+    if let Some((msg, ok)) = note {
+        app.toast(msg, ok);
+    }
     if let Some(s) = stop {
         let _ = s.tx.send(TermCmd::Close);
     }
@@ -231,6 +259,7 @@ pub fn side_workspace(host: &Host, session_id: u64) -> std::io::Result<PathBuf> 
     let text = context_text(host, session_id);
     std::fs::write(dir.join("CLAUDE.md"), &text)?;
     std::fs::write(dir.join("AGENTS.md"), &text)?;
+    std::fs::write(dir.join("GEMINI.md"), &text)?;
     Ok(dir)
 }
 
@@ -275,7 +304,7 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         let chat = &mut app.vault.settings.agent_chat;
         let mut changed = false;
         ui.horizontal(|ui| {
-            for kind in [AgentKind::ClaudeCode, AgentKind::Codex] {
+            for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Antigravity] {
                 changed |= ui.selectable_value(&mut chat.kind, kind, kind.label()).changed();
             }
         });
@@ -287,6 +316,9 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         ui.add_space(6.0);
         if !ready {
             ui.label(RichText::new(format!("{} is not installed: {}", kind.label(), install_hint(kind))).monospace().size(11.5).color(pal::WARN));
+        }
+        if let Some((msg, ok)) = antigravity_connect(ui, kind, ready) {
+            app.toast(msg, ok);
         }
         if ui.add_enabled(ready, kit::primary_button(&format!("{}  Start {}", egui_phosphor::regular::PLAY, kind.label()))).clicked() {
             start_side_agent(app, s);
