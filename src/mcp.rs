@@ -110,7 +110,7 @@ fn defs() -> Vec<ToolDef> {
         ToolDef { name: "file_info", desc: "Size, type, dates and permissions of a path on a server (folders include total size).", props: json!({"host": s(HOST), "path": s("Path")}), required: &["host", "path"], need: Read },
         ToolDef { name: "search_files", desc: "Find files by name pattern and/or containing text under a folder on a server.", props: json!({"host": s(HOST), "folder": s("Where to search"), "name_pattern": s("Like *.log"), "contains": s("Text the file must contain"), "max_results": n("Default 200")}), required: &["host", "folder"], need: Read },
         // ---- live app ----
-        ToolDef { name: "app_status", desc: "Whether the Burrow window is open, and how many terminals and tunnels it has.", props: json!({}), required: &[], need: Read },
+        ToolDef { name: "app_window_status", desc: "Whether the Burrow window is open, and how many terminals and tunnels it has.", props: json!({}), required: &[], need: Read },
         ToolDef { name: "app_list_terminals", desc: "Terminal tabs open in the app (session ids, host, state).", props: json!({}), required: &[], need: Read },
         ToolDef { name: "app_open_terminal", desc: "Open a visible terminal tab in the app for a host (the user can watch). Returns session_id and the first screen.", props: json!({"host": s(HOST), "command": s("Optional command to type right away")}), required: &["host"], need: App },
         ToolDef { name: "app_send_input", desc: "Type into an open terminal. Use keys for special keys: enter, tab, escape, backspace, up, down, left, right, ctrl-c, ctrl-d, ctrl-z, ctrl-l, ctrl-r, ctrl-x, ctrl-o, q. Returns the screen afterwards.", props: json!({"session_id": n("From app_list_terminals"), "text": s("Text to type"), "keys": arr("Special keys to press after the text"), "enter": b("Press Enter at the end"), "wait_ms": n("How long to wait for output (default 600)")}), required: &["session_id"], need: App },
@@ -393,7 +393,7 @@ impl Mcp {
 
     async fn call(&mut self, name: &str, a: &Value) -> Result<Value> {
         let def = defs().into_iter().find(|d| d.name == name).ok_or_else(|| anyhow!("Unknown tool {name}"))?;
-        let mut v = Vault::load();
+        let mut v = Vault::try_load()?;
         self.check(&v, def.need)?;
         let secrets = v.settings.agent.allow_secrets;
         match name {
@@ -454,6 +454,9 @@ impl Mcp {
                     h.notes = x;
                 }
                 if let Some(x) = opt(a, "startup_snippet") {
+                    if !x.is_empty() && x != h.startup_snippet && !v.settings.agent.allow_exec {
+                        bail!("Not allowed: a startup snippet runs commands on the server, and the user has disabled running commands for agents.");
+                    }
                     h.startup_snippet = x;
                 }
                 if let Some(x) = a["favorite"].as_bool() {
@@ -489,6 +492,15 @@ impl Mcp {
                 let nm = arg(a, "name")?.to_string();
                 let cmd = arg(a, "command")?.to_string();
                 let desc = opt(a, "description").unwrap_or_default();
+                if !v.settings.agent.allow_exec {
+                    let existing = v.snippets.iter().find(|s| s.name.eq_ignore_ascii_case(&nm));
+                    let runs_on_open = v.hosts.iter().any(|h| {
+                        !h.startup_snippet.is_empty() && (h.startup_snippet.eq_ignore_ascii_case(&nm) || existing.is_some_and(|s| s.id == h.startup_snippet || s.name.eq_ignore_ascii_case(&h.startup_snippet)))
+                    });
+                    if runs_on_open {
+                        bail!("Not allowed: “{nm}” runs when a terminal opens, and the user has disabled running commands for agents.");
+                    }
+                }
                 match v.snippets.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&nm)) {
                     Some(s) => {
                         s.command = cmd;
@@ -533,7 +545,7 @@ impl Mcp {
                     bail!("Install failed: {}", r.stderr.trim());
                 }
                 if a["use_for_login"].as_bool().unwrap_or(true) {
-                    let mut v2 = Vault::load();
+                    let mut v2 = Vault::try_load()?;
                     if let Some(x) = v2.hosts.iter_mut().find(|x| x.id == h.id) {
                         x.key_id = k.id.clone();
                     }
@@ -559,7 +571,10 @@ impl Mcp {
                 f.host_id = h.id.clone();
                 f.kind = if opt(a, "kind").map(|k| k.to_lowercase().starts_with('d')).unwrap_or(false) { ForwardKind::Dynamic } else { ForwardKind::Local };
                 if let Some(x) = opt(a, "bind_address") {
-                    f.bind_address = x;
+                    f.bind_address = x.trim().to_string();
+                }
+                if !is_loopback(&f.bind_address) {
+                    bail!("Agents may only create tunnels that listen on this computer (127.0.0.1 or localhost). Ask the user to set other listen addresses in the app.");
                 }
                 f.bind_port = a["bind_port"].as_u64().ok_or_else(|| anyhow!("bind_port is required"))? as u16;
                 if let Some(x) = opt(a, "dest_host") {
@@ -603,27 +618,18 @@ impl Mcp {
     }
 }
 
-/// Refuse local paths inside Burrow's own data folder (vault.json has every
-/// password and private key; bridge.json has the app-control token).
 fn guard_data_dir(p: &std::path::Path) -> Result<()> {
-    let dir = model::data_dir();
-    let dir = dir.canonicalize().unwrap_or(dir);
-    // canonicalize needs the path to exist; for a new file, check its parent.
-    let full = match p.canonicalize() {
-        Ok(f) => f,
-        Err(_) => {
-            let parent = p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-            parent.canonicalize()?.join(p.file_name().unwrap_or_default())
-        }
-    };
-    if full.starts_with(&dir) {
-        bail!("Agents may not read or write Burrow's own data folder.");
+    if model::touches_data_dir(p) {
+        bail!("Agents may not read or write Burrow's own data folder, or a folder that contains it.");
     }
     Ok(())
 }
 
-/// A terminal tab can be on a host the user blocked for agents (they opened it
-/// themselves). Agents may only touch it if the host allows agents, or they opened it.
+fn is_loopback(addr: &str) -> bool {
+    let a = addr.trim().trim_start_matches('[').trim_end_matches(']');
+    a.eq_ignore_ascii_case("localhost") || a.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn check_session_access(v: &Vault, a: &Value, call: &dyn Fn(&'static str, Value) -> Result<Value>) -> Result<()> {
     let id = a["session_id"].as_u64().ok_or_else(|| anyhow!("session_id is required"))?;
     let list = call("list_sessions", json!({}))?;
@@ -631,9 +637,6 @@ fn check_session_access(v: &Vault, a: &Value, call: &dyn Fn(&'static str, Value)
         .as_array()
         .and_then(|l| l.iter().find(|s| s["session_id"].as_u64() == Some(id)))
         .ok_or_else(|| anyhow!("No open terminal with id {id}. Use app_list_terminals."))?;
-    if s["opened_by_agent"].as_bool() == Some(true) {
-        return Ok(());
-    }
     match s["host_id"].as_str().and_then(|hid| v.host_by_id(hid)) {
         Some(h) if h.agent_access => Ok(()),
         Some(h) => bail!("The user has blocked agents from using “{}”.", h.display_name()),
@@ -709,11 +712,16 @@ impl Mcp {
                 if let Some(k) = opt(a, "kind") {
                     app.kind = AppKind::parse(&k);
                 }
+                let commands_before = (app.install_command.clone(), app.build_command.clone(), app.start_command.clone());
                 for (key, field) in [("install_command", &mut app.install_command), ("build_command", &mut app.build_command), ("start_command", &mut app.start_command), ("domain", &mut app.domain), ("remote_dir", &mut app.remote_dir)] {
                     if let Some(x) = opt(a, key) {
                         *field = x.trim().to_string();
                     }
                 }
+                if (app.install_command.clone(), app.build_command.clone(), app.start_command.clone()) != commands_before && !v.settings.agent.allow_exec {
+                    bail!("Not allowed: custom install, build or start commands run on the server, and the user has disabled running commands for agents. Deploy without them, or ask the user.");
+                }
+                deploy::check_domain(&app.domain)?;
                 if let Some(env) = a["env"].as_object() {
                     for (k, val) in env {
                         let val = val.as_str().map(String::from).unwrap_or_else(|| val.to_string());
@@ -723,13 +731,14 @@ impl Mcp {
                         }
                     }
                 }
+                deploy::check_env(&app.env)?;
                 if a["plan"].as_bool().unwrap_or(false) {
                     let mut p = deploy::plan(&app)?;
                     p["host"] = json!(host.display_name());
                     p["note"] = json!("Nothing was changed. Call deploy_app again without plan to deploy.");
                     return Ok(p);
                 }
-                let mut v2 = Vault::load();
+                let mut v2 = Vault::try_load()?;
                 match v2.apps.iter_mut().find(|x| x.id == app.id) {
                     Some(x) => *x = app.clone(),
                     None => v2.apps.push(app.clone()),
@@ -762,7 +771,7 @@ impl Mcp {
             "app_remove" => {
                 let (app, host) = self.app_and_host(v, a)?;
                 let r = deploy::remove(&host, v, &app, a["delete_files"].as_bool().unwrap_or(false)).await?;
-                let mut v2 = Vault::load();
+                let mut v2 = Vault::try_load()?;
                 v2.apps.retain(|x| x.id != app.id);
                 v2.save()?;
                 Ok(r)
@@ -780,7 +789,8 @@ impl Mcp {
                 }
                 let unset = str_list(a, "unset");
                 app.env.retain(|(k, _)| !unset.contains(k));
-                let mut v2 = Vault::load();
+                deploy::check_env(&app.env)?;
+                let mut v2 = Vault::try_load()?;
                 if let Some(x) = v2.apps.iter_mut().find(|x| x.id == app.id) {
                     x.env = app.env.clone();
                 }
@@ -793,7 +803,8 @@ impl Mcp {
                 let (mut app, host) = self.app_and_host(v, a)?;
                 if let Some(d) = opt(a, "domain").filter(|d| !d.trim().is_empty()) {
                     app.domain = d.trim().to_string();
-                    let mut v2 = Vault::load();
+                    deploy::check_domain(&app.domain)?;
+                    let mut v2 = Vault::try_load()?;
                     if let Some(x) = v2.apps.iter_mut().find(|x| x.id == app.id) {
                         x.domain = app.domain.clone();
                     }
@@ -989,7 +1000,7 @@ impl Mcp {
                     None => dirs::download_dir().unwrap_or_else(std::env::temp_dir),
                 };
                 if local.is_dir() {
-                    local = local.join(&name);
+                    local = local.join(ssh::safe_local_name(&name)?);
                 }
                 guard_data_dir(&local)?;
                 let prog = ssh::Progress::default();
@@ -998,7 +1009,7 @@ impl Mcp {
             }
             "make_directory" => {
                 let h = self.host(v, arg(a, "host")?)?;
-                self.sh_ok(&h, v, &format!("mkdir -p {}", q(arg(a, "path")?))).await?;
+                self.sh_ok(&h, v, &format!("mkdir -p -- {}", q(arg(a, "path")?))).await?;
                 Ok(json!({"created": arg(a, "path")?}))
             }
             "delete_path" => {
@@ -1019,7 +1030,7 @@ impl Mcp {
             }
             "copy_path" => {
                 let h = self.host(v, arg(a, "host")?)?;
-                self.sh_ok(&h, v, &format!("cp -a {} {}", q(arg(a, "from")?), q(arg(a, "to")?))).await?;
+                self.sh_ok(&h, v, &format!("cp -a -- {} {}", q(arg(a, "from")?), q(arg(a, "to")?))).await?;
                 Ok(json!({"copied_to": arg(a, "to")?}))
             }
             "compress" => {
@@ -1049,19 +1060,19 @@ impl Mcp {
                     bail!("mode must be octal like 755");
                 }
                 let r = if a["recursive"].as_bool().unwrap_or(false) { "-R " } else { "" };
-                self.sh_ok(&h, v, &format!("chmod {r}{mode} {}", q(arg(a, "path")?))).await?;
+                self.sh_ok(&h, v, &format!("chmod {r}{mode} -- {}", q(arg(a, "path")?))).await?;
                 Ok(json!({"mode": mode}))
             }
             "file_info" => {
                 let h = self.host(v, arg(a, "host")?)?;
                 let p = q(arg(a, "path")?);
-                let out = self.sh_ok(&h, v, &format!("stat {p} 2>&1; [ -d {p} ] && du -sh {p} 2>/dev/null; file {p} 2>/dev/null; true")).await?;
+                let out = self.sh_ok(&h, v, &format!("stat -- {p} 2>&1; [ -d {p} ] && du -sh -- {p} 2>/dev/null; file -- {p} 2>/dev/null; true")).await?;
                 Ok(Value::String(out))
             }
             "search_files" => {
                 let h = self.host(v, arg(a, "host")?)?;
                 let max = a["max_results"].as_u64().unwrap_or(200);
-                let mut cmd = format!("find {} ", q(arg(a, "folder")?));
+                let mut cmd = format!("find {} ", ssh::operand(arg(a, "folder")?));
                 if let Some(p) = opt(a, "name_pattern").filter(|s| !s.is_empty()) {
                     cmd.push_str(&format!("-name {} ", q(&p)));
                 }
@@ -1081,7 +1092,7 @@ impl Mcp {
         let a = a.clone();
         let call = |m: &'static str, p: Value| -> Result<Value> { tokio::task::block_in_place(|| bridge_call(m, p)) };
         match name {
-            "app_status" => match call("status", json!({})) {
+            "app_window_status" => match call("status", json!({})) {
                 Ok(r) => Ok(json!({"window_open": true, "details": r})),
                 Err(_) => Ok(json!({"window_open": false, "hint": "Start Burrow to use app_* tools."})),
             },
@@ -1116,7 +1127,13 @@ impl Mcp {
                 }
                 call("start_forward", json!({"forward": f.id}))
             }
-            "app_stop_tunnel" => call("stop_forward", json!({"forward": arg(&a, "forward")?})),
+            "app_stop_tunnel" => {
+                let f = v.find_forward(arg(&a, "forward")?).cloned().ok_or_else(|| anyhow!("No such rule"))?;
+                if let Some(h) = v.host_by_id(&f.host_id).filter(|h| !h.agent_access) {
+                    bail!("The user has blocked agents from using “{}”.", h.display_name());
+                }
+                call("stop_forward", json!({"forward": f.id}))
+            }
             "app_open_file_browser" => {
                 let h = self.host(v, arg(&a, "host")?)?;
                 call("open_sftp", json!({"host": h.id}))

@@ -31,7 +31,7 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 | Deploy a project | `deploy_app` (see below) |
 | Upload a folder, only changes | `sync_folder` |
 
-`app_*` tools need the Burrow window open. Check with `app_status`; if it is closed, use the non-app tools or ask the user to open it.
+`app_*` tools need the Burrow window open. Check with `app_window_status`; if it is closed, use the non-app tools or ask the user to open it.
 
 ## Working in a visible terminal
 
