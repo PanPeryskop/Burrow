@@ -350,12 +350,12 @@ pub async fn exec(handle: &SshHandle, cmd: &str, timeout: Duration, stdin: Optio
     ch.exec(true, cmd).await?;
     if let Some(input) = stdin {
         ch.data(input).await?;
-        ch.eof().await?;
     }
+    ch.eof().await?;
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut code = None;
-    let fut = async {
+    let timed_out = tokio::time::timeout(timeout, async {
         while let Some(msg) = ch.wait().await {
             match msg {
                 ChannelMsg::Data { data } => out.extend_from_slice(&data),
@@ -365,8 +365,12 @@ pub async fn exec(handle: &SshHandle, cmd: &str, timeout: Duration, stdin: Optio
                 _ => {}
             }
         }
-    };
-    let timed_out = tokio::time::timeout(timeout, fut).await.is_err();
+    })
+    .await
+    .is_err();
+    if timed_out {
+        let _ = ch.close().await;
+    }
     Ok(ExecResult {
         stdout: String::from_utf8_lossy(&out).to_string(),
         stderr: String::from_utf8_lossy(&err).to_string(),
@@ -377,6 +381,14 @@ pub async fn exec(handle: &SshHandle, cmd: &str, timeout: Duration, stdin: Optio
 
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub fn operand(s: &str) -> String {
+    if s.starts_with('-') {
+        shell_quote(&format!("./{s}"))
+    } else {
+        shell_quote(s)
+    }
 }
 
 pub async fn install_public_key(handle: &SshHandle, public_key: &str) -> Result<ExecResult> {
@@ -675,6 +687,21 @@ where
     Ok(())
 }
 
+fn upload_children(dir: &std::path::Path) -> Result<Vec<std::fs::DirEntry>> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            let p = e.path();
+            if p.is_dir() || crate::model::touches_data_dir(&p) {
+                continue;
+            }
+        }
+        out.push(e);
+    }
+    Ok(out)
+}
+
 /// Upload a local file or whole folder.
 pub async fn upload(sftp: &russh_sftp::client::SftpSession, local: &std::path::Path, remote: &str, prog: &Progress) -> Result<()> {
     let mut stack = vec![(local.to_path_buf(), remote.to_string())];
@@ -683,7 +710,7 @@ pub async fn upload(sftp: &russh_sftp::client::SftpSession, local: &std::path::P
     let mut scan = vec![local.to_path_buf()];
     while let Some(p) = scan.pop() {
         if p.is_dir() {
-            for e in std::fs::read_dir(&p)?.flatten() {
+            for e in upload_children(&p)? {
                 scan.push(e.path());
             }
         } else {
@@ -694,7 +721,7 @@ pub async fn upload(sftp: &russh_sftp::client::SftpSession, local: &std::path::P
     while let Some((l, r)) = stack.pop() {
         if l.is_dir() {
             let _ = sftp.create_dir(r.clone()).await;
-            for e in std::fs::read_dir(&l)?.flatten() {
+            for e in upload_children(&l)? {
                 let name = e.file_name().to_string_lossy().to_string();
                 stack.push((e.path(), join_remote(&r, &name)));
             }
@@ -712,10 +739,14 @@ pub async fn upload(sftp: &russh_sftp::client::SftpSession, local: &std::path::P
 /// A hostile server could otherwise send names like `..\..\Startup\x.bat` or `C:\x`
 /// and make a folder download write files outside the destination folder.
 pub fn safe_local_name(name: &str) -> Result<&str> {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.contains(['/', '\\', ':', '\0'])
+        || (cfg!(windows) && (reserved || name.ends_with(['.', ' ']) || name.contains(['<', '>', '"', '|', '?', '*'])))
     {
         bail!("Refusing unsafe file name from server: {name:?}");
     }
@@ -731,7 +762,11 @@ pub async fn download(sftp: &russh_sftp::client::SftpSession, remote: &str, loca
             std::fs::create_dir_all(&l)?;
             for e in list_dir(sftp, &r).await? {
                 let name = safe_local_name(&e.name)?;
-                stack.push((join_remote(&r, &e.name), l.join(name)));
+                let child = join_remote(&r, &e.name);
+                if e.is_link && sftp.metadata(child.clone()).await.map(|m| m.is_dir()).unwrap_or(true) {
+                    continue;
+                }
+                stack.push((child, l.join(name)));
             }
         } else {
             prog.total.fetch_add(meta.size.unwrap_or(0), Ordering::Relaxed);
@@ -893,4 +928,27 @@ async fn socks5_handshake(s: &mut tokio::net::TcpStream) -> Result<(String, u16)
     };
     let port = s.read_u16().await?;
     Ok((host, port))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn operands_never_look_like_options() {
+        assert_eq!(super::operand("-rf"), "'./-rf'");
+        assert_eq!(super::operand("a b"), "'a b'");
+        assert_eq!(super::operand("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn unsafe_server_names_are_refused() {
+        for bad in ["", ".", "..", "a/b", r"..\x.bat", "C:x", "a\0b"] {
+            assert!(super::safe_local_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(super::safe_local_name("report.pdf").is_ok());
+        if cfg!(windows) {
+            for bad in ["CON", "nul.txt", "COM1", "x.", "a|b"] {
+                assert!(super::safe_local_name(bad).is_err(), "{bad:?}");
+            }
+        }
+    }
 }

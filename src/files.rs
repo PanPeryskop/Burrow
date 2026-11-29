@@ -346,11 +346,23 @@ fn run_local(dir: &str, prog: &str, args: &[String]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+fn runs_code(name: &str) -> bool {
+    let n = name.to_lowercase();
+    [".exe", ".com", ".scr", ".msi", ".msix", ".appx", ".jar", ".lnk", ".pif", ".cpl", ".dll", ".app", ".pkg", ".dmg", ".appimage", ".deb", ".rpm"]
+        .iter()
+        .any(|e| n.ends_with(e))
+}
+
 pub fn open_with_system(path: &str) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", path]).creation_flags(0x0800_0000).spawn();
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (verb, file) = (wide("open"), wide(path));
+        unsafe {
+            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+        }
     }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(path).spawn();
@@ -368,7 +380,7 @@ async fn remote_sh(conn: &SftpConn, cmd: &str) -> Result<String> {
 }
 
 pub fn extract_cmd(name: &str) -> String {
-    let q = ssh::shell_quote(name);
+    let q = ssh::operand(name);
     let n = name.to_lowercase();
     if n.ends_with(".zip") {
         format!("{{ command -v unzip >/dev/null 2>&1 || {{ echo 'unzip is not installed on this server' >&2; exit 127; }}; }} && unzip -o -q {q}")
@@ -390,8 +402,8 @@ pub fn extract_cmd(name: &str) -> String {
 }
 
 pub fn compress_cmd(dir: &str, names: &[String], archive: &str, zip: bool) -> String {
-    let items: Vec<String> = names.iter().map(|n| ssh::shell_quote(n)).collect();
-    let a = ssh::shell_quote(archive);
+    let items: Vec<String> = names.iter().map(|n| ssh::operand(n)).collect();
+    let a = ssh::operand(archive);
     if zip {
         format!(
             "cd {} && {{ command -v zip >/dev/null 2>&1 || {{ echo 'zip is not installed on this server - choose .tar.gz instead' >&2; exit 127; }}; }} && zip -r -q {a} {}",
@@ -1674,13 +1686,14 @@ impl FilesTab {
                     let ctx = self.ctx.clone();
                     std::thread::spawn(move || {
                         let use_tar = cfg!(windows) || !zip;
+                        let local_operand = |s: &str| if s.starts_with('-') { format!("./{s}") } else { s.to_string() };
                         let mut args: Vec<String> = if use_tar {
                             let flag = if zip { "-a" } else { "-z" };
-                            vec![flag.into(), "-c".into(), "-f".into(), archive.clone()]
+                            vec![flag.into(), "-c".into(), "-f".into(), local_operand(&archive)]
                         } else {
-                            vec!["-r".into(), "-q".into(), archive.clone()]
+                            vec!["-r".into(), "-q".into(), local_operand(&archive)]
                         };
-                        args.extend(names);
+                        args.extend(names.iter().map(|n| local_operand(n)));
                         let r = run_local(&dir, if use_tar { "tar" } else { "zip" }, &args);
                         let (msg, ok) = match r {
                             Ok(_) => (format!("Created {archive}"), true),
@@ -1704,7 +1717,7 @@ impl FilesTab {
                     return;
                 }
                 let items: Vec<String> = names.iter().map(|n| ssh::shell_quote(&self.panes[i].full(n))).collect();
-                let cmd = format!("chmod {}{} {}", if rec { "-R " } else { "" }, mode, items.join(" "));
+                let cmd = format!("chmod {}{} -- {}", if rec { "-R " } else { "" }, mode, items.join(" "));
                 self.spawn_op(Self::rf(i), move || async move {
                     remote_sh(&c, &cmd).await?;
                     Ok(format!("Permissions set to {mode}"))
@@ -1807,10 +1820,19 @@ impl FilesTab {
                     open_with_system(&full);
                 } else if looks_textual(&name) && e.size < 3_000_000 {
                     self.apply(Act::Edit(i, name), cx);
+                } else if runs_code(&name) {
+                    cx.toasts.push((format!("{name} is a program, so Burrow won't run it straight from the server. Download it first if you trust it."), false));
                 } else if let Some(c) = self.panes[i].conn() {
+                    let local_name = match ssh::safe_local_name(&name) {
+                        Ok(n) => n.to_string(),
+                        Err(e) => {
+                            cx.toasts.push((e.to_string(), false));
+                            return;
+                        }
+                    };
                     let dir = std::env::temp_dir().join("Burrow").join(uuid::Uuid::new_v4().simple().to_string());
                     let _ = std::fs::create_dir_all(&dir);
-                    let local = dir.join(&name);
+                    let local = dir.join(local_name);
                     let tx = self.tx.clone();
                     let ctx = self.ctx.clone();
                     cx.toasts.push((format!("Opening {name}…"), true));
@@ -1911,7 +1933,7 @@ impl FilesTab {
                     }
                     self.acts.push(Act::Refresh(i));
                 } else if let Some(c) = self.panes[i].conn() {
-                    let cmd = format!("cp -a {} {}", ssh::shell_quote(&a), ssh::shell_quote(&b));
+                    let cmd = format!("cp -a -- {} {}", ssh::shell_quote(&a), ssh::shell_quote(&b));
                     self.spawn_op(Self::rf(i), move || async move {
                         remote_sh(&c, &cmd).await?;
                         Ok(format!("Created {new}"))
@@ -1924,7 +1946,8 @@ impl FilesTab {
                     let tx = self.tx.clone();
                     let ctx = self.ctx.clone();
                     std::thread::spawn(move || {
-                        let r = run_local(&dir, "tar", &["-xf".into(), name.clone()]);
+                        let operand = if name.starts_with('-') { format!("./{name}") } else { name.clone() };
+                        let r = run_local(&dir, "tar", &["-xf".into(), operand]);
                         let (msg, ok) = match r {
                             Ok(_) => (format!("Extracted {name}"), true),
                             Err(e) => (format!("Extract failed: {e}"), false),
@@ -2027,7 +2050,7 @@ impl FilesTab {
                 let same = Arc::ptr_eq(&a, &b) || self.panes[from].remote.as_ref().map(|r| &r.host.id) == self.panes[to].remote.as_ref().map(|r| &r.host.id);
                 if same {
                     let items: Vec<String> = srcs.iter().map(|s| ssh::shell_quote(s)).collect();
-                    let cmd = format!("cp -a {} {}", items.join(" "), ssh::shell_quote(&dest));
+                    let cmd = format!("cp -a -- {} {}", items.join(" "), ssh::shell_quote(&dest));
                     self.spawn_op(Self::rf(to), move || async move {
                         remote_sh(&a, &cmd).await?;
                         Ok("Copied".into())

@@ -682,6 +682,7 @@ dependencies = [
  "russh-sftp",
  "serde",
  "serde_json",
+ "sha2",
  "tar",
  "tokio",
  "ureq",

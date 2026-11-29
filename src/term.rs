@@ -534,7 +534,7 @@ pub fn show(
                 }
                 egui::Event::Cut => out.input.push(0x18),
                 egui::Event::Paste(s) => {
-                    let s = s.replace("\r\n", "\r").replace('\n', "\r");
+                    let s = s.replace("\x1b[200~", "").replace("\x1b[201~", "").replace("\r\n", "\r").replace('\n', "\r");
                     if bracketed {
                         out.input.extend_from_slice(b"\x1b[200~");
                         out.input.extend_from_slice(s.as_bytes());
