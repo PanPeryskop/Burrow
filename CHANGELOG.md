@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0
+## 0.4.1
 
 ### Undo what AI agents changed
 - New **Agent changes** page: every change an assistant makes through Burrow is listed by session, with a backup taken first.
