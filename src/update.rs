@@ -255,6 +255,15 @@ pub fn pick_releases(list: &serde_json::Value, since: &str, upto: &str) -> Vec<R
         })
         .collect();
     out.sort_by(|a, b| if newer(&a.version, &b.version) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+    let mut seen: Vec<String> = vec![];
+    out.retain(|r| {
+        if r.body.is_empty() {
+            return true;
+        }
+        let dup = seen.contains(&r.body);
+        seen.push(r.body.clone());
+        !dup
+    });
     out.truncate(8);
     out
 }
@@ -347,6 +356,17 @@ mod tests {
         let v: Vec<&str> = r.iter().map(|x| x.version.as_str()).collect();
         assert_eq!(v, ["0.4.0", "0.3.4"]);
         assert_eq!(r[0].date, "2026-11-30");
+    }
+
+    #[test]
+    fn identical_notes_are_shown_once() {
+        let list = serde_json::json!([
+            {"tag_name": "v0.4.1", "body": "same"},
+            {"tag_name": "v0.4.0", "body": "same"},
+            {"tag_name": "v0.3.4", "body": "other"}
+        ]);
+        let v: Vec<String> = super::pick_releases(&list, "0.3.3", "0.4.1").into_iter().map(|r| r.version).collect();
+        assert_eq!(v, ["0.4.1", "0.3.4"]);
     }
 
     #[test]

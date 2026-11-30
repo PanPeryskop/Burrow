@@ -195,19 +195,20 @@ impl App {
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
-            .fixed_size([560.0, 0.0])
+            .fixed_size([680.0_f32.min(ctx.screen_rect().width() - 40.0), 0.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(egui::Frame::window(&ctx.style()).inner_margin(20.0).corner_radius(12.0))
+            .frame(egui::Frame::window(&ctx.style()).inner_margin(24.0).corner_radius(12.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(egui_phosphor::regular::GIFT).size(24.0).color(pal::ACCENT()));
+                    ui.label(RichText::new(egui_phosphor::regular::GIFT).size(26.0).color(pal::ACCENT()));
                     ui.vertical(|ui| {
                         ui.label(RichText::new(format!("What's new in Burrow {}", env!("CARGO_PKG_VERSION"))).strong().size(17.0).color(pal::TEXT()));
                         ui.label(RichText::new("Burrow was updated. Here is what changed.").size(12.5).color(pal::MUTED()));
                     });
                 });
                 ui.add_space(12.0);
-                egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.6).show(ui, |ui| {
+                let list_h = (ctx.screen_rect().height() * 0.62).max(240.0);
+                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if loading {
                         ui.horizontal(|ui| {
