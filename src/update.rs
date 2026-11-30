@@ -205,7 +205,7 @@ impl Updater {
                     anyhow::bail!("the download does not match the published checksum");
                 }
                 // /P: passive (progress only, closes the running app), /R: start Burrow afterwards
-                std::process::Command::new(&path).args(["/P", "/R"]).spawn()?;
+                std::process::Command::new(&path).args(["/P", "/R", "/NS"]).spawn()?;
                 Ok(())
             })();
             match res {
@@ -213,6 +213,85 @@ impl Updater {
                 Err(e) => me.set(State::Error(format!("Update failed: {e}")), &ctx),
             }
         });
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Release {
+    pub version: String,
+    pub date: String,
+    pub body: String,
+    pub page: String,
+}
+
+#[derive(Default)]
+pub struct NotesState {
+    pub open: bool,
+    pub loading: bool,
+    pub releases: Vec<Release>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct Notes {
+    pub state: Arc<Mutex<NotesState>>,
+}
+
+pub fn pick_releases(list: &serde_json::Value, since: &str, upto: &str) -> Vec<Release> {
+    let mut out: Vec<Release> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| !r["draft"].as_bool().unwrap_or(false) && !r["prerelease"].as_bool().unwrap_or(false))
+        .filter_map(|r| {
+            let version = r["tag_name"].as_str()?.trim_start_matches('v').to_string();
+            let fits = (since.is_empty() || newer(&version, since)) && !newer(&version, upto);
+            fits.then(|| Release {
+                date: r["published_at"].as_str().unwrap_or("").chars().take(10).collect(),
+                body: r["body"].as_str().unwrap_or("").replace("\r\n", "\n").trim().to_string(),
+                page: r["html_url"].as_str().unwrap_or("").to_string(),
+                version,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| if newer(&a.version, &b.version) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+    out.truncate(8);
+    out
+}
+
+impl Notes {
+    pub fn fetch(&self, ctx: &egui::Context, since: &str) {
+        {
+            let mut s = self.state.lock().unwrap();
+            *s = NotesState { open: true, loading: true, releases: vec![], error: None };
+        }
+        let (state, ctx, since) = (self.state.clone(), ctx.clone(), since.to_string());
+        std::thread::spawn(move || {
+            let res = (|| -> anyhow::Result<Vec<Release>> {
+                let v: serde_json::Value = agent().get(&format!("https://api.github.com/repos/{REPO}/releases?per_page=30")).call()?.into_json()?;
+                Ok(pick_releases(&v, &since, env!("CARGO_PKG_VERSION")))
+            })();
+            let mut s = state.lock().unwrap();
+            s.loading = false;
+            match res {
+                Ok(r) if !r.is_empty() => s.releases = r,
+                Ok(_) => s.open = false,
+                Err(e) => s.error = Some(format!("Could not load the release notes: {e}")),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn show_current(&self, ctx: &egui::Context) {
+        let cur = env!("CARGO_PKG_VERSION");
+        let parts: Vec<u64> = cur.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+        let prev = match parts.as_slice() {
+            [a, b, c] if *c > 0 => format!("{a}.{b}.{}", c - 1),
+            [a, b, _] if *b > 0 => format!("{a}.{}.999", b - 1),
+            [a, _, _] if *a > 0 => format!("{}.999.999", a - 1),
+            _ => String::new(),
+        };
+        self.fetch(ctx, &prev);
     }
 }
 
@@ -253,6 +332,21 @@ mod tests {
         if cfg!(windows) {
             assert!(renamed.ends_with(super::asset_suffix()) && x64.ends_with(super::asset_suffix()));
         }
+    }
+
+    #[test]
+    fn release_notes_cover_skipped_versions() {
+        let list = serde_json::json!([
+            {"tag_name": "v0.5.0", "body": "future", "published_at": "2026-12-01T00:00:00Z"},
+            {"tag_name": "v0.4.0", "body": "big", "published_at": "2026-11-30T00:00:00Z"},
+            {"tag_name": "v0.3.4", "body": "small", "published_at": "2026-11-20T00:00:00Z"},
+            {"tag_name": "v0.3.3", "body": "old", "published_at": "2026-11-10T00:00:00Z"},
+            {"tag_name": "v0.3.9", "body": "draft", "draft": true}
+        ]);
+        let r = super::pick_releases(&list, "0.3.3", "0.4.0");
+        let v: Vec<&str> = r.iter().map(|x| x.version.as_str()).collect();
+        assert_eq!(v, ["0.4.0", "0.3.4"]);
+        assert_eq!(r[0].date, "2026-11-30");
     }
 
     #[test]

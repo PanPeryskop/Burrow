@@ -54,8 +54,8 @@ fn kind_icon(k: AppKind) -> &'static str {
 pub fn apps_page(app: &mut App, ui: &mut egui::Ui) {
     let rt = app.shared.rt.clone();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.label(RichText::new("Apps").size(20.0).color(pal::TEXT));
-        ui.label(RichText::new("Deploy a project folder from this computer to a server. Burrow keeps it running, keeps old releases and rolls back a deploy that doesn't start.").color(pal::MUTED));
+        ui.label(RichText::new("Apps").size(20.0).color(pal::TEXT()));
+        ui.label(RichText::new("Deploy a project folder from this computer to a server. Burrow keeps it running, keeps old releases and rolls back a deploy that doesn't start.").color(pal::MUTED()));
         ui.add_space(10.0);
         if app.pages.apps.edit.is_none() && ui.add(kit::primary_button("+ New app")).clicked() {
             app.pages.apps.edit = Some(AppEdit { app: AppDef { host_id: app.vault.hosts.first().map(|h| h.id.clone()).unwrap_or_default(), ..Default::default() }, is_new: true, env_text: String::new() });
@@ -71,8 +71,8 @@ pub fn apps_page(app: &mut App, ui: &mut egui::Ui) {
             ui.vertical_centered(|ui| {
                 kit::big_icon(ui, "\u{E398}");
                 ui.add_space(8.0);
-                ui.label(RichText::new("No apps yet").size(17.0).strong().color(pal::TEXT));
-                ui.label(RichText::new("Add one here, or ask your AI assistant to deploy a project: it uses the same tools.").color(pal::MUTED));
+                ui.label(RichText::new("No apps yet").size(17.0).strong().color(pal::TEXT()));
+                ui.label(RichText::new("Add one here, or ask your AI assistant to deploy a project: it uses the same tools.").color(pal::MUTED()));
             });
         }
         let apps = app.vault.apps.clone();
@@ -97,7 +97,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
         ui.add_space(6.0);
         egui::Grid::new("app-form").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
             ui.label("Name");
-            ui.add(egui::TextEdit::singleline(&mut ed.app.name).hint_text("my-api").desired_width(320.0));
+            ui.add(kit::field(&mut ed.app.name).hint_text("my-api").desired_width(320.0));
             ui.end_row();
             ui.label("Server");
             let cur = hosts.iter().find(|(id, _)| *id == ed.app.host_id).map(|(_, n)| n.clone()).unwrap_or_else(|| "Pick a server".into());
@@ -109,7 +109,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
             ui.end_row();
             ui.label("Project folder");
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut ed.app.local_path).hint_text("C:\\code\\my-api").desired_width(240.0));
+                ui.add(kit::field(&mut ed.app.local_path).hint_text("C:\\code\\my-api").desired_width(240.0));
                 if ui.button("Browse...").clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         ed.app.local_path = p.to_string_lossy().to_string();
@@ -131,13 +131,13 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
             ui.add(egui::DragValue::new(&mut ed.app.port).range(1..=65535));
             ui.end_row();
             ui.label("Domain");
-            ui.add(egui::TextEdit::singleline(&mut ed.app.domain).hint_text("optional: app.example.com").desired_width(320.0));
+            ui.add(kit::field(&mut ed.app.domain).hint_text("optional: app.example.com").desired_width(320.0));
             ui.end_row();
         });
         ui.add_space(6.0);
-        ui.label(RichText::new("Environment variables, one KEY=value per line").size(12.5).color(pal::MUTED));
+        ui.label(RichText::new("Environment variables, one KEY=value per line").size(12.5).color(pal::MUTED()));
         ui.add(egui::TextEdit::multiline(&mut ed.env_text).font(egui::TextStyle::Monospace).desired_rows(3).desired_width(f32::INFINITY).hint_text("DATABASE_URL=postgres://..."));
-        egui::CollapsingHeader::new(RichText::new("Advanced").color(pal::MUTED)).id_salt("app-adv").show(ui, |ui| {
+        egui::CollapsingHeader::new(RichText::new("Advanced").color(pal::MUTED())).id_salt("app-adv").show(ui, |ui| {
             egui::Grid::new("app-adv-grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 for (label, field, hint) in [
                     ("Install command", &mut ed.app.install_command, "detected, e.g. npm ci"),
@@ -147,7 +147,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
                     ("Health check path", &mut ed.app.health_path, "/ or e.g. /healthz"),
                 ] {
                     ui.label(label);
-                    ui.add(egui::TextEdit::singleline(field).hint_text(hint).desired_width(320.0));
+                    ui.add(kit::field(field).hint_text(hint).desired_width(320.0));
                     ui.end_row();
                 }
                 ui.label("Releases to keep");
@@ -185,13 +185,13 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
             ui.set_width(ui.available_width());
             match p {
                 Ok(v) => {
-                    ui.label(RichText::new(format!("Plan: {} ({} files, {})", v["kind"].as_str().unwrap_or(""), v["files"], v["size"].as_str().unwrap_or(""))).strong().color(pal::TEXT));
+                    ui.label(RichText::new(format!("Plan: {} ({} files, {})", v["kind"].as_str().unwrap_or(""), v["files"], v["size"].as_str().unwrap_or(""))).strong().color(pal::TEXT()));
                     for (i, s) in v["steps"].as_array().into_iter().flatten().enumerate() {
-                        ui.label(RichText::new(format!("{}. {}", i + 1, s.as_str().unwrap_or(""))).size(12.5).color(pal::MUTED));
+                        ui.label(RichText::new(format!("{}. {}", i + 1, s.as_str().unwrap_or(""))).size(12.5).color(pal::MUTED()));
                     }
                 }
                 Err(e) => {
-                    ui.label(RichText::new(e).color(pal::DANGER));
+                    ui.label(RichText::new(e).color(pal::DANGER()));
                 }
             }
         });
@@ -272,20 +272,20 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
     kit::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            kit::avatar(ui, kind_icon(kind), pal::ACCENT, 38.0);
+            kit::avatar(ui, kind_icon(kind), pal::ACCENT(), 38.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(&a.name).strong().size(15.0).color(pal::TEXT));
+                ui.label(RichText::new(&a.name).strong().size(15.0).color(pal::TEXT()));
                 let mut sub = format!("{host}  ·  {}  ·  port {}", if kind == AppKind::Auto { "type detected on deploy" } else { kind.label() }, a.port);
                 if !a.domain.is_empty() {
                     sub.push_str(&format!("  ·  {}", a.domain));
                 }
-                ui.label(RichText::new(sub).size(12.5).color(pal::MUTED));
+                ui.label(RichText::new(sub).size(12.5).color(pal::MUTED()));
                 let (status, color) = if a.last_status.is_empty() {
-                    ("Not deployed yet".to_string(), pal::MUTED)
+                    ("Not deployed yet".to_string(), pal::MUTED())
                 } else if a.last_status.starts_with("ok") {
-                    (format!("Running release {}  ·  deployed {}", a.current_release, a.last_deploy), pal::OK)
+                    (format!("Running release {}  ·  deployed {}", a.current_release, a.last_deploy), pal::OK())
                 } else {
-                    (format!("Last deploy failed  ·  {}", a.last_deploy), pal::DANGER)
+                    (format!("Last deploy failed  ·  {}", a.last_deploy), pal::DANGER())
                 };
                 ui.label(RichText::new(status).size(12.5).color(color));
             });
@@ -310,7 +310,7 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
                 if ui.button("\u{E3B4}  Edit").clicked() {
                     action = Some("Edit");
                 }
-                if ui.button(RichText::new("\u{E4A6}  Remove").color(pal::DANGER)).clicked() {
+                if ui.button(RichText::new("\u{E4A6}  Remove").color(pal::DANGER())).clicked() {
                     action = Some("Remove");
                 }
             });
@@ -326,25 +326,25 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
                 (true, _) => format!("{}: failed", j.title),
             };
             let color = match j.result() {
-                Some(Err(_)) => pal::DANGER,
-                Some(Ok(_)) => pal::OK,
-                None => pal::ACCENT,
+                Some(Err(_)) => pal::DANGER(),
+                Some(Ok(_)) => pal::OK(),
+                None => pal::ACCENT(),
             };
             ui.add_space(6.0);
             if ui.add(egui::Label::new(RichText::new(format!("{}  {head}", if open { "\u{E136}" } else { "\u{E13A}" })).color(color)).sense(egui::Sense::click())).clicked() {
                 app.pages.apps.open_log = if open { None } else { Some(a.id.clone()) };
             }
             if open {
-                egui::Frame::new().fill(pal::TOP).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+                egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     egui::ScrollArea::vertical().max_height(260.0).stick_to_bottom(true).id_salt(("job-log", &a.id)).show(ui, |ui| {
                         let lines = j.lines();
                         for l in lines.iter().skip(lines.len().saturating_sub(400)) {
-                            let c = if l.starts_with('>') { pal::ACCENT } else if l.starts_with("FAILED") { pal::DANGER } else { pal::MUTED };
+                            let c = if l.starts_with('>') { pal::ACCENT() } else if l.starts_with("FAILED") { pal::DANGER() } else { pal::MUTED() };
                             ui.label(RichText::new(l).monospace().size(12.0).color(c));
                         }
                         if let Some(Err(e)) = j.result() {
-                            ui.label(RichText::new(e).monospace().size(12.0).color(pal::DANGER));
+                            ui.label(RichText::new(e).monospace().size(12.0).color(pal::DANGER()));
                         }
                     });
                 });
@@ -381,7 +381,7 @@ fn confirm_remove(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle)
             if ui.button("Cancel").clicked() {
                 close = true;
             }
-            if ui.add(egui::Button::new(RichText::new("Remove").color(Color32::WHITE)).fill(pal::DANGER)).clicked() {
+            if ui.add(egui::Button::new(RichText::new("Remove").color(Color32::WHITE)).fill(pal::DANGER())).clicked() {
                 go = true;
             }
         });
@@ -472,13 +472,13 @@ fn refresh(app: &mut App) {
 
 fn bar(ui: &mut egui::Ui, label: &str, frac: f32, detail: String) {
     let frac = frac.clamp(0.0, 1.0);
-    let color = if frac < 0.7 { pal::OK } else if frac < 0.9 { pal::WARN } else { pal::DANGER };
+    let color = if frac < 0.7 { pal::OK() } else if frac < 0.9 { pal::WARN() } else { pal::DANGER() };
     ui.horizontal(|ui| {
-        ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(label).size(12.5).color(pal::MUTED)));
+        ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(label).size(12.5).color(pal::MUTED())));
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 120.0, 8.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 4.0, pal::TOP);
+        ui.painter().rect_filled(rect, 4.0, pal::TOP());
         ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height())), 4.0, color);
-        ui.label(RichText::new(detail).size(12.0).color(pal::TEXT));
+        ui.label(RichText::new(detail).size(12.0).color(pal::TEXT()));
     });
 }
 
@@ -489,14 +489,14 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.ctx().request_repaint_after(Duration::from_secs(1));
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Monitor").size(20.0).color(pal::TEXT));
+        ui.label(RichText::new("Monitor").size(20.0).color(pal::TEXT()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("\u{E036}  Refresh").clicked() {
                 app.pages.monitor.last = None;
             }
         });
     });
-    ui.label(RichText::new("Load, memory and disk of every saved server, refreshed every 15 seconds while this page is open.").color(pal::MUTED));
+    ui.label(RichText::new("Load, memory and disk of every saved server, refreshed every 15 seconds while this page is open.").color(pal::MUTED()));
     ui.add_space(10.0);
     let stats = app.pages.monitor.stats.lock().unwrap().clone();
     let hosts = app.vault.hosts.clone();
@@ -512,25 +512,25 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
                         ui.set_width(card_w - 28.0);
                         ui.horizontal(|ui| {
                             kit::avatar(ui, &h.initials(), kit::host_color(h), 28.0);
-                            ui.label(RichText::new(h.display_name()).strong().color(pal::TEXT));
+                            ui.label(RichText::new(h.display_name()).strong().color(pal::TEXT()));
                         });
                         ui.add_space(6.0);
                         match stats.get(&h.id).cloned().unwrap_or(Stat::Loading) {
                             Stat::Loading => {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label(RichText::new("Connecting...").color(pal::MUTED));
+                                    ui.label(RichText::new("Connecting...").color(pal::MUTED()));
                                 });
                             }
                             Stat::Err(e) => {
-                                ui.label(RichText::new(e).size(12.5).color(pal::DANGER));
+                                ui.label(RichText::new(e).size(12.5).color(pal::DANGER()));
                             }
                             Stat::Ok { load, cpus, mem, disk, uptime } => {
                                 let h_ = crate::files::human_size;
                                 bar(ui, "CPU", load / cpus.max(1) as f32, format!("{load:.2} / {cpus} cores"));
                                 bar(ui, "Memory", mem.1 as f32 / mem.0.max(1) as f32, format!("{} / {}", h_(mem.1), h_(mem.0)));
                                 bar(ui, "Disk", disk.1 as f32 / disk.0.max(1) as f32, format!("{} / {}", h_(disk.1), h_(disk.0)));
-                                ui.label(RichText::new(format!("Up {} days {} h", uptime / 86400, (uptime % 86400) / 3600)).size(12.0).color(pal::MUTED));
+                                ui.label(RichText::new(format!("Up {} days {} h", uptime / 86400, (uptime % 86400) / 3600)).size(12.0).color(pal::MUTED()));
                             }
                         }
                     });
@@ -538,7 +538,7 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         if hosts.is_empty() {
-            ui.label(RichText::new("Add a host first.").color(pal::MUTED));
+            ui.label(RichText::new("Add a host first.").color(pal::MUTED()));
         }
     });
 }

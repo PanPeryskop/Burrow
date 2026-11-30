@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 pub const APP_NAME: &str = "Burrow";
 
-fn new_id() -> String {
+pub fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
 
@@ -42,6 +42,7 @@ pub struct Host {
     pub jump_host: String,
     pub last_connected: String,
     pub connect_count: u32,
+    pub production: bool,
 }
 
 impl Default for Host {
@@ -67,6 +68,7 @@ impl Default for Host {
             jump_host: String::new(),
             last_connected: String::new(),
             connect_count: 0,
+            production: false,
         }
     }
 }
@@ -343,6 +345,57 @@ impl Default for AgentSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum WarnLevel {
+    Off,
+    #[default]
+    Production,
+    All,
+}
+
+impl WarnLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            WarnLevel::Off => "Never",
+            WarnLevel::Production => "On production servers",
+            WarnLevel::All => "On every server",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+impl CursorStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            CursorStyle::Block => "Block",
+            CursorStyle::Bar => "Bar",
+            CursorStyle::Underline => "Underline",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AiSettings {
+    pub enabled: bool,
+    pub kind: AgentKind,
+    pub model: String,
+    pub notice_seen: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        AiSettings { enabled: true, kind: AgentKind::ClaudeCode, model: String::new(), notice_seen: false }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -356,6 +409,15 @@ pub struct Settings {
     pub confirm_paste: bool,
     pub agent: AgentSettings,
     pub agent_chat: AgentChatSettings,
+    pub warn_commands: WarnLevel,
+    pub ai: AiSettings,
+    pub last_seen_version: String,
+    pub app_theme: usize,
+    pub accent: [u8; 3],
+    pub ui_scale: f32,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
+    pub line_height: f32,
 }
 
 impl Default for Settings {
@@ -371,6 +433,15 @@ impl Default for Settings {
             confirm_paste: true,
             agent: AgentSettings::default(),
             agent_chat: AgentChatSettings::default(),
+            warn_commands: WarnLevel::default(),
+            ai: AiSettings::default(),
+            last_seen_version: String::new(),
+            app_theme: 0,
+            accent: [0x1E, 0x90, 0xFF],
+            ui_scale: 1.0,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: false,
+            line_height: 1.0,
         }
     }
 }

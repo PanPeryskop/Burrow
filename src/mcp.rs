@@ -163,7 +163,8 @@ fn tools_json() -> Value {
 
 pub fn serve() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need: Need::Read };
+    let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need: Need::Read, rec: crate::undo::Recorder::new() };
+    let helper = std::env::var_os("BURROW_AI_HELPER").is_some();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -185,6 +186,9 @@ pub fn serve() {
         let result: Option<Result<Value, (i64, String)>> = match method {
             "initialize" => {
                 let ver = params["protocolVersion"].as_str().unwrap_or("2025-06-18").to_string();
+                if let Some(c) = params["clientInfo"]["title"].as_str().or(params["clientInfo"]["name"].as_str()).filter(|c| !c.trim().is_empty()) {
+                    m.rec.session.client = pretty_client(c);
+                }
                 Some(Ok(json!({
                     "protocolVersion": ver,
                     "capabilities": {"tools": {"listChanged": false}},
@@ -194,7 +198,8 @@ pub fn serve() {
             }
             "notifications/initialized" | "initialized" => None,
             "ping" => Some(Ok(json!({}))),
-            "tools/list" => Some(Ok(json!({"tools": tools_json()}))),
+            "tools/list" => Some(Ok(json!({"tools": if helper { json!([]) } else { tools_json() }}))),
+            "tools/call" if helper => Some(Ok(json!({"content": [{"type": "text", "text": "Burrow's tools are switched off for the terminal AI helper."}], "isError": true}))),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("").to_string();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -233,6 +238,25 @@ pub fn serve() {
             let _ = writeln!(stdout, "{msg}");
             let _ = stdout.flush();
         }
+    }
+}
+
+fn pretty_client(c: &str) -> String {
+    let low = c.to_lowercase();
+    if low.contains("claude-code") || low.contains("claude code") {
+        "Claude Code".into()
+    } else if low.contains("claude") {
+        "Claude".into()
+    } else if low.contains("codex") {
+        "Codex".into()
+    } else if low.contains("cursor") {
+        "Cursor".into()
+    } else if low.contains("windsurf") {
+        "Windsurf".into()
+    } else if low.contains("antigravity") || low == "agy" {
+        "Antigravity".into()
+    } else {
+        c.trim().chars().take(40).collect()
     }
 }
 
@@ -309,6 +333,7 @@ struct Mcp {
     sftps: HashMap<String, Arc<SftpConn>>,
     jobs: HashMap<String, Arc<Job>>,
     need: Need,
+    rec: crate::undo::Recorder,
 }
 
 fn is_risky(name: &str, a: &Value) -> bool {
@@ -319,7 +344,8 @@ fn is_risky(name: &str, a: &Value) -> bool {
         "prepare_server" => !flag("check_only"),
         "sync_folder" => flag("delete"),
         "write_file" => !flag("append"),
-        "run_snippet" => a["hosts"].as_array().is_some_and(|h| h.len() > 1),
+        "run_snippet" => a["hosts"].as_array().is_some_and(|h| h.len() > 1) || !danger_reasons(name, a).is_empty(),
+        "run_command" | "app_run_in_terminal" | "app_send_input" | "app_open_terminal" => !danger_reasons(name, a).is_empty(),
         _ => false,
     }
 }
@@ -358,8 +384,36 @@ fn approval_details(a: &Value) -> String {
     serde_json::to_string_pretty(&shown).unwrap_or_default()
 }
 
+fn commands_in(name: &str, a: &Value) -> Vec<String> {
+    let mut v = vec![];
+    match name {
+        "run_command" | "run_command_on_many" | "app_run_in_terminal" | "app_open_terminal" => v.extend(a["command"].as_str().map(String::from)),
+        "app_send_input" => v.extend(a["text"].as_str().map(String::from)),
+        "run_snippet" => {
+            if let Some(sn) = a["snippet"].as_str().and_then(|r| Vault::load().find_snippet(r).cloned()) {
+                v.push(sn.command);
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+fn danger_reasons(name: &str, a: &Value) -> Vec<&'static str> {
+    let mut out = vec![];
+    for c in commands_in(name, a) {
+        for r in crate::danger::check(&c) {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
 fn ask_user(name: &str, a: &Value) -> Result<()> {
-    let r = tokio::task::block_in_place(|| bridge_call("approve", json!({"tool": name, "summary": summarize(name, a), "details": approval_details(a)})))
+    let warning = danger_reasons(name, a).join(" · ");
+    let r = tokio::task::block_in_place(|| bridge_call("approve", json!({"tool": name, "summary": summarize(name, a), "details": approval_details(a), "warning": warning})))
         .map_err(|_| anyhow!("The user wants to approve this action in Burrow, but the Burrow window is not open. Ask them to open it and try again."))?;
     if r["approved"].as_bool() != Some(true) {
         bail!("The user declined this action in Burrow.");
@@ -453,12 +507,35 @@ impl Mcp {
 
     async fn call(&mut self, name: &str, a: &Value) -> Result<Value> {
         let def = defs().into_iter().find(|d| d.name == name).ok_or_else(|| anyhow!("Unknown tool {name}"))?;
-        let mut v = Vault::try_load()?;
+        let v = Vault::try_load()?;
         self.check(&v, def.need)?;
         self.need = def.need;
         if needs_confirm(v.settings.agent.confirm, def.need, name, a) {
             ask_user(name, a)?;
         }
+        if !tracked(name, def.need, a) {
+            return self.dispatch(name, a, v).await;
+        }
+        let before = v.clone();
+        let mut change = crate::undo::Change { id: model::new_id(), at: model::now(), tool: name.into(), summary: summarize(name, a), ..Default::default() };
+        self.capture(&mut change, name, a, &v).await;
+        let r = self.dispatch(name, a, v).await;
+        let after = Vault::load();
+        if !after.broken {
+            change.vault = crate::undo::vault_diff(&before, &after);
+        }
+        change.ok = r.is_ok();
+        if !change.undoable() && change.reason.is_empty() {
+            change.reason = if r.is_ok() { "Nothing to undo".into() } else { "The action failed before it changed anything".into() };
+        }
+        if change.undoable() {
+            change.reason.clear();
+        }
+        self.rec.push(change);
+        r
+    }
+
+    async fn dispatch(&mut self, name: &str, a: &Value, mut v: Vault) -> Result<Value> {
         let secrets = v.settings.agent.allow_secrets;
         match name {
             "list_hosts" => {
@@ -904,6 +981,159 @@ impl Mcp {
 
 fn str_list(a: &Value, k: &str) -> Vec<String> {
     a[k].as_array().map(|x| x.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+fn tracked(name: &str, need: Need, a: &Value) -> bool {
+    if need == Need::Read {
+        return false;
+    }
+    if matches!(name, "app_notify" | "app_open_terminal" | "app_close_terminal" | "app_start_tunnel" | "app_stop_tunnel" | "app_open_file_browser") {
+        return false;
+    }
+    !(name == "deploy_app" && a["plan"].as_bool() == Some(true)) && !(name == "prepare_server" && a["check_only"].as_bool() == Some(true))
+}
+
+impl Mcp {
+    async fn capture(&mut self, c: &mut crate::undo::Change, name: &str, a: &Value, v: &Vault) {
+        use crate::undo::{self, Snap, Step};
+        let app_host = |v: &Vault| -> Option<(AppDef, Host)> {
+            let app = a["app"].as_str().or(a["name"].as_str()).and_then(|r| v.find_app(r)).cloned()?;
+            let host = v.host_by_id(&app.host_id).cloned()?;
+            Some((app, host))
+        };
+        let host = match name {
+            "deploy_app" | "app_rollback" | "app_restart" | "app_remove" | "set_app_env" | "expose_app" => app_host(v).map(|x| x.1).or_else(|| a["host"].as_str().and_then(|h| v.find_host(h).cloned())),
+            _ => a["host"].as_str().and_then(|h| v.find_host(h).cloned()),
+        };
+        if let Some(h) = &host {
+            c.host_id = h.id.clone();
+            c.host = h.display_name();
+        }
+        let session = self.rec.session.id.clone();
+        let id = c.id.clone();
+        let snap = |s: Snap, c: &mut crate::undo::Change| match s {
+            Snap::Saved(st) | Snap::Missing(st) => c.steps.push(st),
+            Snap::Skipped(why) => c.reason = why,
+        };
+        let res: Result<()> = async {
+            match name {
+                "write_file" => {
+                    let h = host.clone().ok_or_else(|| anyhow!("no host"))?;
+                    let path = arg(a, "path")?.to_string();
+                    let conn = self.sftp(&h, v).await?;
+                    let meta = conn.sftp.metadata(path.clone()).await.ok();
+                    let content = a["content"].as_str().unwrap_or("").as_bytes().to_vec();
+                    let append = a["append"].as_bool().unwrap_or(false);
+                    match meta {
+                        None => {
+                            let new = undo::save_blob(&session, &content)?;
+                            c.steps.push(Step::File { path, old: None, new, mode: None });
+                        }
+                        Some(m) if m.is_regular() && m.size.unwrap_or(0) <= undo::FILE_LIMIT => {
+                            let old = conn.sftp.read(path.clone()).await.map_err(|e| anyhow!("{e}"))?;
+                            let mut after = if append { old.clone() } else { vec![] };
+                            after.extend_from_slice(&content);
+                            let old_blob = undo::save_blob(&session, &old)?;
+                            let new = undo::save_blob(&session, &after)?;
+                            c.steps.push(Step::File { path, old: Some(old_blob), new, mode: m.permissions });
+                        }
+                        Some(_) => {
+                            let handle = self.ssh(&h, v).await?;
+                            snap(undo::snapshot(&handle, &path, &id, 0).await, c);
+                        }
+                    }
+                }
+                "upload" => {
+                    let h = host.clone().ok_or_else(|| anyhow!("no host"))?;
+                    let conn = self.sftp(&h, v).await?;
+                    let local = std::path::PathBuf::from(arg(a, "local_path")?);
+                    let mut remote = arg(a, "remote_path")?.to_string();
+                    let is_dir = remote.ends_with('/') || conn.sftp.metadata(remote.clone()).await.map(|m| m.is_dir()).unwrap_or(false);
+                    if is_dir {
+                        remote = ssh::join_remote(&remote, &local.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+                    }
+                    let handle = self.ssh(&h, v).await?;
+                    snap(undo::snapshot(&handle, &remote, &id, 0).await, c);
+                }
+                "delete_path" | "sync_folder" => {
+                    let h = host.clone().ok_or_else(|| anyhow!("no host"))?;
+                    let path = arg(a, if name == "delete_path" { "path" } else { "remote_path" })?.to_string();
+                    let handle = self.ssh(&h, v).await?;
+                    snap(undo::snapshot(&handle, &path, &id, 0).await, c);
+                }
+                "copy_path" => {
+                    let h = host.clone().ok_or_else(|| anyhow!("no host"))?;
+                    let (from, to) = (arg(a, "from")?, arg(a, "to")?);
+                    let handle = self.ssh(&h, v).await?;
+                    let into = ssh::exec(&handle, &format!("[ -d {} ]", ssh::shell_quote(to)), Duration::from_secs(20), None).await.map(|r| r.exit_code == Some(0)).unwrap_or(false);
+                    let target = if into { ssh::join_remote(to, from.trim_end_matches('/').rsplit('/').next().unwrap_or(from)) } else { to.to_string() };
+                    snap(undo::snapshot(&handle, &target, &id, 0).await, c);
+                }
+                "compress" => {
+                    let h = host.clone().ok_or_else(|| anyhow!("no host"))?;
+                    let target = ssh::join_remote(arg(a, "folder")?, arg(a, "archive")?);
+                    let handle = self.ssh(&h, v).await?;
+                    snap(undo::snapshot(&handle, &target, &id, 0).await, c);
+                }
+                "move_path" => c.steps.push(Step::Move { from: arg(a, "from")?.into(), to: arg(a, "to")?.into() }),
+                "make_directory" => {
+                    let h = host.clone().ok_or_else(|| anyhow!("no host"))?;
+                    let handle = self.ssh(&h, v).await?;
+                    match undo::first_missing_dir(&handle, arg(a, "path")?).await {
+                        Some(p) => c.steps.push(Step::RemoveEmptyDirs { path: p }),
+                        None => c.reason = "The folder already existed".into(),
+                    }
+                }
+                "extract" => {
+                    let h = host.clone().ok_or_else(|| anyhow!("no host"))?;
+                    let dir = ssh::parent_remote(arg(a, "archive")?);
+                    let conn = self.sftp(&h, v).await?;
+                    let before = ssh::list_dir(&conn.sftp, &dir).await?.into_iter().map(|e| e.name).collect();
+                    c.steps.push(Step::RemoveNew { dir, before });
+                    c.note = "Files the archive overwrote are not brought back.".into();
+                }
+                "set_permissions" => {
+                    let h = host.clone().ok_or_else(|| anyhow!("no host"))?;
+                    let path = arg(a, "path")?;
+                    let handle = self.ssh(&h, v).await?;
+                    let step = if a["recursive"].as_bool().unwrap_or(false) { undo::save_modes(&handle, path, &id).await? } else { undo::current_mode(&handle, path).await? };
+                    c.steps.push(step);
+                }
+                "install_key_on_host" => {
+                    let h = host.clone().ok_or_else(|| anyhow!("no host"))?;
+                    let k = v.find_key(arg(a, "key")?).cloned().ok_or_else(|| anyhow!("no key"))?;
+                    let handle = self.ssh(&h, v).await?;
+                    if !undo::key_present(&handle, &k.public_key).await {
+                        c.steps.push(Step::AuthorizedKey { key: k.public_key.trim().to_string() });
+                    }
+                }
+                "deploy_app" | "app_rollback" => match app_host(v) {
+                    Some((app, _)) if !app.current_release.is_empty() => c.steps.push(Step::Release { app_id: app.id, release: app.current_release }),
+                    _ => c.note = "This was the first deploy of the app: undo only removes it from Burrow. Remove it on the Apps page to stop it on the server.".into(),
+                },
+                "set_app_env" => {
+                    if let Some((app, _)) = app_host(v) {
+                        c.steps.push(Step::Env { app_id: app.id });
+                    }
+                }
+                "app_remove" => c.note = if a["delete_files"].as_bool().unwrap_or(false) { "Undo brings back Burrow's record of the app, but its files were deleted: deploy it again." } else { "Undo brings back Burrow's record of the app. Deploy it again to start it." }.into(),
+                "app_restart" => c.reason = "A restart has nothing to undo".into(),
+                "expose_app" => c.reason = "Domain and firewall changes are not undone automatically".into(),
+                "prepare_server" => c.reason = "Installed software is not removed automatically".into(),
+                "download" => c.reason = "Files saved on this computer are not tracked".into(),
+                "run_command" | "run_command_on_many" | "run_snippet" => c.reason = "Commands can't be undone automatically".into(),
+                "app_send_input" | "app_run_in_terminal" => c.reason = "Typing in a terminal can't be undone automatically".into(),
+                _ => {}
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = res {
+            if c.steps.is_empty() && c.reason.is_empty() {
+                c.reason = format!("Could not prepare an undo: {e}");
+            }
+        }
+    }
 }
 
 impl Mcp {

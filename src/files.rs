@@ -764,7 +764,7 @@ impl FilesTab {
             Rect::from_min_max(body.min, Pos2::new(mid - 1.0, body.max.y)),
             Rect::from_min_max(Pos2::new(mid + 1.0, body.min.y), body.max),
         ];
-        ui.painter().rect_filled(Rect::from_min_max(Pos2::new(mid - 1.0, body.min.y), Pos2::new(mid + 1.0, body.max.y)), 0.0, pal::LINE);
+        ui.painter().rect_filled(Rect::from_min_max(Pos2::new(mid - 1.0, body.min.y), Pos2::new(mid + 1.0, body.max.y)), 0.0, pal::LINE());
         for i in 0..2 {
             self.panes[i].rect = rects[i];
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rects[i]).id_salt(("pane", self.id, i)));
@@ -790,7 +790,7 @@ impl FilesTab {
 
     fn pane_ui(&mut self, ui: &mut egui::Ui, i: usize, cx: &mut FilesCx) {
         let rect = self.panes[i].rect;
-        ui.painter().rect_filled(rect, 0.0, pal::BG);
+        ui.painter().rect_filled(rect, 0.0, pal::BG());
         if ui.rect_contains_pointer(rect) {
             self.last_hover_pane = i;
         }
@@ -806,22 +806,22 @@ impl FilesTab {
 
         // header
         let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 96.0));
-        ui.painter().rect_filled(header, 0.0, pal::PANEL);
+        ui.painter().rect_filled(header, 0.0, pal::PANEL());
         let mut hu = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(Vec2::new(14.0, 10.0))));
         hu.horizontal(|ui| {
             ui.set_height(32.0);
             let (color, initials) = match self.panes[i].mode {
-                Mode::Local => (pal::ACCENT, "\u{E560}".to_string()),
+                Mode::Local => (pal::ACCENT(), "\u{E560}".to_string()),
                 _ => {
                     let h = &self.panes[i].remote.as_ref().unwrap().host;
                     (Color32::from_rgb(h.color[0], h.color[1], h.color[2]), h.initials())
                 }
             };
             kit::avatar(ui, &initials, color, 26.0);
-            ui.label(RichText::new(self.panes[i].title()).strong().size(15.0).color(pal::TEXT));
+            ui.label(RichText::new(self.panes[i].title()).strong().size(15.0).color(pal::TEXT()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button(RichText::new("Actions \u{E136}").strong().color(pal::TEXT), |ui| self.actions_menu(ui, i));
-                if kit::ghost(ui, egui::Button::new(RichText::new("\u{E30C} Filter").strong().color(pal::TEXT)).frame(false)).clicked() {
+                ui.menu_button(RichText::new("Actions \u{E136}").strong().color(pal::TEXT()), |ui| self.actions_menu(ui, i));
+                if kit::ghost(ui, egui::Button::new(RichText::new("\u{E30C} Filter").strong().color(pal::TEXT())).frame(false)).clicked() {
                     let p = &mut self.panes[i];
                     p.show_filter = !p.show_filter;
                     if !p.show_filter {
@@ -829,7 +829,7 @@ impl FilesTab {
                     }
                 }
                 if self.panes[i].show_filter {
-                    ui.add(egui::TextEdit::singleline(&mut self.panes[i].filter).hint_text("Filter by name").desired_width(150.0));
+                    ui.add(kit::field(&mut self.panes[i].filter).hint_text("Filter by name").desired_width(150.0));
                 }
             });
         });
@@ -854,7 +854,7 @@ impl FilesTab {
             }
             ui.add_space(4.0);
             if let Some(mut s) = self.panes[i].editing_path.take() {
-                let r = ui.add(egui::TextEdit::singleline(&mut s).desired_width(ui.available_width() - 10.0));
+                let r = ui.add(kit::field(&mut s).desired_width(ui.available_width() - 10.0));
                 if r.lost_focus() {
                     if ui.input(|i| i.key_pressed(Key::Enter)) {
                         self.acts.push(Act::Navigate(i, s.trim().to_string()));
@@ -867,12 +867,12 @@ impl FilesTab {
                 let crumbs = self.panes[i].crumbs();
                 let n = crumbs.len();
                 for (k, (label, path)) in crumbs.into_iter().enumerate() {
-                    let resp = kit::ghost(ui, egui::Button::new(RichText::new(format!("\u{E24A} {label}")).color(pal::TEXT)).frame(false));
+                    let resp = kit::ghost(ui, egui::Button::new(RichText::new(format!("\u{E24A} {label}")).color(pal::TEXT())).frame(false));
                     if resp.clicked() {
                         self.acts.push(Act::Navigate(i, path));
                     }
                     if k + 1 < n {
-                        ui.label(RichText::new("\u{E13A}").color(pal::MUTED));
+                        ui.label(RichText::new("\u{E13A}").color(pal::MUTED()));
                     }
                 }
                 let rest = ui.available_rect_before_wrap();
@@ -887,7 +887,7 @@ impl FilesTab {
 
         // column headers
         let head_rect = Rect::from_min_size(Pos2::new(rect.left(), header.bottom()), Vec2::new(rect.width(), 34.0));
-        ui.painter().rect_filled(head_rect, 0.0, pal::PANEL2);
+        ui.painter().rect_filled(head_rect, 0.0, pal::PANEL2());
         let col_x = column_x(rect);
         let names = ["Name", "Date Modified", "Size", "Kind"];
         for (k, name) in names.iter().enumerate() {
@@ -902,10 +902,10 @@ impl FilesTab {
                 egui::Align2::LEFT_CENTER,
                 format!("{name}{arrow}"),
                 egui::FontId::proportional(12.5),
-                if resp.hovered() { pal::TEXT } else { pal::TEXT.gamma_multiply(0.85) },
+                if resp.hovered() { pal::TEXT() } else { pal::TEXT().gamma_multiply(0.85) },
             );
             if k > 0 {
-                ui.painter().vline(x0, r.y_range(), (1.0, pal::LINE));
+                ui.painter().vline(x0, r.y_range(), (1.0, pal::LINE()));
             }
             if resp.clicked() {
                 let p = &mut self.panes[i];
@@ -939,10 +939,10 @@ impl FilesTab {
                     if parent.is_some() && idx == 0 {
                         let resp = ui.interact(row_rect, ui.id().with(("up", i)), Sense::click());
                         if resp.hovered() {
-                            ui.painter().rect_filled(row_rect, 0.0, pal::HOVER);
+                            ui.painter().rect_filled(row_rect, 0.0, pal::HOVER());
                         }
-                        kit::folder_icon(ui.painter(), Pos2::new(col_x[0] + 28.0, row_rect.center().y), pal::FOLDER);
-                        ui.painter().text(Pos2::new(col_x[0] + 46.0, row_rect.center().y), egui::Align2::LEFT_CENTER, "..", egui::FontId::proportional(13.5), pal::TEXT);
+                        kit::folder_icon(ui.painter(), Pos2::new(col_x[0] + 28.0, row_rect.center().y), pal::FOLDER());
+                        ui.painter().text(Pos2::new(col_x[0] + 46.0, row_rect.center().y), egui::Align2::LEFT_CENTER, "..", egui::FontId::proportional(13.5), pal::TEXT());
                         if resp.double_clicked() {
                             self.acts.push(Act::Navigate(i, parent.clone().unwrap()));
                         }
@@ -964,17 +964,17 @@ impl FilesTab {
         }
         if let Some(err) = &self.panes[i].error {
             let r = Rect::from_center_size(list_rect.center(), Vec2::new(list_rect.width() * 0.8, 60.0));
-            ui.painter().rect_filled(r, 8.0, pal::PANEL2);
-            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, err, egui::FontId::proportional(13.0), pal::DANGER);
+            ui.painter().rect_filled(r, 8.0, pal::PANEL2());
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, err, egui::FontId::proportional(13.0), pal::DANGER());
         }
         if self.panes[i].loading {
-            ui.painter().text(Pos2::new(list_rect.right() - 16.0, list_rect.top() + 12.0), egui::Align2::RIGHT_CENTER, "Loading…", egui::FontId::proportional(12.0), pal::MUTED);
+            ui.painter().text(Pos2::new(list_rect.right() - 16.0, list_rect.top() + 12.0), egui::Align2::RIGHT_CENTER, "Loading…", egui::FontId::proportional(12.0), pal::MUTED());
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
 
         // footer
         let foot = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - footer_h), rect.max);
-        ui.painter().rect_filled(foot, 0.0, pal::PANEL);
+        ui.painter().rect_filled(foot, 0.0, pal::PANEL());
         let p = &self.panes[i];
         let sel_size: u64 = p.entries.iter().filter(|e| p.selected.contains(&e.name)).map(|e| e.size).sum();
         let txt = if p.selected.is_empty() {
@@ -982,9 +982,9 @@ impl FilesTab {
         } else {
             format!("{} of {} selected · {}", p.selected.len(), visible.len(), human_size(sel_size))
         };
-        ui.painter().text(Pos2::new(foot.left() + 16.0, foot.center().y), egui::Align2::LEFT_CENTER, txt, egui::FontId::proportional(12.0), pal::MUTED);
+        ui.painter().text(Pos2::new(foot.left() + 16.0, foot.center().y), egui::Align2::LEFT_CENTER, txt, egui::FontId::proportional(12.0), pal::MUTED());
         let hint = if remote { "Drop files here to upload, or drag them out of the window to download" } else { "Drag to the other side to copy" };
-        ui.painter().text(Pos2::new(foot.right() - 16.0, foot.center().y), egui::Align2::RIGHT_CENTER, hint, egui::FontId::proportional(11.5), pal::MUTED.gamma_multiply(0.8));
+        ui.painter().text(Pos2::new(foot.right() - 16.0, foot.center().y), egui::Align2::RIGHT_CENTER, hint, egui::FontId::proportional(11.5), pal::MUTED().gamma_multiply(0.8));
 
         // keyboard shortcuts when the pointer is over this pane
         if ui.rect_contains_pointer(rect) && !ui.ctx().wants_keyboard_input() && self.dialog.is_none() && self.editor.is_none() {
@@ -1031,22 +1031,22 @@ impl FilesTab {
             && e.is_dir
             && ui.rect_contains_pointer(row_rect);
         if selected {
-            ui.painter().rect_filled(row_rect, 0.0, pal::SELECTED);
+            ui.painter().rect_filled(row_rect, 0.0, pal::SELECTED());
         } else if resp.hovered() || drop_target {
-            ui.painter().rect_filled(row_rect, 0.0, pal::HOVER);
+            ui.painter().rect_filled(row_rect, 0.0, pal::HOVER());
         }
         if drop_target {
-            ui.painter().rect_stroke(row_rect.shrink(1.0), 4.0, (1.5, pal::ACCENT), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(row_rect.shrink(1.0), 4.0, (1.5, pal::ACCENT()), egui::StrokeKind::Inside);
         }
         self.panes[i].row_rects.push((e.name.clone(), e.is_dir, row_rect));
         let cy = row_rect.center().y;
         let icon_pos = Pos2::new(col_x[0] + 28.0, cy);
         if e.is_link {
-            ui.painter().text(icon_pos, egui::Align2::CENTER_CENTER, "\u{E024}", egui::FontId::proportional(18.0), pal::FOLDER);
+            ui.painter().text(icon_pos, egui::Align2::CENTER_CENTER, "\u{E024}", egui::FontId::proportional(18.0), pal::FOLDER());
         } else if e.is_dir {
-            kit::folder_icon(ui.painter(), icon_pos, if e.perms == "drive" { pal::MUTED } else { pal::FOLDER });
+            kit::folder_icon(ui.painter(), icon_pos, if e.perms == "drive" { pal::MUTED() } else { pal::FOLDER() });
         } else {
-            kit::file_icon(ui.painter(), icon_pos, if is_archive(&e.name) { pal::WARN } else { pal::FILE });
+            kit::file_icon(ui.painter(), icon_pos, if is_archive(&e.name) { pal::WARN() } else { pal::FILE() });
         }
         let name_x = col_x[0] + 46.0;
         let renaming = self.panes[i].renaming.as_ref().map(|(o, _)| o == &e.name).unwrap_or(false);
@@ -1065,21 +1065,21 @@ impl FilesTab {
             }
         } else {
             let font = egui::FontId::proportional(13.5);
-            let galley = ui.painter().layout_no_wrap(e.name.clone(), font, pal::TEXT);
+            let galley = ui.painter().layout_no_wrap(e.name.clone(), font, pal::TEXT());
             let two_line = remote && !e.perms.is_empty();
             let ty = if two_line { cy - 8.0 } else { cy };
             let clip = Rect::from_min_max(Pos2::new(name_x, row_rect.top()), Pos2::new(col_x[1] - 8.0, row_rect.bottom()));
-            ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).galley(Pos2::new(name_x, ty - galley.size().y / 2.0), galley, pal::TEXT);
+            ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).galley(Pos2::new(name_x, ty - galley.size().y / 2.0), galley, pal::TEXT());
             if two_line {
                 let pstr = format!("{}{}", if e.is_dir { "d" } else if e.is_link { "l" } else { "-" }, e.perms);
-                ui.painter().text(Pos2::new(name_x, cy + 9.0), egui::Align2::LEFT_CENTER, pstr, egui::FontId::proportional(10.5), pal::MUTED);
+                ui.painter().text(Pos2::new(name_x, cy + 9.0), egui::Align2::LEFT_CENTER, pstr, egui::FontId::proportional(10.5), pal::MUTED());
             }
         }
         let small = egui::FontId::proportional(12.5);
-        ui.painter().text(Pos2::new(col_x[1] + 16.0, cy), egui::Align2::LEFT_CENTER, &e.modified, small.clone(), pal::MUTED);
+        ui.painter().text(Pos2::new(col_x[1] + 16.0, cy), egui::Align2::LEFT_CENTER, &e.modified, small.clone(), pal::MUTED());
         let size = if e.is_dir { "- -".to_string() } else { human_size(e.size) };
-        ui.painter().text(Pos2::new(col_x[2] + 16.0, cy), egui::Align2::LEFT_CENTER, size, small.clone(), pal::MUTED);
-        ui.painter().text(Pos2::new(col_x[3] + 16.0, cy), egui::Align2::LEFT_CENTER, e.kind(), small, pal::MUTED);
+        ui.painter().text(Pos2::new(col_x[2] + 16.0, cy), egui::Align2::LEFT_CENTER, size, small.clone(), pal::MUTED());
+        ui.painter().text(Pos2::new(col_x[3] + 16.0, cy), egui::Align2::LEFT_CENTER, e.kind(), small, pal::MUTED());
 
         if resp.clicked() || resp.secondary_clicked() {
             let mods = ui.input(|i| i.modifiers);
@@ -1181,7 +1181,7 @@ impl FilesTab {
             close = true;
         }
         ui.separator();
-        if ui.button(RichText::new("\u{E4A6}  Delete            Del").color(pal::DANGER)).clicked() {
+        if ui.button(RichText::new("\u{E4A6}  Delete            Del").color(pal::DANGER())).clicked() {
             self.acts.push(Act::Dialog(Dialog::Delete(i, sel)));
             close = true;
         }
@@ -1261,16 +1261,16 @@ impl FilesTab {
             ui.vertical_centered(|ui| {
                 kit::big_icon(ui, "\u{E24A}");
                 ui.add_space(10.0);
-                ui.label(RichText::new("Connect to host").size(18.0).strong().color(pal::TEXT));
-                ui.label(RichText::new("Save a host in the Vault first,\nthen manage its files here with SFTP.").color(pal::MUTED));
+                ui.label(RichText::new("Connect to host").size(18.0).strong().color(pal::TEXT()));
+                ui.label(RichText::new("Save a host in the Vault first,\nthen manage its files here with SFTP.").color(pal::MUTED()));
             });
             return;
         }
         let hosts: Vec<Host> = cx.vault.hosts.iter().filter(|h| h.matches(&self.panes[i].picker_search)).cloned().collect();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("Select Host").strong().size(15.0).color(pal::TEXT));
-                ui.label(RichText::new("Pick a server to browse its files").size(11.5).color(pal::MUTED));
+                ui.label(RichText::new("Select Host").strong().size(15.0).color(pal::TEXT()));
+                ui.label(RichText::new("Pick a server to browse its files").size(11.5).color(pal::MUTED()));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(kit::primary_button("\u{E560} Local")).on_hover_text("Show this computer here").clicked() {
@@ -1279,9 +1279,9 @@ impl FilesTab {
             });
         });
         ui.add_space(10.0);
-        ui.add(egui::TextEdit::singleline(&mut self.panes[i].picker_search).hint_text("\u{E30C}  Search").desired_width(f32::INFINITY));
+        ui.add(kit::field(&mut self.panes[i].picker_search).hint_text("\u{E30C}  Search").desired_width(f32::INFINITY));
         ui.add_space(14.0);
-        ui.label(RichText::new("Hosts").strong().color(pal::TEXT));
+        ui.label(RichText::new("Hosts").strong().color(pal::TEXT()));
         ui.add_space(6.0);
         egui::ScrollArea::vertical().id_salt(("picker", self.id, i)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1327,17 +1327,17 @@ impl FilesTab {
     fn transfers_ui(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, pal::PANEL);
-        painter.hline(rect.x_range(), rect.top(), (1.0, pal::LINE));
+        painter.rect_filled(rect, 0.0, pal::PANEL());
+        painter.hline(rect.x_range(), rect.top(), (1.0, pal::LINE()));
         let inner = rect.shrink2(Vec2::new(14.0, 0.0));
         let head = Rect::from_min_size(inner.min, Vec2::new(inner.width(), TRANSFER_HEAD));
         let active = self.transfers.iter().filter(|t| t.finished_at.is_none()).count();
         let title = if active > 0 { format!("Transfers · {active} running") } else { "Transfers".to_string() };
-        painter.text(head.left_center(), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(13.5), pal::TEXT);
+        painter.text(head.left_center(), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(13.5), pal::TEXT());
         let mut clear = false;
         if self.transfers.iter().any(|t| t.finished_at.is_some()) {
             let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(head).layout(egui::Layout::right_to_left(egui::Align::Center)));
-            clear = head_ui.small_button("Clear finished").clicked();
+            clear = head_ui.button("Clear finished").clicked();
         }
         let mut remove = None;
         let mut retry = None;
@@ -1349,9 +1349,9 @@ impl FilesTab {
             let total = t.prog.total.load(Ordering::Relaxed);
             let state = t.state.lock().unwrap().clone();
             let (icon, color) = match &state {
-                None => ("\u{E2B2}", pal::ACCENT),
-                Some(Ok(())) => ("\u{E182}", pal::OK),
-                Some(Err(_)) => ("\u{E4F6}", pal::DANGER),
+                None => ("\u{E2B2}", pal::ACCENT()),
+                Some(Ok(())) => ("\u{E182}", pal::OK()),
+                Some(Err(_)) => ("\u{E4F6}", pal::DANGER()),
             };
             let frac = match &state {
                 Some(Ok(())) => 1.0,
@@ -1368,15 +1368,15 @@ impl FilesTab {
             painter.text(Pos2::new(row.left() + 8.0, row.center().y), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(14.0), color);
             let name_w = (row.width() * 0.3).clamp(140.0, 380.0);
             let name_rect = Rect::from_min_max(Pos2::new(row.left() + 24.0, row.top()), Pos2::new(row.left() + 24.0 + name_w, row.bottom()));
-            painter.with_clip_rect(name_rect).text(name_rect.left_center(), egui::Align2::LEFT_CENTER, &t.label, egui::FontId::proportional(13.0), pal::TEXT);
+            painter.with_clip_rect(name_rect).text(name_rect.left_center(), egui::Align2::LEFT_CENTER, &t.label, egui::FontId::proportional(13.0), pal::TEXT());
             let buttons_w = 64.0;
             let status_w = (row.width() * 0.24).clamp(150.0, 320.0);
             let status_rect = Rect::from_min_max(Pos2::new(row.right() - buttons_w - status_w, row.top()), Pos2::new(row.right() - buttons_w - 8.0, row.bottom()));
-            let status_color = if matches!(state, Some(Err(_))) { pal::DANGER } else { pal::MUTED };
+            let status_color = if matches!(state, Some(Err(_))) { pal::DANGER() } else { pal::MUTED() };
             painter.with_clip_rect(status_rect).text(status_rect.right_center(), egui::Align2::RIGHT_CENTER, &txt, egui::FontId::proportional(11.5), status_color);
             let bar = Rect::from_min_max(Pos2::new(name_rect.right() + 14.0, row.center().y - 3.0), Pos2::new(status_rect.left() - 14.0, row.center().y + 3.0));
             if bar.width() > 24.0 {
-                painter.rect_filled(bar, 3.0, pal::CARD_HOVER);
+                painter.rect_filled(bar, 3.0, pal::CARD_HOVER());
                 if frac > 0.0 {
                     painter.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height())), 3.0, color);
                 }
@@ -1467,11 +1467,11 @@ impl FilesTab {
             let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dragtip")));
             let g = painter.layout_no_wrap(format!("\u{E230} {label}\n{verb}"), egui::FontId::proportional(12.5), Color32::WHITE);
             let r = Rect::from_min_size(p + Vec2::new(16.0, 12.0), g.size()).expand(8.0);
-            painter.rect_filled(r, 8.0, pal::ACCENT.gamma_multiply(0.95));
+            painter.rect_filled(r, 8.0, pal::ACCENT().gamma_multiply(0.95));
             painter.galley(r.min + Vec2::splat(8.0), g, Color32::WHITE);
             if let Some(t) = target {
                 if t != drag.from {
-                    painter.rect_stroke(self.panes[t].rect.shrink(3.0), 8.0, (2.0, pal::ACCENT), egui::StrokeKind::Inside);
+                    painter.rect_stroke(self.panes[t].rect.shrink(3.0), 8.0, (2.0, pal::ACCENT()), egui::StrokeKind::Inside);
                 }
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1509,8 +1509,8 @@ impl FilesTab {
         if hovered > 0 {
             let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("osdrop")));
             let r = self.panes[target].rect.shrink(6.0);
-            painter.rect_filled(r, 10.0, pal::ACCENT.gamma_multiply(0.18));
-            painter.rect_stroke(r, 10.0, (2.0, pal::ACCENT), egui::StrokeKind::Inside);
+            painter.rect_filled(r, 10.0, pal::ACCENT().gamma_multiply(0.18));
+            painter.rect_stroke(r, 10.0, (2.0, pal::ACCENT()), egui::StrokeKind::Inside);
             let what = match self.panes[target].mode {
                 Mode::Remote => format!("Drop to upload to {}\n{}", self.panes[target].title(), self.panes[target].path),
                 Mode::Local => format!("Drop to copy into\n{}", self.panes[target].path),
@@ -1597,7 +1597,7 @@ impl FilesTab {
                 ui.set_min_width(340.0);
                 match &mut d {
                     Dialog::NewFolder(_, name) | Dialog::NewFile(_, name) | Dialog::GoTo(_, name) => {
-                        let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                        let r = ui.add(kit::field(name).desired_width(f32::INFINITY));
                         r.request_focus();
                         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             ok = true;
@@ -1609,7 +1609,7 @@ impl FilesTab {
                         } else {
                             format!("Delete {} items? Folders are deleted with everything inside.", names.len())
                         });
-                        ui.label(RichText::new("This cannot be undone.").color(pal::DANGER));
+                        ui.label(RichText::new("This cannot be undone.").color(pal::DANGER()));
                     }
                     Dialog::Compress(_, names, archive, zip) => {
                         ui.label(format!("Pack {} item(s) into one archive.", names.len()));
@@ -1623,7 +1623,7 @@ impl FilesTab {
                                 *archive = swap_ext(archive, ".tar.gz");
                             }
                         });
-                        ui.add(egui::TextEdit::singleline(archive).desired_width(f32::INFINITY));
+                        ui.add(kit::field(archive).desired_width(f32::INFINITY));
                     }
                     Dialog::Chmod(_, names, mode, rec) => {
                         ui.label(format!("{} item(s)", names.len()));
@@ -1658,7 +1658,7 @@ impl FilesTab {
                         }
                         ui.horizontal(|ui| {
                             ui.label("Numeric:");
-                            ui.add(egui::TextEdit::singleline(mode).desired_width(60.0));
+                            ui.add(kit::field(mode).desired_width(60.0));
                         });
                         ui.checkbox(rec, "Apply to everything inside folders too");
                     }
@@ -1807,7 +1807,7 @@ impl FilesTab {
                     return;
                 }
                 if let Some(e) = &ed.error {
-                    ui.colored_label(pal::DANGER, e);
+                    ui.colored_label(pal::DANGER(), e);
                 }
                 ui.horizontal(|ui| {
                     if ui.add_enabled(dirty, kit::primary_button("Save  (Ctrl+S)")).clicked() {
@@ -1816,7 +1816,7 @@ impl FilesTab {
                     if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
                         ed.text = ed.original.clone();
                     }
-                    ui.label(RichText::new(format!("{} lines", ed.text.lines().count())).color(pal::MUTED));
+                    ui.label(RichText::new(format!("{} lines", ed.text.lines().count())).color(pal::MUTED()));
                 });
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut ed.text).code_editor().desired_width(f32::INFINITY).desired_rows(30));

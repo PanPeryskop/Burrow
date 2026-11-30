@@ -4,25 +4,131 @@ use crate::model::Host;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 pub mod pal {
+    #![allow(non_snake_case)]
     use egui::Color32;
-    pub const TOP: Color32 = Color32::from_rgb(0x14, 0x17, 0x29);
-    pub const BG: Color32 = Color32::from_rgb(0x1E, 0x21, 0x33);
-    pub const SIDEBAR: Color32 = Color32::from_rgb(0x1A, 0x1D, 0x2E);
-    pub const PANEL: Color32 = Color32::from_rgb(0x25, 0x29, 0x3D);
-    pub const PANEL2: Color32 = Color32::from_rgb(0x21, 0x25, 0x38);
-    pub const CARD: Color32 = Color32::from_rgb(0x2A, 0x2E, 0x44);
-    pub const CARD_HOVER: Color32 = Color32::from_rgb(0x33, 0x38, 0x52);
-    pub const HOVER: Color32 = Color32::from_rgb(0x2A, 0x2F, 0x47);
-    pub const SELECTED: Color32 = Color32::from_rgb(0x34, 0x3B, 0x5C);
-    pub const LINE: Color32 = Color32::from_rgb(0x2E, 0x32, 0x4A);
-    pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEA, 0xF2);
-    pub const MUTED: Color32 = Color32::from_rgb(0x8C, 0x91, 0xAB);
-    pub const ACCENT: Color32 = Color32::from_rgb(0x1E, 0x90, 0xFF);
-    pub const OK: Color32 = Color32::from_rgb(0x3D, 0xD6, 0x8C);
-    pub const WARN: Color32 = Color32::from_rgb(0xF5, 0xB9, 0x42);
-    pub const DANGER: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x70);
-    pub const FOLDER: Color32 = Color32::from_rgb(0x5C, 0xB8, 0xFF);
-    pub const FILE: Color32 = Color32::from_rgb(0xC9, 0xCD, 0xDB);
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Palette {
+        pub top: Color32,
+        pub bg: Color32,
+        pub sidebar: Color32,
+        pub panel: Color32,
+        pub panel2: Color32,
+        pub card: Color32,
+        pub card_hover: Color32,
+        pub hover: Color32,
+        pub selected: Color32,
+        pub line: Color32,
+        pub text: Color32,
+        pub muted: Color32,
+        pub accent: Color32,
+        pub ok: Color32,
+        pub warn: Color32,
+        pub danger: Color32,
+        pub folder: Color32,
+        pub file: Color32,
+        pub control: Color32,
+        pub control_hover: Color32,
+        pub inset: Color32,
+        pub outline: Color32,
+        pub dark: bool,
+    }
+
+    static SLOTS: [AtomicU32; 22] = [const { AtomicU32::new(0) }; 22];
+
+    fn pack(c: Color32) -> u32 {
+        let [r, g, b, a] = c.to_array();
+        u32::from_be_bytes([r, g, b, a])
+    }
+
+    fn get(i: usize) -> Color32 {
+        let [r, g, b, a] = SLOTS[i].load(Ordering::Relaxed).to_be_bytes();
+        Color32::from_rgba_premultiplied(r, g, b, a)
+    }
+
+    pub fn set(p: &Palette) {
+        let all = [p.top, p.bg, p.sidebar, p.panel, p.panel2, p.card, p.card_hover, p.hover, p.selected, p.line, p.text, p.muted, p.accent, p.ok, p.warn, p.danger, p.folder, p.file, p.control, p.control_hover, p.inset, p.outline];
+        for (i, c) in all.iter().enumerate() {
+            SLOTS[i].store(pack(*c), Ordering::Relaxed);
+        }
+    }
+
+    pub fn TOP() -> Color32 { get(0) }
+    pub fn BG() -> Color32 { get(1) }
+    pub fn SIDEBAR() -> Color32 { get(2) }
+    pub fn PANEL() -> Color32 { get(3) }
+    pub fn PANEL2() -> Color32 { get(4) }
+    pub fn CARD() -> Color32 { get(5) }
+    pub fn CARD_HOVER() -> Color32 { get(6) }
+    pub fn HOVER() -> Color32 { get(7) }
+    pub fn SELECTED() -> Color32 { get(8) }
+    pub fn LINE() -> Color32 { get(9) }
+    pub fn TEXT() -> Color32 { get(10) }
+    pub fn MUTED() -> Color32 { get(11) }
+    pub fn ACCENT() -> Color32 { get(12) }
+    pub fn OK() -> Color32 { get(13) }
+    pub fn WARN() -> Color32 { get(14) }
+    pub fn DANGER() -> Color32 { get(15) }
+    pub fn FOLDER() -> Color32 { get(16) }
+    pub fn FILE() -> Color32 { get(17) }
+    pub fn INSET() -> Color32 { get(20) }
+}
+
+const fn hex(v: u32) -> Color32 {
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+pub const ACCENTS: [(&str, [u8; 3]); 7] = [
+    ("Blue", [0x1E, 0x90, 0xFF]),
+    ("Violet", [0x8B, 0x5C, 0xF6]),
+    ("Teal", [0x14, 0xB8, 0xA6]),
+    ("Green", [0x22, 0xC5, 0x5E]),
+    ("Orange", [0xF9, 0x73, 0x16]),
+    ("Pink", [0xEC, 0x48, 0x99]),
+    ("Red", [0xEF, 0x44, 0x44]),
+];
+
+#[allow(clippy::too_many_arguments)]
+const fn palette(top: u32, bg: u32, sidebar: u32, panel: u32, panel2: u32, card: u32, card_hover: u32, hover: u32, selected: u32, line: u32, text: u32, muted: u32, ok: u32, warn: u32, danger: u32, folder: u32, file: u32, control: u32, control_hover: u32, inset: u32, outline: u32, dark: bool) -> pal::Palette {
+    pal::Palette {
+        top: hex(top),
+        bg: hex(bg),
+        sidebar: hex(sidebar),
+        panel: hex(panel),
+        panel2: hex(panel2),
+        card: hex(card),
+        card_hover: hex(card_hover),
+        hover: hex(hover),
+        selected: hex(selected),
+        line: hex(line),
+        text: hex(text),
+        muted: hex(muted),
+        accent: hex(0x1E90FF),
+        ok: hex(ok),
+        warn: hex(warn),
+        danger: hex(danger),
+        folder: hex(folder),
+        file: hex(file),
+        control: hex(control),
+        control_hover: hex(control_hover),
+        inset: hex(inset),
+        outline: hex(outline),
+        dark,
+    }
+}
+
+pub const APP_THEMES: [(&str, pal::Palette); 4] = [
+    ("Midnight", palette(0x141729, 0x1E2133, 0x1A1D2E, 0x25293D, 0x212538, 0x2A2E44, 0x333852, 0x2A2F47, 0x343B5C, 0x2E324A, 0xE8EAF2, 0x8C91AB, 0x3DD68C, 0xF5B942, 0xFF5C70, 0x5CB8FF, 0xC9CDDB, 0x363B57, 0x41476A, 0x1B1E2F, 0x454B6B, true)),
+    ("Graphite", palette(0x151517, 0x1D1D20, 0x19191C, 0x252529, 0x212124, 0x2A2A2F, 0x34343A, 0x2D2D32, 0x3A3A43, 0x2F2F35, 0xEAEAEC, 0x94949C, 0x34C77B, 0xF0B03C, 0xF25767, 0x64B5F6, 0xCFCFD4, 0x3A3A41, 0x46464E, 0x17171A, 0x4A4A53, true)),
+    ("Fjord", palette(0x22272F, 0x2B313C, 0x272C36, 0x333A47, 0x2F3541, 0x38404E, 0x414A5B, 0x3B4352, 0x4A5469, 0x3A4252, 0xECEFF4, 0x9BA4B5, 0xA3BE8C, 0xEBCB8B, 0xD8707A, 0x88C0D0, 0xD8DEE9, 0x465064, 0x515C73, 0x242931, 0x586379, true)),
+    ("Daylight", palette(0xE6E9EF, 0xF4F5F8, 0xECEEF3, 0xFFFFFF, 0xF0F2F6, 0xFFFFFF, 0xEDF0F6, 0xE7EAF1, 0xD9E3F5, 0xD9DDE5, 0x1D2230, 0x687086, 0x1C9A58, 0xB06F12, 0xD5384D, 0x2F80ED, 0x5B6275, 0xF4F6FA, 0xE5E9F1, 0xFFFFFF, 0xC5CBD7, false)),
+];
+
+pub fn theme_palette(theme: usize, accent: [u8; 3]) -> pal::Palette {
+    let mut p = APP_THEMES[theme.min(APP_THEMES.len() - 1)].1;
+    p.accent = Color32::from_rgb(accent[0], accent[1], accent[2]);
+    p
 }
 
 /// Fonts are bundled: egui rasterizes without hinting, which makes hint-reliant
@@ -59,47 +165,71 @@ pub fn app_icon() -> Option<egui::IconData> {
 
 pub fn apply_style(ctx: &egui::Context) {
     install_fonts(ctx);
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = pal::BG;
-    v.window_fill = pal::PANEL;
-    v.extreme_bg_color = pal::TOP;
-    v.faint_bg_color = pal::PANEL2;
-    v.window_stroke = Stroke::new(1.0_f32, pal::LINE);
-    v.selection.bg_fill = pal::ACCENT.gamma_multiply(0.3);
-    v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xD6, 0xE8, 0xFF));
-    v.hyperlink_color = pal::ACCENT;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal::LINE);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal::TEXT);
-    // Controls must stand out from the cards they sit on (cards use pal::CARD):
-    // buttons get a lighter fill, checkboxes/slider rails a dark inset, and
-    // everything a thin outline so it reads as clickable.
-    let outline = Color32::from_rgb(0x45, 0x4B, 0x6B);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x36, 0x3B, 0x57);
-    v.widgets.inactive.bg_fill = Color32::from_rgb(0x1B, 0x1E, 0x2F);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, outline);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal::TEXT);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x41, 0x47, 0x6A);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(0x24, 0x28, 0x3D);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal::ACCENT.gamma_multiply(0.7));
-    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, pal::TEXT);
-    v.widgets.active.weak_bg_fill = pal::SELECTED;
-    v.widgets.active.bg_fill = pal::SELECTED;
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal::ACCENT);
-    v.widgets.open.weak_bg_fill = Color32::from_rgb(0x41, 0x47, 0x6A);
-    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, outline);
-    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.corner_radius = egui::CornerRadius::same(6);
+    apply_theme(ctx, 0, ACCENTS[0].1, 1.0);
+}
+
+pub fn apply_theme(ctx: &egui::Context, theme: usize, accent: [u8; 3], scale: f32) {
+    let p = theme_palette(theme, accent);
+    pal::set(&p);
+    let mut v = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    v.panel_fill = p.bg;
+    v.window_fill = p.panel;
+    v.extreme_bg_color = p.inset;
+    v.faint_bg_color = p.panel2;
+    v.code_bg_color = p.top;
+    v.window_stroke = Stroke::new(1.0_f32, p.line);
+    v.selection.bg_fill = p.accent.gamma_multiply(if p.dark { 0.3 } else { 0.22 });
+    v.selection.stroke = Stroke::new(1.0_f32, if p.dark { Color32::from_rgb(0xD6, 0xE8, 0xFF) } else { p.accent });
+    v.hyperlink_color = p.accent;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.line);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.noninteractive.bg_fill = p.panel;
+    let rail = if p.dark { p.control } else { hex(0xD5DAE3) };
+    v.slider_trailing_fill = true;
+    v.widgets.inactive.weak_bg_fill = p.control;
+    v.widgets.inactive.bg_fill = rail;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.outline);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.hovered.weak_bg_fill = p.control_hover;
+    v.widgets.hovered.bg_fill = rail;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent.gamma_multiply(0.7));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, p.text);
+    v.widgets.active.weak_bg_fill = p.selected;
+    v.widgets.active.bg_fill = p.selected;
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.5_f32, p.text);
+    v.widgets.open.weak_bg_fill = p.control_hover;
+    v.widgets.open.bg_fill = rail;
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.outline);
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text);
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = egui::CornerRadius::same(5);
     }
-    v.window_corner_radius = egui::CornerRadius::same(10);
-    v.menu_corner_radius = egui::CornerRadius::same(8);
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.menu_corner_radius = egui::CornerRadius::same(9);
+    v.window_shadow = egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 40 }) };
+    v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if p.dark { 90 } else { 30 }) };
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
-        s.spacing.button_padding = Vec2::new(10.0, 5.0);
-        s.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        s.spacing.interact_size.y = 28.0;
+        s.spacing.button_padding = Vec2::new(12.0, 6.0);
+        s.spacing.item_spacing = Vec2::new(8.0, 7.0);
+        s.spacing.interact_size.y = 30.0;
+        s.spacing.icon_spacing = 6.0;
+        s.spacing.menu_margin = egui::Margin::same(8);
+        s.spacing.combo_width = 120.0;
+        s.spacing.slider_width = 200.0;
+        s.spacing.slider_rail_height = 6.0;
+        s.spacing.icon_width = 16.0;
+        s.spacing.icon_width_inner = 9.0;
         s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
     });
+    ctx.set_zoom_factor(scale.clamp(0.75, 1.6));
+}
+
+pub fn field(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).margin(Vec2::new(9.0, 6.0))
 }
 
 /// A frameless (icon/toolbar) button that still shows a hover background.
@@ -113,7 +243,7 @@ pub fn ghost_enabled(ui: &mut egui::Ui, enabled: bool, button: egui::Button<'_>)
     let bg = ui.painter().add(egui::Shape::Noop);
     let resp = ui.add_enabled(enabled, button);
     if resp.hovered() {
-        let fill = if resp.is_pointer_button_down_on() { pal::SELECTED } else { pal::CARD_HOVER };
+        let fill = if resp.is_pointer_button_down_on() { pal::SELECTED() } else { pal::CARD_HOVER() };
         ui.painter().set(bg, egui::Shape::rect_filled(resp.rect.expand(2.0), 6.0, fill));
         return resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -126,19 +256,19 @@ pub fn icon_toggle(ui: &mut egui::Ui, icon: &str, selected: bool, size: Vec2) ->
     let hovered = resp.hovered();
     let painter = ui.painter();
     if hovered && t < 1.0 {
-        painter.rect_filled(rect, 8.0, pal::CARD_HOVER.gamma_multiply(1.0 - t));
+        painter.rect_filled(rect, 8.0, pal::CARD_HOVER().gamma_multiply(1.0 - t));
     }
     if t > 0.0 {
-        painter.rect_filled(rect, 8.0, pal::ACCENT.gamma_multiply(0.16 * t));
-        painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, pal::ACCENT.gamma_multiply(0.38 * t)), egui::StrokeKind::Inside);
+        painter.rect_filled(rect, 8.0, pal::ACCENT().gamma_multiply(0.16 * t));
+        painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, pal::ACCENT().gamma_multiply(0.38 * t)), egui::StrokeKind::Inside);
     }
-    let idle = if hovered { pal::TEXT } else { pal::MUTED };
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(15.0), idle.lerp_to_gamma(pal::ACCENT, t));
+    let idle = if hovered { pal::TEXT() } else { pal::MUTED() };
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(15.0), idle.lerp_to_gamma(pal::ACCENT(), t));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).strong().color(Color32::WHITE)).fill(pal::ACCENT)
+    egui::Button::new(RichText::new(text.to_string()).strong().color(Color32::WHITE)).fill(pal::ACCENT())
 }
 
 pub fn avatar(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) -> egui::Response {
@@ -168,14 +298,14 @@ pub fn file_icon(p: &egui::Painter, c: Pos2, color: Color32) {
 
 pub fn big_icon(ui: &mut egui::Ui, icon: &str) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(60.0), Sense::hover());
-    ui.painter().rect_filled(rect, 12.0, pal::CARD);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(26.0), pal::TEXT);
+    ui.painter().rect_filled(rect, 12.0, pal::CARD());
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(26.0), pal::TEXT());
 }
 
 /// A host tile: coloured square with initials, name and "ssh, user".
 pub fn host_card(ui: &mut egui::Ui, h: &Host, width: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 60.0), Sense::click());
-    let fill = if resp.hovered() { pal::CARD_HOVER } else { pal::CARD };
+    let fill = if resp.hovered() { pal::CARD_HOVER() } else { pal::CARD() };
     ui.painter().rect_filled(rect, 8.0, fill);
     let icon = Rect::from_min_size(rect.min + Vec2::new(12.0, 10.0), Vec2::splat(40.0));
     ui.painter().rect_filled(icon, 9.0, host_color(h));
@@ -183,18 +313,23 @@ pub fn host_card(ui: &mut egui::Ui, h: &Host, width: f32) -> egui::Response {
     let x = icon.right() + 12.0;
     let clip = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(rect.right() - 26.0, rect.bottom()));
     let p = ui.painter().with_clip_rect(clip);
-    p.text(Pos2::new(x, rect.top() + 21.0), egui::Align2::LEFT_CENTER, h.display_name(), egui::FontId::proportional(14.0), pal::TEXT);
+    p.text(Pos2::new(x, rect.top() + 21.0), egui::Align2::LEFT_CENTER, h.display_name(), egui::FontId::proportional(14.0), pal::TEXT());
     let user = if h.username.is_empty() { "root".to_string() } else { h.username.clone() };
     let mut sub = format!("ssh, {user}");
     if !h.tags.is_empty() {
         sub.push_str(&format!(" · {}", h.tags.join(", ")));
     }
-    p.text(Pos2::new(x, rect.top() + 40.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), pal::MUTED);
+    p.text(Pos2::new(x, rect.top() + 40.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), pal::MUTED());
     if h.favorite {
-        ui.painter().text(Pos2::new(rect.right() - 12.0, rect.top() + 14.0), egui::Align2::CENTER_CENTER, "\u{E46A}", egui::FontId::proportional(12.0), pal::WARN);
+        ui.painter().text(Pos2::new(rect.right() - 12.0, rect.top() + 14.0), egui::Align2::CENTER_CENTER, "\u{E46A}", egui::FontId::proportional(12.0), pal::WARN());
+    }
+    if h.production {
+        let tag = Rect::from_min_size(Pos2::new(icon.left() + 4.0, icon.bottom() - 9.0), Vec2::new(32.0, 13.0));
+        ui.painter().rect_filled(tag, 4.0, pal::DANGER());
+        ui.painter().text(tag.center(), egui::Align2::CENTER_CENTER, "PROD", egui::FontId::proportional(8.5), Color32::WHITE);
     }
     if !h.agent_access {
-        ui.painter().text(Pos2::new(rect.right() - 12.0, rect.bottom() - 14.0), egui::Align2::CENTER_CENTER, "\u{E2FA}", egui::FontId::proportional(11.0), pal::MUTED);
+        ui.painter().text(Pos2::new(rect.right() - 12.0, rect.bottom() - 14.0), egui::Align2::CENTER_CENTER, "\u{E2FA}", egui::FontId::proportional(11.0), pal::MUTED());
     }
     resp.on_hover_text(format!("{}\nClick to connect, right-click for more", h.target()))
 }
@@ -223,8 +358,8 @@ pub fn connect_card(
         ui.painter().rect_filled(rect, 9.0, host_color(host));
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, host.initials(), egui::FontId::proportional(16.0), Color32::WHITE);
         ui.vertical(|ui| {
-            ui.label(RichText::new(host.display_name()).strong().color(pal::TEXT));
-            ui.label(RichText::new(format!("SSH {}", host.target())).size(12.0).color(pal::MUTED));
+            ui.label(RichText::new(host.display_name()).strong().color(pal::TEXT()));
+            ui.label(RichText::new(format!("SSH {}", host.target())).size(12.0).color(pal::MUTED()));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = if *show_log { "Hide logs" } else { "Show logs" };
@@ -239,34 +374,34 @@ pub fn connect_card(
     let y = rect.center().y;
     let a = Pos2::new(rect.left() + 12.0, y);
     let b = Pos2::new(rect.right() - 12.0, y);
-    ui.painter().line_segment([a, b], Stroke::new(3.0_f32, pal::LINE));
+    ui.painter().line_segment([a, b], Stroke::new(3.0_f32, pal::LINE()));
     let (frac, color) = if let Some(_) = error {
-        (1.0, pal::DANGER)
+        (1.0, pal::DANGER())
     } else if connecting {
-        (1.0 - (-elapsed / 2.5).exp() * 0.95, pal::ACCENT)
+        (1.0 - (-elapsed / 2.5).exp() * 0.95, pal::ACCENT())
     } else {
-        (1.0, pal::OK)
+        (1.0, pal::OK())
     };
     ui.painter().line_segment([a, a + (b - a) * frac], Stroke::new(3.0_f32, color));
-    ui.painter().circle_filled(a, 11.0, pal::ACCENT);
+    ui.painter().circle_filled(a, 11.0, pal::ACCENT());
     ui.painter().text(a, egui::Align2::CENTER_CENTER, "\u{E2DE}", egui::FontId::proportional(11.0), Color32::WHITE);
-    ui.painter().circle_filled(b, 11.0, if frac >= 1.0 && error.is_none() { pal::ACCENT } else { pal::CARD_HOVER });
+    ui.painter().circle_filled(b, 11.0, if frac >= 1.0 && error.is_none() { pal::ACCENT() } else { pal::CARD_HOVER() });
     ui.painter().text(b, egui::Align2::CENTER_CENTER, ">_", egui::FontId::monospace(9.0), Color32::WHITE);
     ui.add_space(10.0);
     if let Some(e) = error {
-        egui::Frame::new().fill(pal::DANGER.gamma_multiply(0.15)).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+        egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.15)).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(e).color(pal::TEXT));
+            ui.label(RichText::new(e).color(pal::TEXT()));
         });
         ui.add_space(8.0);
     } else if connecting {
-        ui.label(RichText::new("Connecting…").color(pal::MUTED));
+        ui.label(RichText::new("Connecting…").color(pal::MUTED()));
     }
     if *show_log {
-        egui::Frame::new().fill(pal::TOP).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+        egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             for l in log {
-                ui.label(RichText::new(l).monospace().size(11.5).color(pal::MUTED));
+                ui.label(RichText::new(l).monospace().size(11.5).color(pal::MUTED()));
             }
         });
         ui.add_space(8.0);
@@ -290,10 +425,121 @@ pub fn connect_card(
 
 /// A labelled section heading.
 pub fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).strong().size(15.0).color(pal::TEXT));
+    ui.label(RichText::new(text).strong().size(15.0).color(pal::TEXT()));
 }
 
 /// Rounded card frame.
 pub fn card_frame() -> egui::Frame {
-    egui::Frame::new().fill(pal::CARD).corner_radius(10.0).inner_margin(14.0)
+    egui::Frame::new().fill(pal::CARD()).corner_radius(10.0).inner_margin(14.0)
+}
+
+fn plain_markdown(s: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(close) = chars[i..].iter().position(|c| *c == ']').map(|p| p + i) {
+                if chars.get(close + 1) == Some(&'(') {
+                    if let Some(end) = chars[close..].iter().position(|c| *c == ')').map(|p| p + close) {
+                        out.extend(&chars[i + 1..close]);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.replace("**", "").replace("__", "").replace('`', "")
+}
+
+pub fn markdown(ui: &mut egui::Ui, text: &str) {
+    for line in text.lines() {
+        let t = line.trim_end();
+        let tt = t.trim_start();
+        if tt.is_empty() {
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(h) = tt.strip_prefix("### ").or_else(|| tt.strip_prefix("## ")).or_else(|| tt.strip_prefix("# ")) {
+            ui.add_space(4.0);
+            ui.label(RichText::new(plain_markdown(h)).strong().size(13.5).color(pal::TEXT()));
+            continue;
+        }
+        let indent = (t.len() - tt.len()) as f32;
+        if let Some(b) = tt.strip_prefix("- ").or_else(|| tt.strip_prefix("* ")) {
+            ui.horizontal_top(|ui| {
+                ui.add_space(4.0 + indent * 5.0);
+                ui.label(RichText::new("•").color(pal::ACCENT()));
+                ui.add(egui::Label::new(RichText::new(plain_markdown(b)).color(pal::TEXT())).wrap());
+            });
+            continue;
+        }
+        ui.add(egui::Label::new(RichText::new(plain_markdown(tt)).color(pal::TEXT())).wrap());
+    }
+}
+
+pub fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32) -> egui::Response {
+    let size = Vec2::new(ui.spacing().slider_width, 24.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let (lo, hi) = (*range.start(), *range.end());
+    let pad = 9.0;
+    let (x0, x1) = (rect.left() + pad, rect.right() - pad);
+    if resp.is_pointer_button_down_on() || resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let t = ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+            let mut v = lo + t * (hi - lo);
+            if step > 0.0 {
+                v = (v / step).round() * step;
+            }
+            let v = v.clamp(lo, hi);
+            if (v - *value).abs() > f32::EPSILON {
+                *value = v;
+                resp.mark_changed();
+            }
+        }
+    }
+    if resp.hovered() {
+        let delta = ui.input(|i| {
+            if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp) {
+                1.0
+            } else if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown) {
+                -1.0
+            } else {
+                0.0
+            }
+        });
+        if delta != 0.0 {
+            let s = if step > 0.0 { step } else { (hi - lo) / 100.0 };
+            *value = (*value + delta * s).clamp(lo, hi);
+            resp.mark_changed();
+        }
+    }
+    let t = if hi > lo { ((*value - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
+    let cy = rect.center().y;
+    let cx = x0 + t * (x1 - x0);
+    let painter = ui.painter();
+    let rail = Rect::from_min_max(Pos2::new(x0, cy - 3.0), Pos2::new(x1, cy + 3.0));
+    painter.rect_filled(rail, 3.0, pal::MUTED().gamma_multiply(0.35));
+    painter.rect_filled(Rect::from_min_max(rail.min, Pos2::new(cx, rail.max.y)), 3.0, pal::ACCENT());
+    let active = resp.hovered() || resp.dragged();
+    let r = if active { 8.5 } else { 7.5 };
+    let c = Pos2::new(cx, cy);
+    painter.circle_filled(c + Vec2::new(0.0, 1.0), r + 1.0, Color32::from_black_alpha(60));
+    painter.circle_filled(c, r, Color32::WHITE);
+    painter.circle_stroke(c, r, Stroke::new(2.0_f32, pal::ACCENT()));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub fn slider_row(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, text: impl Fn(f32) -> String) -> egui::Response {
+    ui.horizontal(|ui| {
+        let r = slider(ui, value, range, step);
+        egui::Frame::new().fill(pal::INSET()).stroke((1.0, pal::LINE())).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+            ui.label(RichText::new(text(*value)).monospace().size(12.5).color(pal::TEXT()));
+        });
+        r
+    })
+    .inner
 }

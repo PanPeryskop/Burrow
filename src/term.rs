@@ -53,6 +53,50 @@ pub fn themes() -> Vec<Theme> {
             ],
         },
         Theme {
+            name: "Dusk",
+            bg: c(0x1E1B2E),
+            fg: c(0xE4DFF5),
+            cursor: c(0xF5A8FF),
+            selection: Color32::from_rgba_unmultiplied(190, 140, 255, 70),
+            palette: [
+                c(0x2A2640), c(0xFF6E8A), c(0x8EE6A1), c(0xF7D48B), c(0x8FA8FF), c(0xD79BFF), c(0x7FE0E6), c(0xCFC8E6),
+                c(0x56507A), c(0xFF94AA), c(0xB0F2BE), c(0xFFE3AA), c(0xB2C3FF), c(0xE7BEFF), c(0xA6EDF1), c(0xFFFFFF),
+            ],
+        },
+        Theme {
+            name: "Ocean",
+            bg: c(0x0E1A24),
+            fg: c(0xCFE3F0),
+            cursor: c(0x5CC8FF),
+            selection: Color32::from_rgba_unmultiplied(92, 200, 255, 60),
+            palette: [
+                c(0x16283A), c(0xF07178), c(0x4FD1A5), c(0xF2C66D), c(0x4FA8FF), c(0xB48EFF), c(0x3FD7E5), c(0xB8CCDA),
+                c(0x3B5468), c(0xFF8F95), c(0x7FE3C0), c(0xFFDA94), c(0x82C2FF), c(0xCBB0FF), c(0x7AE6EF), c(0xFFFFFF),
+            ],
+        },
+        Theme {
+            name: "Ember",
+            bg: c(0x1C1512),
+            fg: c(0xEBDDD0),
+            cursor: c(0xFFB86B),
+            selection: Color32::from_rgba_unmultiplied(255, 160, 90, 60),
+            palette: [
+                c(0x2B211C), c(0xF26D5B), c(0xB8D47A), c(0xF5B84E), c(0x7DA8E8), c(0xD98FC7), c(0x7CCFBF), c(0xD8C8B8),
+                c(0x5C4A40), c(0xFF8C7A), c(0xCFE59C), c(0xFFCD78), c(0xA3C2F2), c(0xEBB0DD), c(0xA0E0D3), c(0xFFF8F0),
+            ],
+        },
+        Theme {
+            name: "Mono",
+            bg: c(0x111111),
+            fg: c(0xD4D4D4),
+            cursor: c(0xFFFFFF),
+            selection: Color32::from_rgba_unmultiplied(255, 255, 255, 50),
+            palette: [
+                c(0x1E1E1E), c(0xE5E5E5), c(0xBDBDBD), c(0xDADADA), c(0xA8A8A8), c(0xC4C4C4), c(0xB0B0B0), c(0xD4D4D4),
+                c(0x5A5A5A), c(0xFFFFFF), c(0xD8D8D8), c(0xF0F0F0), c(0xC8C8C8), c(0xE0E0E0), c(0xCCCCCC), c(0xFFFFFF),
+            ],
+        },
+        Theme {
             name: "Paper (light)",
             bg: c(0xFAFAF7),
             fg: c(0x2B2B2B),
@@ -157,6 +201,62 @@ pub struct TermResult {
     pub input: Vec<u8>,
     pub copied: Option<String>,
     pub paste_to_confirm: Option<String>,
+    pub held: Option<Held>,
+    pub explain: Option<String>,
+}
+
+pub struct Held {
+    pub send: Vec<u8>,
+    pub command: String,
+    pub reasons: Vec<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+pub struct TermOpts {
+    pub copy_on_select: bool,
+    pub confirm_paste: bool,
+    pub guard: bool,
+    pub ai: bool,
+    pub cursor: crate::model::CursorStyle,
+    pub blink: bool,
+    pub line_height: f32,
+}
+
+impl TermOpts {
+    pub fn from_settings(s: &crate::model::Settings) -> TermOpts {
+        TermOpts {
+            copy_on_select: s.copy_on_select,
+            confirm_paste: s.confirm_paste,
+            guard: false,
+            ai: false,
+            cursor: s.cursor_style,
+            blink: s.cursor_blink,
+            line_height: s.line_height,
+        }
+    }
+}
+
+pub fn input_line(screen: &vt100::Screen) -> String {
+    let (rows, cols) = screen.size();
+    let (row, _) = screen.cursor_position();
+    let mut start = row;
+    while start > 0 && screen.row_wrapped(start - 1) {
+        start -= 1;
+    }
+    let mut end = row;
+    while end + 1 < rows && screen.row_wrapped(end) {
+        end += 1;
+    }
+    let mut s = String::new();
+    for r in start..=end {
+        s.push_str(&screen.contents_between(r, 0, r, cols));
+    }
+    s
+}
+
+fn printable(bytes: &[u8]) -> Option<String> {
+    let t = std::str::from_utf8(bytes).ok()?;
+    t.chars().all(|c| !c.is_control()).then(|| t.to_string())
 }
 
 fn key_bytes(key: Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
@@ -280,10 +380,10 @@ pub fn show(
     view: &mut TermView,
     theme: &Theme,
     font_size: f32,
-    copy_on_select: bool,
-    confirm_paste: bool,
+    opts: TermOpts,
 ) -> TermResult {
-    let mut out = TermResult { input: vec![], copied: None, paste_to_confirm: None };
+    let TermOpts { copy_on_select, confirm_paste, guard, ai, .. } = opts;
+    let mut out = TermResult { input: vec![], copied: None, paste_to_confirm: None, held: None, explain: None };
     let rect = ui.available_rect_before_wrap();
     let id = ui.id().with(("term", sess.id));
     let resp = ui.interact(rect, id, Sense::click_and_drag());
@@ -292,7 +392,9 @@ pub fn show(
 
     let font = FontId::monospace(font_size);
     let cell_w = ui.fonts(|f| f.glyph_width(&font, 'M')).max(1.0);
-    let cell_h = ui.fonts(|f| f.row_height(&font)).max(1.0);
+    let row_h = ui.fonts(|f| f.row_height(&font)).max(1.0);
+    let cell_h = (row_h * opts.line_height.clamp(1.0, 2.0)).round();
+    let text_dy = ((cell_h - row_h) / 2.0).floor();
     let pad = Vec2::new(10.0, 6.0);
     let inner = rect.shrink2(pad);
     let cols = ((inner.width() / cell_w).floor() as u16).max(10);
@@ -413,11 +515,11 @@ pub fn show(
                 run.clear();
                 return;
             }
-            let pos = Pos2::new(inner.left() + start as f32 * cell_w, y);
+            let pos = Pos2::new(inner.left() + start as f32 * cell_w, y + text_dy);
             painter.text(pos, egui::Align2::LEFT_TOP, run.as_str(), font.clone(), color);
             if underline {
                 let w = run.chars().count() as f32 * cell_w;
-                painter.hline(pos.x..=pos.x + w, y + cell_h - 1.5, (1.0, color));
+                painter.hline(pos.x..=pos.x + w, pos.y + row_h - 1.5, (1.0, color));
             }
             run.clear();
         };
@@ -472,12 +574,29 @@ pub fn show(
         let x = inner.left() + cc as f32 * cell_w;
         let y = inner.top() + cr as f32 * cell_h;
         let cr_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
+        let shown = !opts.blink || {
+            let t = ui.input(|i| i.time);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(530));
+            (t * 1.9) as i64 % 2 == 0
+        };
         if focused {
-            painter.rect_filled(cr_rect, 1.0, theme.cursor.gamma_multiply(0.85));
-            if let Some(cell) = screen.cell(cr, cc) {
-                let t = cell.contents();
-                if !t.is_empty() {
-                    painter.text(cr_rect.center(), egui::Align2::CENTER_CENTER, t, font.clone(), theme.bg);
+            if shown {
+                match opts.cursor {
+                    crate::model::CursorStyle::Block => {
+                        painter.rect_filled(cr_rect, 1.0, theme.cursor.gamma_multiply(0.85));
+                        if let Some(cell) = screen.cell(cr, cc) {
+                            let t = cell.contents();
+                            if !t.is_empty() {
+                                painter.text(cr_rect.center(), egui::Align2::CENTER_CENTER, t, font.clone(), theme.bg);
+                            }
+                        }
+                    }
+                    crate::model::CursorStyle::Bar => {
+                        painter.rect_filled(Rect::from_min_size(cr_rect.min, Vec2::new(2.0, cell_h)), 0.0, theme.cursor);
+                    }
+                    crate::model::CursorStyle::Underline => {
+                        painter.rect_filled(Rect::from_min_size(Pos2::new(x, y + cell_h - 2.0), Vec2::new(cell_w, 2.0)), 0.0, theme.cursor);
+                    }
                 }
             }
         } else {
@@ -497,6 +616,8 @@ pub fn show(
     let app_cursor = screen.application_cursor();
     let bracketed = screen.bracketed_paste();
     parser.set_scrollback(0);
+    let guard = guard && !parser.screen().alternate_screen();
+    let typed_line = if guard { input_line(parser.screen()) } else { String::new() };
     drop(parser);
 
     if copy_on_select && resp.drag_stopped() {
@@ -529,18 +650,41 @@ pub fn show(
             out.input.extend_from_slice(b"clear\r");
             ui.close_menu();
         }
+        if ai {
+            ui.separator();
+            let what = if selected_text.is_some() { "selection" } else { "screen" };
+            if ui.button(format!("{}  Explain {what} with AI", egui_phosphor::regular::SPARKLE)).clicked() {
+                out.explain = Some(selected_text.clone().unwrap_or_else(|| sess.screen_text()));
+                ui.close_menu();
+            }
+        }
     });
 
     // ----- keyboard -----
     if focused {
         let events = ui.input(|i| i.events.clone());
         for ev in events {
+            if out.held.is_some() {
+                break;
+            }
             match ev {
                 egui::Event::Text(t) => out.input.extend_from_slice(t.as_bytes()),
                 egui::Event::Key { key, pressed: true, modifiers, .. } => {
                     if modifiers.ctrl && modifiers.shift && key == Key::C {
                         out.copied = selected_text.clone();
                         continue;
+                    }
+                    if guard && key == Key::Enter && !modifiers.any() {
+                        let mut line = typed_line.clone();
+                        if let Some(t) = printable(&out.input) {
+                            line.push_str(&t);
+                        }
+                        let command = crate::danger::strip_prompt(&line);
+                        let reasons = crate::danger::check(&command);
+                        if !reasons.is_empty() {
+                            out.held = Some(Held { send: b"\r".to_vec(), command, reasons });
+                            continue;
+                        }
                     }
                     if let Some(b) = key_bytes(key, modifiers, app_cursor) {
                         out.input.extend_from_slice(&b);
@@ -556,7 +700,18 @@ pub fn show(
                 egui::Event::Cut => out.input.push(0x18),
                 egui::Event::Paste(s) => {
                     let s = s.replace("\x1b[200~", "").replace("\x1b[201~", "").replace("\r\n", "\r").replace('\n', "\r");
-                    if !bracketed && confirm_paste && s.trim_end_matches('\r').contains('\r') {
+                    let reasons = if guard { crate::danger::check(&s.replace('\r', "\n")) } else { vec![] };
+                    if !reasons.is_empty() {
+                        let mut send = vec![];
+                        if bracketed {
+                            send.extend_from_slice(b"\x1b[200~");
+                            send.extend_from_slice(s.as_bytes());
+                            send.extend_from_slice(b"\x1b[201~");
+                        } else {
+                            send.extend_from_slice(s.as_bytes());
+                        }
+                        out.held = Some(Held { send, command: s.trim_end_matches('\r').replace('\r', "\n"), reasons });
+                    } else if !bracketed && confirm_paste && s.trim_end_matches('\r').contains('\r') {
                         out.paste_to_confirm = Some(s);
                     } else if bracketed {
                         out.input.extend_from_slice(b"\x1b[200~");

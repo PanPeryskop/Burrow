@@ -114,6 +114,33 @@ fn codex_mcp_config(exe: &str) -> Vec<String> {
     vec!["-c".into(), format!("mcp_servers.burrow.command={command}"), "-c".into(), "mcp_servers.burrow.args=[\"--mcp\"]".into()]
 }
 
+pub fn headless(kind: AgentKind, model_name: &str, answer_file: &Path) -> Result<(PathBuf, Vec<String>)> {
+    let model_args = |flag: &str| -> Vec<String> {
+        if model_name.trim().is_empty() {
+            vec![]
+        } else {
+            vec![flag.to_string(), model_name.trim().to_string()]
+        }
+    };
+    let l = match kind {
+        AgentKind::ClaudeCode => {
+            let mut args: Vec<String> = ["-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands"].iter().map(|s| s.to_string()).collect();
+            args.extend(model_args("--model"));
+            resolve("claude", Some(("@anthropic-ai/claude-code", &["cli.js"])), args, "", None)?
+        }
+        AgentKind::Codex => {
+            let mut args: Vec<String> = ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "--color", "never", "-c", "mcp_servers={}"].iter().map(|s| s.to_string()).collect();
+            args.extend(model_args("--model"));
+            args.push("-o".into());
+            args.push(answer_file.to_string_lossy().to_string());
+            args.push("-".into());
+            resolve("codex", Some(("@openai/codex", &["bin/codex.js", "bin/codex"])), args, "", None)?
+        }
+        _ => bail!("Pick Claude Code or Codex for the AI helper in Settings"),
+    };
+    Ok((l.program, l.args))
+}
+
 fn launch(spec: &LocalSpec, exe: &str) -> Result<Launch> {
     let prompt = spec.prompt.trim();
     match spec.kind {

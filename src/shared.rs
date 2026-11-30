@@ -20,6 +20,7 @@ pub struct Approval {
     pub tool: String,
     pub summary: String,
     pub details: String,
+    pub warning: String,
     pub reply: mpsc::Sender<bool>,
 }
 
@@ -376,6 +377,7 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
                 tool: p["tool"].as_str().unwrap_or("").to_string(),
                 summary: p["summary"].as_str().unwrap_or("").to_string(),
                 details: p["details"].as_str().unwrap_or("").to_string(),
+                warning: p["warning"].as_str().unwrap_or("").to_string(),
                 reply: tx,
             });
             shared.ctx.request_repaint();

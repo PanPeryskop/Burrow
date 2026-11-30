@@ -50,6 +50,12 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 
 The app must listen on the port from `$PORT`. If it has a health endpoint, pass `health_path` (e.g. `/healthz`) so the post-deploy check uses it. Node apps started as `node <file>.js` run in pm2 cluster mode, so later deploys reload without downtime. Ask before `app_remove` with `delete_files`.
 
+## Undo and risky commands
+
+- Burrow records every change you make (files, folders, permissions, hosts, keys, snippets, tunnels, deploys, app env) and keeps a backup, so the user can undo it on the Agent changes page. Arbitrary commands (`run_command`, terminal input) can't be undone, so prefer the file tools (`write_file`, `move_path`, `delete_path`) over shell edits like `sed -i` or `rm` when you change files.
+- Burrow flags dangerous commands (`rm -rf`, `mkfs`, `DROP TABLE`, `shutdown`, `chmod -R 777`, `curl ... | sh` and similar). When the user asks before risky actions, these always need their approval, and the approval dialog explains the risk. Expect it and say why the command is needed.
+- Hosts marked as production are the user's live servers. Be extra careful there.
+
 ## Rules
 
 - Permissions are set by the user on the app's AI Agents page. If a tool returns "Not allowed" or "blocked", stop and tell the user which permission is needed. Never try to work around it with another tool.

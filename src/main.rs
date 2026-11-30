@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
 mod agent_page;
+mod ai;
+mod app;
 mod apps_page;
+mod changes_page;
+mod danger;
 mod deploy;
 mod files;
 mod integrations;
@@ -16,6 +19,7 @@ mod ssh;
 mod term;
 mod transfer;
 mod ui;
+mod undo;
 mod update;
 
 fn main() {

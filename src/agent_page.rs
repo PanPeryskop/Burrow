@@ -49,8 +49,8 @@ fn antigravity_connect(ui: &mut egui::Ui, kind: AgentKind, ready: bool) -> Optio
     }
     let mut out = None;
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Antigravity doesn't have Burrow's tools yet.").size(12.0).color(pal::WARN));
-        if ui.small_button("Connect").clicked() {
+        ui.label(RichText::new("Antigravity doesn't have Burrow's tools yet.").size(12.0).color(pal::WARN()));
+        if ui.button("Connect").clicked() {
             out = Some(match crate::integrations::Client::Antigravity.add(&exe) {
                 Ok(()) => ("Antigravity can now use Burrow's tools".to_string(), true),
                 Err(e) => (format!("Antigravity: {e}"), false),
@@ -74,15 +74,15 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
     let mut show = None;
     let mut stop = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.label(RichText::new("Agent chat").strong().size(20.0).color(pal::TEXT));
-        ui.label(RichText::new("Run Claude Code or Codex in a tab right here. It gets Burrow's tools, so it can work on your servers while you watch every step.").color(pal::MUTED));
+        ui.label(RichText::new("Agent chat").strong().size(20.0).color(pal::TEXT()));
+        ui.label(RichText::new("Run Claude Code or Codex in a tab right here. It gets Burrow's tools, so it can work on your servers while you watch every step.").color(pal::MUTED()));
         ui.add_space(10.0);
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 kit::heading(ui, "Start an agent");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("\u{E036}  Look again").on_hover_text("Check which agents are installed").clicked() {
+                    if ui.button("\u{E036}  Look again").on_hover_text("Check which agents are installed").clicked() {
                         refresh(&mut app.pages.agent_chat);
                     }
                 });
@@ -94,15 +94,15 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                 for kind in KINDS {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(190.0, 58.0), Sense::click());
                     let selected = chat.kind == kind;
-                    ui.painter().rect_filled(rect, 8.0, if selected { pal::CARD_HOVER } else if resp.hovered() { pal::CARD } else { pal::PANEL2 });
+                    ui.painter().rect_filled(rect, 8.0, if selected { pal::CARD_HOVER() } else if resp.hovered() { pal::CARD() } else { pal::PANEL2() });
                     if selected {
-                        ui.painter().rect_stroke(rect, 8.0, (1.5, pal::ACCENT), egui::StrokeKind::Inside);
+                        ui.painter().rect_stroke(rect, 8.0, (1.5, pal::ACCENT()), egui::StrokeKind::Inside);
                     }
-                    ui.painter().text(rect.left_top() + Vec2::new(12.0, 10.0), egui::Align2::LEFT_TOP, kind.label(), egui::FontId::proportional(14.5), pal::TEXT);
+                    ui.painter().text(rect.left_top() + Vec2::new(12.0, 10.0), egui::Align2::LEFT_TOP, kind.label(), egui::FontId::proportional(14.5), pal::TEXT());
                     let (status, color) = match installed(&app.pages.agent_chat, kind) {
-                        Some(true) => ("\u{E182} Installed", pal::OK),
-                        Some(false) => ("Not installed", pal::MUTED),
-                        None => ("Any program you like", pal::MUTED),
+                        Some(true) => ("\u{E182} Installed", pal::OK()),
+                        Some(false) => ("Not installed", pal::MUTED()),
+                        None => ("Any program you like", pal::MUTED()),
                     };
                     ui.painter().text(rect.left_bottom() + Vec2::new(12.0, -10.0), egui::Align2::LEFT_BOTTOM, status, egui::FontId::proportional(12.0), color);
                     if resp.clicked() && !selected {
@@ -113,20 +113,20 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
             });
             ui.add_space(8.0);
             if installed(&app.pages.agent_chat, chat.kind) == Some(false) {
-                ui.label(RichText::new(format!("Install it first, for example with:  {}", install_hint(chat.kind))).monospace().size(12.0).color(pal::WARN));
+                ui.label(RichText::new(format!("Install it first, for example with:  {}", install_hint(chat.kind))).monospace().size(12.0).color(pal::WARN()));
                 ui.add_space(4.0);
             }
             note = antigravity_connect(ui, chat.kind, installed(&app.pages.agent_chat, chat.kind) == Some(true));
             egui::Grid::new("agent-start").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 if chat.kind == AgentKind::Custom {
                     ui.label("Command");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut chat.custom_command).hint_text("e.g. aider --model sonnet").desired_width(420.0)).changed();
+                    changed |= ui.add(kit::field(&mut chat.custom_command).hint_text("e.g. aider --model sonnet").desired_width(420.0)).changed();
                     ui.end_row();
                 }
                 ui.label("Folder");
                 ui.horizontal(|ui| {
                     let home = dirs::home_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                    changed |= ui.add(egui::TextEdit::singleline(&mut chat.folder).hint_text(home).desired_width(330.0)).changed();
+                    changed |= ui.add(kit::field(&mut chat.folder).hint_text(home).desired_width(330.0)).changed();
                     if ui.button("\u{E24A}  Browse…").clicked() {
                         if let Some(p) = rfd::FileDialog::new().pick_folder() {
                             chat.folder = p.to_string_lossy().to_string();
@@ -168,12 +168,12 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                     model::ConfirmLevel::Risky => "Burrow asks you before risky agent actions",
                     model::ConfirmLevel::Changes => "Burrow asks you before every change",
                 };
-                ui.label(RichText::new(asks).size(12.0).color(pal::MUTED));
+                ui.label(RichText::new(asks).size(12.0).color(pal::MUTED()));
                 if ui.link(RichText::new("Change permissions").size(12.0)).clicked() {
                     app.page = Page::Agents;
                 }
             });
-            ui.label(RichText::new("Burrow's tools are added to this session automatically. Drop files on the agent's tab to paste their paths.").size(12.0).color(pal::MUTED));
+            ui.label(RichText::new("Burrow's tools are added to this session automatically. Drop files on the agent's tab to paste their paths.").size(12.0).color(pal::MUTED()));
         });
         ui.add_space(10.0);
         let running: Vec<Arc<TermSession>> = app.shared.sessions.lock().unwrap().iter().filter(|s| s.local.is_some()).cloned().collect();
@@ -185,18 +185,18 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                     let spec = s.local.clone().unwrap();
                     ui.horizontal(|ui| {
                         let (text, color) = match s.state() {
-                            SessState::Connecting => ("starting".to_string(), pal::ACCENT),
-                            SessState::Connected => ("running".to_string(), pal::OK),
-                            SessState::Closed(w) => (w, pal::MUTED),
+                            SessState::Connecting => ("starting".to_string(), pal::ACCENT()),
+                            SessState::Connected => ("running".to_string(), pal::OK()),
+                            SessState::Closed(w) => (w, pal::MUTED()),
                         };
-                        ui.label(RichText::new(spec.title()).strong().color(pal::TEXT));
-                        ui.label(RichText::new(spec.cwd.display().to_string()).size(12.0).color(pal::MUTED));
+                        ui.label(RichText::new(spec.title()).strong().color(pal::TEXT()));
+                        ui.label(RichText::new(spec.cwd.display().to_string()).size(12.0).color(pal::MUTED()));
                         ui.label(RichText::new(text).size(12.0).color(color));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if s.state() == SessState::Connected && ui.small_button("Stop").clicked() {
+                            if s.state() == SessState::Connected && ui.button("Stop").clicked() {
                                 stop = Some(s.clone());
                             }
-                            if ui.small_button("Show").clicked() {
+                            if ui.button("Show").clicked() {
                                 show = Some(s.id);
                             }
                         });
@@ -286,18 +286,18 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
     let agent = app.side_agents.get(&s.id).and_then(|id| app.shared.session(*id));
     let host = app.vault.host_by_id(&s.host.id).cloned();
     let Some(agent) = agent else {
-        ui.label(RichText::new(format!("Agent for {}", s.host.display_name())).strong().size(15.0).color(pal::TEXT));
-        ui.label(RichText::new("Claude Code or Codex beside this terminal. It sees what your terminal shows and can run commands in it, so you can just say \"fix this error\".").size(12.0).color(pal::MUTED));
+        ui.label(RichText::new(format!("Agent for {}", s.host.display_name())).strong().size(15.0).color(pal::TEXT()));
+        ui.label(RichText::new("Claude Code or Codex beside this terminal. It sees what your terminal shows and can run commands in it, so you can just say \"fix this error\".").size(12.0).color(pal::MUTED()));
         ui.add_space(8.0);
         match &host {
             None => {
-                ui.label(RichText::new("Save this server as a host first; agents only work on saved hosts.").size(12.0).color(pal::WARN));
+                ui.label(RichText::new("Save this server as a host first; agents only work on saved hosts.").size(12.0).color(pal::WARN()));
             }
             Some(h) if !h.agent_access => {
-                ui.label(RichText::new("Agents are blocked on this host. Allow them on the AI Agents page.").size(12.0).color(pal::WARN));
+                ui.label(RichText::new("Agents are blocked on this host. Allow them on the AI Agents page.").size(12.0).color(pal::WARN()));
             }
             Some(h) if h.agent_read_only => {
-                ui.label(RichText::new("This host is read only for agents: it can look, but not run commands.").size(12.0).color(pal::WARN));
+                ui.label(RichText::new("This host is read only for agents: it can look, but not run commands.").size(12.0).color(pal::WARN()));
             }
             _ => {}
         }
@@ -315,7 +315,7 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         let ready = installed(&app.pages.agent_chat, kind).unwrap_or(!app.vault.settings.agent_chat.custom_command.trim().is_empty());
         ui.add_space(6.0);
         if !ready {
-            ui.label(RichText::new(format!("{} is not installed: {}", kind.label(), install_hint(kind))).monospace().size(11.5).color(pal::WARN));
+            ui.label(RichText::new(format!("{} is not installed: {}", kind.label(), install_hint(kind))).monospace().size(11.5).color(pal::WARN()));
         }
         if let Some((msg, ok)) = antigravity_connect(ui, kind, ready) {
             app.toast(msg, ok);
@@ -330,11 +330,11 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
     let mut restart = false;
     let mut close = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(spec.title()).strong().color(pal::TEXT));
+        ui.label(RichText::new(spec.title()).strong().color(pal::TEXT()));
         let (text, color) = match &state {
-            SessState::Connecting => ("starting", pal::ACCENT),
-            SessState::Connected => ("running", pal::OK),
-            SessState::Closed(_) => ("stopped", pal::MUTED),
+            SessState::Connecting => ("starting", pal::ACCENT()),
+            SessState::Connected => ("running", pal::OK()),
+            SessState::Closed(_) => ("stopped", pal::MUTED()),
         };
         ui.label(RichText::new(text).size(11.5).color(color));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -345,7 +345,7 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
                 if ui.small_button("\u{E036}").on_hover_text("Start it again").clicked() {
                     restart = true;
                 }
-            } else if ui.small_button("Stop").clicked() {
+            } else if ui.button("Stop").clicked() {
                 let _ = agent.tx.send(TermCmd::Close);
             }
         });
@@ -362,11 +362,11 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
     }
     let theme = app.themes[app.vault.settings.term_theme.min(app.themes.len() - 1)].clone();
     let font = (app.vault.settings.font_size - 1.0).max(10.0);
-    let (copy_on_select, confirm_paste) = (app.vault.settings.copy_on_select, app.vault.settings.confirm_paste);
+    let opts = crate::term::TermOpts::from_settings(&app.vault.settings);
     let rect = ui.available_rect_before_wrap();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     let view = app.side_views.entry(agent.id).or_default();
-    let out = crate::term::show(&mut child, &agent, view, &theme, font, copy_on_select, confirm_paste);
+    let out = crate::term::show(&mut child, &agent, view, &theme, font, opts);
     ui.allocate_rect(rect, Sense::hover());
     if let Some(t) = out.copied {
         ui.ctx().copy_text(t);
@@ -382,8 +382,8 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
 
 pub fn agent_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
     let Some(spec) = s.local.clone() else { return };
-    ui.label(RichText::new(spec.title()).strong().size(15.0).color(pal::TEXT));
-    ui.label(RichText::new(spec.cwd.display().to_string()).size(12.0).color(pal::MUTED));
+    ui.label(RichText::new(spec.title()).strong().size(15.0).color(pal::TEXT()));
+    ui.label(RichText::new(spec.cwd.display().to_string()).size(12.0).color(pal::MUTED()));
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if s.state() == SessState::Connected && ui.button("Stop").clicked() {
@@ -396,8 +396,8 @@ pub fn agent_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
     });
     ui.add_space(8.0);
     ui.separator();
-    ui.label(RichText::new("What it does on your servers").strong().color(pal::TEXT));
-    ui.label(RichText::new("Every Burrow tool the agent calls, newest first.").size(11.5).color(pal::MUTED));
+    ui.label(RichText::new("What it does on your servers").strong().color(pal::TEXT()));
+    ui.label(RichText::new("Every Burrow tool the agent calls, newest first.").size(11.5).color(pal::MUTED()));
     ui.add_space(4.0);
     let stale = app.pages.agent_log_at.map(|t| t.elapsed() > Duration::from_millis(1200)).unwrap_or(true);
     if stale {
@@ -410,17 +410,17 @@ pub fn agent_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         for e in app.pages.agent_log.iter().filter(|e| e.at >= *since) {
             any = true;
             ui.horizontal(|ui| {
-                ui.label(RichText::new(if e.ok { "\u{E182}" } else { "\u{E4F6}" }).color(if e.ok { pal::OK } else { pal::DANGER }));
-                ui.label(RichText::new(e.at.get(11..19).unwrap_or(&e.at)).size(11.0).color(pal::MUTED));
-                ui.label(RichText::new(&e.tool).monospace().size(11.5).color(pal::ACCENT));
+                ui.label(RichText::new(if e.ok { "\u{E182}" } else { "\u{E4F6}" }).color(if e.ok { pal::OK() } else { pal::DANGER() }));
+                ui.label(RichText::new(e.at.get(11..19).unwrap_or(&e.at)).size(11.0).color(pal::MUTED()));
+                ui.label(RichText::new(&e.tool).monospace().size(11.5).color(pal::ACCENT()));
             });
             if e.summary != e.tool {
-                ui.add(egui::Label::new(RichText::new(&e.summary).size(11.5).color(pal::TEXT)).wrap());
+                ui.add(egui::Label::new(RichText::new(&e.summary).size(11.5).color(pal::TEXT())).wrap());
             }
             ui.add_space(3.0);
         }
         if !any {
-            ui.label(RichText::new("Nothing yet. Ask it to do something on a server.").size(12.0).color(pal::MUTED));
+            ui.label(RichText::new("Nothing yet. Ask it to do something on a server.").size(12.0).color(pal::MUTED()));
         }
     });
     ui.ctx().request_repaint_after(Duration::from_millis(1200));

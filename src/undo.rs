@@ -1,0 +1,758 @@
+use crate::model::{self, Host, Vault};
+use crate::ssh::{self, SshHandle};
+use anyhow::{anyhow, bail, Result};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub const SNAPSHOT_LIMIT_KB: u64 = 512_000;
+pub const FILE_LIMIT: u64 = 2_000_000;
+pub const KEEP_DAYS: i64 = 14;
+pub const CONFLICT: &str = "Changed since: ";
+const REMOTE_DIR: &str = "$HOME/.cache/burrow-undo";
+const SECTIONS: [&str; 6] = ["hosts", "keys", "snippets", "forwards", "known_hosts", "apps"];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub id: String,
+    pub client: String,
+    pub started: String,
+    pub changes: Vec<Change>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Change {
+    pub id: String,
+    pub at: String,
+    pub tool: String,
+    pub summary: String,
+    pub host_id: String,
+    pub host: String,
+    pub ok: bool,
+    pub steps: Vec<Step>,
+    pub vault: Vec<VaultItem>,
+    pub reason: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Step {
+    Snapshot { path: String, existed: bool, archive: String },
+    File { path: String, old: Option<String>, new: String, mode: Option<u32> },
+    Move { from: String, to: String },
+    Mode { path: String, mode: String },
+    Modes { path: String, list: String },
+    RemoveEmptyDirs { path: String },
+    RemoveNew { dir: String, before: Vec<String> },
+    AuthorizedKey { key: String },
+    Release { app_id: String, release: String },
+    Env { app_id: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultItem {
+    pub section: String,
+    pub id: String,
+    pub label: String,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Status {
+    pub undone: bool,
+    pub error: String,
+    pub at: String,
+}
+
+impl Change {
+    pub fn undoable(&self) -> bool {
+        !self.steps.is_empty() || !self.vault.is_empty()
+    }
+
+    pub fn file_diff(&self) -> Option<(&str, Option<&str>, &str)> {
+        self.steps.iter().find_map(|s| match s {
+            Step::File { path, old, new, .. } => Some((path.as_str(), old.as_deref(), new.as_str())),
+            _ => None,
+        })
+    }
+
+    pub fn remote_files(&self) -> Vec<String> {
+        self.steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Snapshot { archive, existed: true, .. } => Some(archive.clone()),
+                Step::Modes { list, .. } => Some(list.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts = vec![];
+        for s in &self.steps {
+            parts.push(match s {
+                Step::Snapshot { path, existed: true, .. } => format!("Put back {path} as it was"),
+                Step::Snapshot { path, existed: false, .. } => format!("Delete {path} (it didn't exist before)"),
+                Step::File { path, old: Some(_), .. } => format!("Put back the old content of {path}"),
+                Step::File { path, old: None, .. } => format!("Delete {path} (it didn't exist before)"),
+                Step::Move { from, to } => format!("Move {to} back to {from}"),
+                Step::Mode { path, mode } => format!("Set permissions of {path} back to {mode}"),
+                Step::Modes { path, .. } => format!("Set permissions inside {path} back"),
+                Step::RemoveEmptyDirs { path } => format!("Remove the empty folders created at {path}"),
+                Step::RemoveNew { dir, .. } => format!("Remove what was unpacked into {dir}"),
+                Step::AuthorizedKey { .. } => "Remove the key from authorized_keys".to_string(),
+                Step::Release { release, .. } => format!("Switch the app back to release {release}"),
+                Step::Env { .. } => "Restore the app's environment variables and restart it".to_string(),
+            });
+        }
+        for v in &self.vault {
+            let what = section_noun(&v.section);
+            parts.push(match (&v.before, &v.after) {
+                (None, Some(_)) => format!("Remove {what} {}", v.label),
+                (Some(_), None) => format!("Bring back {what} {}", v.label),
+                _ => format!("Restore {what} {}", v.label),
+            });
+        }
+        parts.join("\n")
+    }
+}
+
+fn section_noun(s: &str) -> &'static str {
+    match s {
+        "hosts" => "host",
+        "keys" => "key",
+        "snippets" => "snippet",
+        "forwards" => "tunnel",
+        "known_hosts" => "server identity",
+        _ => "app",
+    }
+}
+
+fn dir() -> PathBuf {
+    let d = model::data_dir().join("changes");
+    let _ = std::fs::create_dir_all(&d);
+    crate::secure::restrict_dir(&d);
+    d
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn session_path(id: &str) -> PathBuf {
+    dir().join(format!("{id}.json"))
+}
+
+fn status_path(id: &str) -> PathBuf {
+    dir().join(format!("{id}.state.json"))
+}
+
+fn blob_dir(id: &str) -> PathBuf {
+    dir().join(id)
+}
+
+pub fn new_session_id() -> String {
+    format!("{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), &uuid::Uuid::new_v4().simple().to_string()[..6])
+}
+
+pub fn save_session(s: &Session) -> Result<()> {
+    if !safe_id(&s.id) {
+        bail!("bad session id");
+    }
+    let sealed = crate::secure::seal(&serde_json::to_string(s)?)?;
+    let p = session_path(&s.id);
+    let tmp = p.with_extension("json.tmp");
+    crate::secure::write_private(&tmp, sealed.as_bytes())?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+pub fn load_session(id: &str) -> Option<Session> {
+    if !safe_id(id) {
+        return None;
+    }
+    let text = std::fs::read_to_string(session_path(id)).ok()?;
+    serde_json::from_str(&crate::secure::open(&text).ok()?).ok()
+}
+
+pub fn list_sessions() -> Vec<Session> {
+    let mut out: Vec<Session> = std::fs::read_dir(dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let id = name.strip_suffix(".json")?;
+            if id.ends_with(".state") {
+                return None;
+            }
+            load_session(id)
+        })
+        .collect();
+    out.sort_by(|a, b| b.started.cmp(&a.started));
+    out
+}
+
+pub fn save_blob(session: &str, data: &[u8]) -> Result<String> {
+    let d = blob_dir(session);
+    std::fs::create_dir_all(&d)?;
+    crate::secure::restrict_dir(&d);
+    let name = model::new_id();
+    let sealed = crate::secure::seal(&base64::engine::general_purpose::STANDARD.encode(data))?;
+    crate::secure::write_private(&d.join(&name), sealed.as_bytes())?;
+    Ok(name)
+}
+
+pub fn load_blob(session: &str, name: &str) -> Result<Vec<u8>> {
+    if !safe_id(session) || !safe_id(name) {
+        bail!("bad backup name");
+    }
+    let text = std::fs::read_to_string(blob_dir(session).join(name)).map_err(|_| anyhow!("The saved copy is missing"))?;
+    Ok(base64::engine::general_purpose::STANDARD.decode(crate::secure::open(&text)?.trim())?)
+}
+
+pub fn load_status(id: &str) -> HashMap<String, Status> {
+    std::fs::read_to_string(status_path(id)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn set_status(session: &str, change: &str, status: Status) {
+    let mut all = load_status(session);
+    all.insert(change.to_string(), status);
+    if let Ok(t) = serde_json::to_string_pretty(&all) {
+        let _ = crate::secure::write_private(&status_path(session), t.as_bytes());
+    }
+}
+
+pub fn forget_local(id: &str) {
+    if !safe_id(id) {
+        return;
+    }
+    let _ = std::fs::remove_file(session_path(id));
+    let _ = std::fs::remove_file(status_path(id));
+    let _ = std::fs::remove_dir_all(blob_dir(id));
+}
+
+pub fn expired(s: &Session) -> bool {
+    chrono::NaiveDateTime::parse_from_str(&s.started, "%Y-%m-%d %H:%M:%S")
+        .map(|t| (chrono::Local::now().naive_local() - t).num_days() >= KEEP_DAYS)
+        .unwrap_or(false)
+}
+
+pub struct Recorder {
+    pub session: Session,
+}
+
+impl Recorder {
+    pub fn new() -> Recorder {
+        Recorder { session: Session { id: new_session_id(), client: "AI agent".into(), started: model::now(), changes: vec![] } }
+    }
+
+    pub fn push(&mut self, c: Change) {
+        self.session.changes.push(c);
+        let _ = save_session(&self.session);
+    }
+}
+
+fn item_key(section: &str, v: &Value) -> String {
+    if section == "known_hosts" {
+        format!("{}:{}", v["host"].as_str().unwrap_or("").to_lowercase(), v["port"].as_u64().unwrap_or(22))
+    } else {
+        v["id"].as_str().unwrap_or("").to_string()
+    }
+}
+
+fn item_label(section: &str, v: &Value) -> String {
+    match section {
+        "hosts" => v["label"].as_str().filter(|s| !s.is_empty()).or(v["address"].as_str()).unwrap_or("").to_string(),
+        "known_hosts" => format!("{}:{}", v["host"].as_str().unwrap_or(""), v["port"].as_u64().unwrap_or(22)),
+        _ => v["name"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+fn comparable(section: &str, v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        let volatile: &[&str] = match section {
+            "hosts" => &["last_connected", "connect_count"],
+            "known_hosts" => &["added"],
+            _ => &[],
+        };
+        for k in volatile {
+            o.remove(*k);
+        }
+    }
+    v
+}
+
+fn items(v: &Value, section: &str) -> Vec<(String, Value)> {
+    v[section].as_array().map(|a| a.iter().map(|x| (item_key(section, x), x.clone())).collect()).unwrap_or_default()
+}
+
+pub fn vault_diff(before: &Vault, after: &Vault) -> Vec<VaultItem> {
+    let (Ok(b), Ok(a)) = (serde_json::to_value(before), serde_json::to_value(after)) else { return vec![] };
+    let mut out = vec![];
+    for section in SECTIONS {
+        let bi = items(&b, section);
+        let ai = items(&a, section);
+        let mut keys: Vec<String> = bi.iter().map(|x| x.0.clone()).collect();
+        for (k, _) in &ai {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        for k in keys {
+            let bv = bi.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+            let av = ai.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+            let same = match (&bv, &av) {
+                (Some(x), Some(y)) => comparable(section, x) == comparable(section, y),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                let label = item_label(section, av.as_ref().or(bv.as_ref()).unwrap_or(&Value::Null));
+                out.push(VaultItem { section: section.into(), id: k, label, before: bv, after: av });
+            }
+        }
+    }
+    out
+}
+
+pub fn vault_undo(v: &mut Vault, list: &[VaultItem], force: bool) -> Result<()> {
+    let mut j = serde_json::to_value(&*v)?;
+    for item in list.iter().rev() {
+        let arr = j[item.section.as_str()].as_array_mut().ok_or_else(|| anyhow!("unknown part of the vault: {}", item.section))?;
+        let pos = arr.iter().position(|x| item_key(&item.section, x) == item.id);
+        if !force && item.section != "apps" {
+            let now = pos.map(|p| comparable(&item.section, &arr[p]));
+            let expected = item.after.as_ref().map(|a| comparable(&item.section, a));
+            if now != expected {
+                bail!("{CONFLICT}{} {} was changed again after the agent", section_noun(&item.section), item.label);
+            }
+        }
+        match (pos, &item.before) {
+            (Some(p), Some(b)) => arr[p] = b.clone(),
+            (Some(p), None) => {
+                arr.remove(p);
+            }
+            (None, Some(b)) => arr.push(b.clone()),
+            (None, None) => {}
+        }
+    }
+    let broken = v.broken;
+    *v = serde_json::from_value(j)?;
+    v.broken = broken;
+    Ok(())
+}
+
+pub fn safe_target(p: &str) -> bool {
+    let t = p.trim().trim_end_matches('/');
+    !matches!(t, "" | "/" | "~" | "." | ".." | "$HOME" | "/root" | "/home" | "/etc" | "/usr" | "/var" | "/bin" | "/sbin" | "/lib" | "/boot" | "/opt" | "/srv") && !t.contains('\0')
+}
+
+fn q(s: &str) -> String {
+    ssh::shell_quote(s)
+}
+
+pub fn archive_name(change: &str, n: usize) -> String {
+    format!("{change}-{n}.tgz")
+}
+
+pub enum Snap {
+    Saved(Step),
+    Missing(Step),
+    Skipped(String),
+}
+
+pub async fn snapshot(h: &SshHandle, path: &str, change: &str, n: usize) -> Snap {
+    if !safe_target(path) {
+        return Snap::Skipped(format!("{path} is too big a folder to back up"));
+    }
+    let archive = archive_name(change, n);
+    let cmd = format!(
+        "p={p}; a=\"{REMOTE_DIR}/{archive}\"; mkdir -p \"{REMOTE_DIR}\" && chmod 700 \"{REMOTE_DIR}\" || exit 3; \
+         if [ -e \"$p\" ] || [ -L \"$p\" ]; then \
+           s=$(du -sk -- \"$p\" 2>/dev/null | cut -f1); \
+           if [ -n \"$s\" ] && [ \"$s\" -gt {SNAPSHOT_LIMIT_KB} ]; then echo \"BIG $s\"; exit 0; fi; \
+           d=$(dirname -- \"$p\"); b=$(basename -- \"$p\"); \
+           if tar -czf \"$a\" -C \"$d\" -- \"$b\" 2>/tmp/burrow-undo-$$.err; then echo SAVED; else echo \"FAIL $(head -c 300 /tmp/burrow-undo-$$.err)\"; rm -f \"$a\"; fi; rm -f /tmp/burrow-undo-$$.err; \
+         else echo MISSING; fi",
+        p = q(path)
+    );
+    match ssh::exec(h, &cmd, Duration::from_secs(300), None).await {
+        Ok(r) => {
+            let out = r.stdout.trim().to_string();
+            if out == "SAVED" {
+                Snap::Saved(Step::Snapshot { path: path.into(), existed: true, archive })
+            } else if out == "MISSING" {
+                Snap::Missing(Step::Snapshot { path: path.into(), existed: false, archive })
+            } else if let Some(kb) = out.strip_prefix("BIG ") {
+                let mb = kb.trim().parse::<u64>().unwrap_or(0) / 1024;
+                Snap::Skipped(format!("{path} is {mb} MB, too big to keep a copy"))
+            } else if let Some(e) = out.strip_prefix("FAIL") {
+                Snap::Skipped(format!("Could not back up {path}: {}", e.trim()))
+            } else {
+                Snap::Skipped(format!("Could not back up {path}: {}", if r.stderr.trim().is_empty() { "tar is missing on the server" } else { r.stderr.trim() }))
+            }
+        }
+        Err(e) => Snap::Skipped(format!("Could not back up {path}: {e}")),
+    }
+}
+
+async fn sh(h: &SshHandle, cmd: &str) -> Result<String> {
+    let r = ssh::exec(h, cmd, Duration::from_secs(600), None).await?;
+    if r.exit_code != Some(0) {
+        let msg = if r.stderr.trim().is_empty() { r.stdout.trim() } else { r.stderr.trim() };
+        bail!("{}", if msg.is_empty() { "the command failed on the server" } else { msg });
+    }
+    Ok(r.stdout)
+}
+
+pub async fn first_missing_dir(h: &SshHandle, path: &str) -> Option<String> {
+    let cmd = format!("c={}; m=; while [ -n \"$c\" ] && [ \"$c\" != / ] && [ \"$c\" != . ] && [ ! -e \"$c\" ]; do m=$c; c=$(dirname -- \"$c\"); done; printf '%s' \"$m\"", q(path.trim_end_matches('/')));
+    let out = sh(h, &cmd).await.ok()?;
+    (!out.is_empty()).then_some(out)
+}
+
+pub async fn save_modes(h: &SshHandle, path: &str, change: &str) -> Result<Step> {
+    let list = format!("{change}.modes");
+    sh(h, &format!("mkdir -p \"{REMOTE_DIR}\" && chmod 700 \"{REMOTE_DIR}\" && find {} -printf '%m %p\\n' > \"{REMOTE_DIR}/{list}\"", ssh::operand(path))).await?;
+    Ok(Step::Modes { path: path.into(), list })
+}
+
+pub async fn current_mode(h: &SshHandle, path: &str) -> Result<Step> {
+    let mode = sh(h, &format!("stat -c %a -- {}", q(path))).await?.trim().to_string();
+    if mode.is_empty() || !mode.chars().all(|c| c.is_ascii_digit()) {
+        bail!("could not read the permissions of {path}");
+    }
+    Ok(Step::Mode { path: path.into(), mode })
+}
+
+pub async fn key_present(h: &SshHandle, key: &str) -> bool {
+    sh(h, &format!("grep -qxF {} ~/.ssh/authorized_keys", q(key.trim()))).await.is_ok()
+}
+
+pub struct Undoer<'a> {
+    pub session: &'a str,
+    pub host: Option<Host>,
+    pub vault: Vault,
+    pub force: bool,
+    conn: Option<std::sync::Arc<ssh::SftpConn>>,
+}
+
+impl<'a> Undoer<'a> {
+    pub fn new(session: &'a str, host: Option<Host>, vault: Vault, force: bool) -> Undoer<'a> {
+        Undoer { session, host, vault, force, conn: None }
+    }
+
+    async fn conn(&mut self) -> Result<std::sync::Arc<ssh::SftpConn>> {
+        if let Some(c) = &self.conn {
+            return Ok(c.clone());
+        }
+        let host = self.host.clone().ok_or_else(|| anyhow!("The server for this change is no longer saved in Burrow"))?;
+        let (c, _) = ssh::open_sftp(&host, &self.vault).await?;
+        let c = std::sync::Arc::new(c);
+        self.conn = Some(c.clone());
+        Ok(c)
+    }
+
+    pub async fn step(&mut self, s: &Step) -> Result<()> {
+        match s {
+            Step::Snapshot { path, existed, archive } => {
+                if !safe_target(path) {
+                    bail!("Refusing to touch {path}");
+                }
+                let c = self.conn().await?;
+                let cmd = format!(
+                    "p={p}; a=\"{REMOTE_DIR}/{archive}\"; d=$(dirname -- \"$p\"); \
+                     if [ {e} = 1 ] && [ ! -f \"$a\" ]; then echo 'The backup copy is no longer on the server' >&2; exit 1; fi; \
+                     rm -rf -- \"$p\" || exit 1; \
+                     if [ {e} = 1 ]; then mkdir -p -- \"$d\" && tar -xzf \"$a\" -C \"$d\" && rm -f -- \"$a\"; fi",
+                    p = q(path),
+                    e = if *existed { 1 } else { 0 }
+                );
+                sh(&c.handle, &cmd).await?;
+            }
+            Step::File { path, old, new, mode } => {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let c = self.conn().await?;
+                if !self.force {
+                    let expected = load_blob(self.session, new)?;
+                    let now = match c.sftp.open(path.clone()).await {
+                        Ok(f) => {
+                            let mut data = vec![];
+                            let mut f = f.take(FILE_LIMIT * 4);
+                            f.read_to_end(&mut data).await?;
+                            Some(data)
+                        }
+                        Err(_) => None,
+                    };
+                    if now.as_deref() != Some(expected.as_slice()) {
+                        bail!("{CONFLICT}{path} was changed again after the agent wrote it");
+                    }
+                }
+                match old {
+                    Some(b) => {
+                        let data = load_blob(self.session, b)?;
+                        let mut f = c.sftp.create(path.clone()).await.map_err(|e| anyhow!("Cannot write {path}: {e}"))?;
+                        f.write_all(&data).await?;
+                        f.shutdown().await?;
+                        if let Some(m) = mode {
+                            let _ = sh(&c.handle, &format!("chmod {:o} -- {}", m & 0o7777, q(path))).await;
+                        }
+                    }
+                    None => {
+                        if c.sftp.try_exists(path.clone()).await.unwrap_or(false) {
+                            c.sftp.remove_file(path.clone()).await.map_err(|e| anyhow!("Cannot delete {path}: {e}"))?;
+                        }
+                    }
+                }
+            }
+            Step::Move { from, to } => {
+                let c = self.conn().await?;
+                sh(&c.handle, &format!("if [ -e {f} ]; then echo 'Something is already at {fd}' >&2; exit 1; fi; mkdir -p -- \"$(dirname -- {f})\" && mv -- {t} {f}", f = q(from), t = q(to), fd = from.replace('\'', ""))).await?;
+            }
+            Step::Mode { path, mode } => {
+                let c = self.conn().await?;
+                sh(&c.handle, &format!("chmod {mode} -- {}", q(path))).await?;
+            }
+            Step::Modes { list, .. } => {
+                let c = self.conn().await?;
+                sh(&c.handle, &format!("f=\"{REMOTE_DIR}/{list}\"; [ -f \"$f\" ] || {{ echo 'The saved permissions are no longer on the server' >&2; exit 1; }}; while IFS= read -r l; do chmod \"${{l%% *}}\" -- \"${{l#* }}\" 2>/dev/null; done < \"$f\"; rm -f -- \"$f\"")).await?;
+            }
+            Step::RemoveEmptyDirs { path } => {
+                if !safe_target(path) {
+                    bail!("Refusing to touch {path}");
+                }
+                let c = self.conn().await?;
+                let out = sh(&c.handle, &format!("p={p}; [ -d \"$p\" ] && find {o} -depth -type d -empty -delete; [ -e \"$p\" ] && echo KEPT; true", p = q(path), o = ssh::operand(path))).await?;
+                if out.contains("KEPT") {
+                    bail!("{path} is not empty any more, so it was kept");
+                }
+            }
+            Step::RemoveNew { dir, before } => {
+                let c = self.conn().await?;
+                for e in ssh::list_dir(&c.sftp, dir).await? {
+                    if !before.contains(&e.name) {
+                        ssh::remove_recursive(&c.sftp, &ssh::join_remote(dir, &e.name)).await?;
+                    }
+                }
+            }
+            Step::AuthorizedKey { key } => {
+                let c = self.conn().await?;
+                sh(&c.handle, &format!("f=~/.ssh/authorized_keys; [ -f \"$f\" ] || exit 0; grep -vxF {k} \"$f\" > \"$f.burrow-tmp\"; cat \"$f.burrow-tmp\" > \"$f\"; rm -f \"$f.burrow-tmp\"", k = q(key.trim()))).await?;
+            }
+            Step::Release { app_id, release } => {
+                let app = self.vault.apps.iter().find(|a| a.id == *app_id).cloned().ok_or_else(|| anyhow!("The app is no longer saved in Burrow"))?;
+                let host = self.host.clone().ok_or_else(|| anyhow!("The server for this app is no longer saved in Burrow"))?;
+                let rt = tokio::runtime::Handle::current();
+                let (vault, rel) = (self.vault.clone(), release.clone());
+                let job = crate::deploy::spawn(&rt, &format!("Undo: roll back {}", app.name), move |job| crate::deploy::rollback(job, host, vault, app, Some(rel)));
+                while !job.is_done() {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                if let Some(Err(e)) = job.result() {
+                    bail!("{e}");
+                }
+            }
+            Step::Env { app_id } => {
+                let app = self.vault.apps.iter().find(|a| a.id == *app_id).cloned().ok_or_else(|| anyhow!("The app is no longer saved in Burrow"))?;
+                let host = self.host.clone().ok_or_else(|| anyhow!("The server for this app is no longer saved in Burrow"))?;
+                crate::deploy::apply_env(&host, &self.vault, &app).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn undo_change(session: &str, change: &Change, force: bool) -> Result<()> {
+    if !change.undoable() {
+        bail!("{}", if change.reason.is_empty() { "This change can't be undone" } else { &change.reason });
+    }
+    let mut vault = Vault::try_load()?;
+    if !change.vault.is_empty() {
+        vault_undo(&mut vault, &change.vault, force)?;
+        vault.save()?;
+    }
+    let host = vault.host_by_id(&change.host_id).cloned();
+    let mut u = Undoer::new(session, host, vault, force);
+    for s in change.steps.iter().rev() {
+        u.step(s).await?;
+    }
+    Ok(())
+}
+
+pub async fn cleanup_remote(session: &Session) {
+    let vault = Vault::load();
+    let mut by_host: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &session.changes {
+        let files = c.remote_files();
+        if !files.is_empty() {
+            by_host.entry(c.host_id.clone()).or_default().extend(files);
+        }
+    }
+    for (hid, files) in by_host {
+        let Some(host) = vault.host_by_id(&hid).cloned() else { continue };
+        let names: Vec<String> = files.iter().filter(|f| safe_id(f.trim_end_matches(".tgz").trim_end_matches(".modes"))).map(|f| q(f)).collect();
+        if names.is_empty() {
+            continue;
+        }
+        let fut = async {
+            let c = ssh::connect(&host, &vault).await?;
+            ssh::exec(&c.handle, &format!("cd \"{REMOTE_DIR}\" 2>/dev/null && rm -f -- {}", names.join(" ")), Duration::from_secs(30), None).await
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(20), fut).await;
+    }
+}
+
+pub fn forget(rt: &tokio::runtime::Handle, session: Session) {
+    forget_local(&session.id);
+    rt.spawn(async move { cleanup_remote(&session).await });
+}
+
+pub fn prune_old(rt: &tokio::runtime::Handle) {
+    for s in list_sessions().into_iter().filter(expired) {
+        forget(rt, s);
+    }
+}
+
+pub fn line_diff(old: &str, new: &str) -> Vec<(char, String)> {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    if a.len() * b.len() > 4_000_000 {
+        let mut out: Vec<(char, String)> = a.iter().map(|l| ('-', l.to_string())).collect();
+        out.extend(b.iter().map(|l| ('+', l.to_string())));
+        return out;
+    }
+    let (n, m) = (a.len(), b.len());
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] { dp[i + 1][j + 1] + 1 } else { dp[i + 1][j].max(dp[i][j + 1]) };
+        }
+    }
+    let mut out = vec![];
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push((' ', a[i].to_string()));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(('-', a[i].to_string()));
+            i += 1;
+        } else {
+            out.push(('+', b[j].to_string()));
+            j += 1;
+        }
+    }
+    out.extend(a[i..].iter().map(|l| ('-', l.to_string())));
+    out.extend(b[j..].iter().map(|l| ('+', l.to_string())));
+    out
+}
+
+pub fn compact_diff(lines: &[(char, String)], context: usize) -> Vec<Option<(char, String)>> {
+    let keep: Vec<bool> = (0..lines.len()).map(|i| {
+        let lo = i.saturating_sub(context);
+        let hi = (i + context + 1).min(lines.len());
+        lines[lo..hi].iter().any(|(k, _)| *k != ' ')
+    }).collect();
+    let mut out = vec![];
+    let mut skipped = false;
+    for (i, l) in lines.iter().enumerate() {
+        if keep[i] {
+            out.push(Some(l.clone()));
+            skipped = false;
+        } else if !skipped {
+            out.push(None);
+            skipped = true;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Host, Snippet};
+
+    #[test]
+    fn vault_changes_round_trip() {
+        let base = Vault { hosts: vec![Host { id: "a".into(), label: "A".into(), address: "a.example".into(), ..Default::default() }], ..Default::default() };
+        let mut after = base.clone();
+        after.hosts[0].label = "renamed".into();
+        after.hosts.push(Host { id: "b".into(), label: "B".into(), address: "b.example".into(), ..Default::default() });
+        after.snippets.push(Snippet { id: "s".into(), name: "x".into(), ..Default::default() });
+        let diff = vault_diff(&base, &after);
+        assert_eq!(diff.len(), 3);
+        let mut v = after.clone();
+        vault_undo(&mut v, &diff, false).unwrap();
+        assert_eq!(v.hosts, base.hosts);
+        assert!(v.snippets.is_empty());
+    }
+
+    #[test]
+    fn vault_undo_notices_later_edits() {
+        let base = Vault { hosts: vec![Host { id: "a".into(), label: "A".into(), ..Default::default() }], ..Default::default() };
+        let mut after = base.clone();
+        after.hosts[0].label = "agent".into();
+        let diff = vault_diff(&base, &after);
+        let mut later = after.clone();
+        later.hosts[0].label = "user".into();
+        let err = vault_undo(&mut later.clone(), &diff, false).unwrap_err().to_string();
+        assert!(err.starts_with(CONFLICT));
+        vault_undo(&mut later, &diff, true).unwrap();
+        assert_eq!(later.hosts[0].label, "A");
+    }
+
+    #[test]
+    fn connecting_is_not_a_conflict() {
+        let base = Vault { hosts: vec![Host { id: "a".into(), label: "A".into(), ..Default::default() }], ..Default::default() };
+        let mut after = base.clone();
+        after.hosts[0].label = "agent".into();
+        let diff = vault_diff(&base, &after);
+        let mut later = after.clone();
+        later.hosts[0].connect_count += 1;
+        later.hosts[0].last_connected = "now".into();
+        assert!(vault_undo(&mut later, &diff, false).is_ok());
+    }
+
+    #[test]
+    fn refuses_dangerous_targets() {
+        for p in ["/", "~", "", ".", "/etc/", "$HOME"] {
+            assert!(!safe_target(p), "{p}");
+        }
+        assert!(safe_target("/etc/nginx/nginx.conf"));
+        assert!(safe_target("~/site"));
+    }
+
+    #[test]
+    fn diffs_lines() {
+        let d = line_diff("a\nb\nc", "a\nx\nc");
+        assert_eq!(d, vec![(' ', "a".into()), ('-', "b".into()), ('+', "x".into()), (' ', "c".into())]);
+        let c = compact_diff(&line_diff("1\n2\n3\n4\n5\n6\n7\n8", "1\n2\n3\n4\n5\n6\n7\nX"), 1);
+        assert_eq!(c.first(), Some(&None));
+    }
+
+    #[test]
+    fn sessions_and_blobs_persist() {
+        let mut r = Recorder::new();
+        let blob = save_blob(&r.session.id, b"hello").unwrap();
+        assert_eq!(load_blob(&r.session.id, &blob).unwrap(), b"hello");
+        r.push(Change { id: "c1".into(), tool: "write_file".into(), ..Default::default() });
+        let back = load_session(&r.session.id).unwrap();
+        assert_eq!(back.changes.len(), 1);
+        set_status(&r.session.id, "c1", Status { undone: true, ..Default::default() });
+        assert!(load_status(&r.session.id)["c1"].undone);
+        forget_local(&r.session.id);
+        assert!(load_session(&r.session.id).is_none());
+    }
+}
