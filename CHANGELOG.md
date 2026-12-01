@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.5.0
+
+### Services: pm2, Docker and systemd
+- New **Services** page: what pm2, Docker and systemd run on a server, with status, CPU, memory, restarts and uptime. Failed ones come first, and processes that restart a lot are highlighted.
+- Restart, stop or start them with one click. On production servers Burrow asks before stopping or restarting.
+- Read their logs in a panel at the bottom that you can drag to any height; it follows new lines.
+- The **Running** tab next to a terminal shows pm2 processes, containers and failed services for that server, with a log preview.
+- Agents get `list_services` and `service_logs`.
+
+### Persistent terminals
+- Open a terminal that keeps running on the server in tmux: dropped connections, sleep and closing Burrow no longer stop what runs in it.
+- Reattach from the host menu > Persistent terminals, end old ones there, or make every terminal persistent in Settings.
+- The mouse wheel now scrolls programs that use the mouse, such as tmux and htop.
+
+### Server state
+- New **Server state** page: one click reads a server's services, open ports, scheduled tasks, users, packages, certificates and disks.
+- Scan again later and see exactly what changed: a new port, a removed cron job, an upgraded package, a disk filling up.
+- Agents get `server_state`, so they learn a server in one call.
+
+### Open in VS Code
+- Right-click a server file > Open in VS Code, or use the new button in the built-in editor. Every save goes straight back to the server, unless the file changed on the server since you opened it. The local copy is deleted when you stop editing.
+- Pick your editor in Settings > Files: Burrow lists the ones you have installed (VS Code, Cursor, Windsurf, Zed, Sublime Text and more).
+
+### Certificates
+- Monitor now checks the HTTPS certificates of your apps' domains and any domain you add, twice a day. It warns you 14 days before one expires, and right away if one is not trusted or was issued for another name.
+
+### Move to another computer
+- Export everything Burrow knows into one `.burrow` file: hosts and passwords, keys, snippets, tunnels, apps, settings, connection history, server scans, agent changes and the agent log. Pick what goes in.
+- The file is compressed and locked with a password. Double-click it on the other computer (or use Import) to see what's inside, then add it to what's there or replace it.
+- Backups made by older versions still import. If a file's settings would give agents more power or change the editor Burrow starts, the preview warns you first.
+
+### Also
+- Snippets run on many servers group identical output and show how the odd ones differ. Agents get the same grouping from `run_command_on_many`.
+- Burrow is now released under the MIT License.
+
 ## 0.4.2
 
 ### Fixes
