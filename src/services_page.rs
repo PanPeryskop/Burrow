@@ -1,6 +1,7 @@
 use crate::app::{App, Page};
-use crate::model::Host;
-use crate::services::{human_bytes, Hub, Kind, Service};
+use crate::model::{ForwardKind, Host, PortForward};
+use crate::services::{human_bytes, Hub, Kind, Listen, Service};
+use crate::shared::Shared;
 use crate::ui::{self as kit, pal};
 use egui::{Color32, RichText, Sense, Vec2};
 use egui_phosphor::regular as icon;
@@ -16,11 +17,140 @@ pub struct ServicesState {
     pub logs_at: Option<Instant>,
     pub confirm: Option<(Host, Kind, String, &'static str)>,
     pub side_open: Option<(Kind, String)>,
+    pub forward: Option<ForwardDraft>,
+    pub pending: Option<Pending>,
 }
 
 impl Default for ServicesState {
     fn default() -> Self {
-        ServicesState { hub: Hub::default(), host: String::new(), kind: Kind::Pm2, filter: String::new(), show_stopped: false, follow: true, logs_at: None, confirm: None, side_open: None }
+        ServicesState { hub: Hub::default(), host: String::new(), kind: Kind::Pm2, filter: String::new(), show_stopped: false, follow: true, logs_at: None, confirm: None, side_open: None, forward: None, pending: None }
+    }
+}
+
+#[derive(Clone)]
+pub struct ForwardDraft {
+    pub host: Host,
+    pub kind: Kind,
+    pub name: String,
+    pub ports: Vec<Listen>,
+    pub remote: u16,
+    pub local: u16,
+    pub auto: bool,
+    pub open: bool,
+    pub existing: Option<String>,
+    pub free: Option<(u16, bool)>,
+}
+
+pub struct Pending {
+    pub fwd: PortForward,
+    pub open: bool,
+    pub since: Instant,
+    pub started: bool,
+}
+
+enum FwdClick {
+    Open(String),
+    Dialog(Service),
+    Stop(String),
+}
+
+fn rule_name(kind: Kind, name: &str) -> String {
+    format!("{name} ({})", kind.label())
+}
+
+fn rule_for<'a>(forwards: &'a [PortForward], host: &str, kind: Kind, s: &Service) -> Option<&'a PortForward> {
+    let name = rule_name(kind, &s.name);
+    let mine = |f: &&PortForward| f.host_id == host && f.kind == ForwardKind::Local;
+    forwards.iter().filter(mine).find(|f| f.name == name).or_else(|| forwards.iter().filter(mine).find(|f| s.ports.iter().any(|p| p.port == f.dest_port)))
+}
+
+fn own_rule<'a>(forwards: &'a [PortForward], host: &str, kind: Kind, name: &str) -> Option<&'a PortForward> {
+    let name = rule_name(kind, name);
+    forwards.iter().find(|f| f.host_id == host && f.kind == ForwardKind::Local && f.name == name)
+}
+
+fn port_free(p: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()
+}
+
+fn local_port_for(remote: u16) -> u16 {
+    let start = if remote < 1024 { 8000 + remote } else { remote };
+    (0..50u16).filter_map(|i| start.checked_add(i)).find(|p| port_free(*p)).unwrap_or(start)
+}
+
+fn port_text(p: &Listen) -> String {
+    if p.host == "127.0.0.1" {
+        p.port.to_string()
+    } else {
+        format!("{} on {}", p.port, p.host)
+    }
+}
+
+fn detail_with_ports(s: &Service) -> String {
+    if s.ports.is_empty() || !s.running {
+        return s.detail.clone();
+    }
+    let ports = s.ports.iter().map(|p| format!(":{}", p.port)).collect::<Vec<_>>().join(" ");
+    if s.detail.is_empty() {
+        ports
+    } else {
+        format!("{} · {ports}", s.detail)
+    }
+}
+
+fn forward_button(ui: &mut egui::Ui, shared: &Shared, forwards: &[PortForward], pending: Option<&str>, host: &Host, kind: Kind, s: &Service) -> Option<FwdClick> {
+    if kind == Kind::Systemd {
+        return None;
+    }
+    let rule = rule_for(forwards, &host.id, kind, s);
+    if rule.is_some_and(|r| pending == Some(r.id.as_str())) {
+        ui.add_enabled(false, egui::Button::new("Forwarding…"));
+        return None;
+    }
+    if let Some(r) = rule.filter(|r| shared.forward_running(&r.id)) {
+        let mut out = None;
+        if ui.button(icon::X).on_hover_text("Stop forwarding. The rule stays on the Tunnels page.").clicked() {
+            out = Some(FwdClick::Stop(r.id.clone()));
+        }
+        let text = RichText::new(format!("{}  localhost:{}", icon::GLOBE, r.bind_port)).color(pal::OK());
+        if ui.button(text).on_hover_text(format!("Port {} of {} is on this computer. Click to open it in the browser.", r.dest_port, s.name)).clicked() {
+            out = Some(FwdClick::Open(format!("http://localhost:{}", r.bind_port)));
+        }
+        return out;
+    }
+    if !s.running {
+        return None;
+    }
+    let hint = match s.ports.first() {
+        Some(p) => format!("Open port {} of {} on this computer", p.port, s.name),
+        None => format!("Open {} on this computer through SSH", s.name),
+    };
+    ui.button(format!("{}  Forward", icon::ARROWS_LEFT_RIGHT)).on_hover_text(hint).clicked().then(|| FwdClick::Dialog(s.clone()))
+}
+
+fn open_dialog(app: &mut App, host: &Host, kind: Kind, s: &Service) {
+    let existing = own_rule(&app.vault.forwards, &host.id, kind, &s.name).cloned();
+    let remote = existing.as_ref().map(|r| r.dest_port).or_else(|| s.ports.first().map(|p| p.port)).unwrap_or(3000);
+    let local = existing.as_ref().map(|r| r.bind_port).unwrap_or_else(|| local_port_for(remote));
+    app.pages.services.forward = Some(ForwardDraft {
+        host: host.clone(),
+        kind,
+        name: s.name.clone(),
+        ports: s.ports.clone(),
+        remote,
+        local,
+        auto: existing.as_ref().map(|r| r.auto_start).unwrap_or(true),
+        open: true,
+        existing: existing.map(|r| r.id),
+        free: None,
+    });
+}
+
+fn handle_click(app: &mut App, ctx: &egui::Context, host: &Host, kind: Kind, click: FwdClick) {
+    match click {
+        FwdClick::Open(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+        FwdClick::Dialog(s) => open_dialog(app, host, kind, &s),
+        FwdClick::Stop(id) => app.shared.stop_forward(&id),
     }
 }
 
@@ -184,6 +314,10 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     }
     let mut act: Option<(Kind, String, &'static str)> = None;
     let mut show_logs: Option<(Kind, String)> = None;
+    let mut fwd_click: Option<FwdClick> = None;
+    let forwards = app.vault.forwards.clone();
+    let shared = app.shared.clone();
+    let pending_id = app.pages.services.pending.as_ref().map(|p| p.fwd.id.clone());
     let list = listing.as_ref().and_then(|l| l.get(kind).clone());
     let mut close_logs = false;
     if let Some((k, n, text)) = &logs {
@@ -253,7 +387,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let usage = kind != Kind::Systemd;
-                let fixed = if usage { [90.0, 64.0, 90.0, 74.0, 290.0] } else { [90.0, 0.0, 0.0, 0.0, 290.0] };
+                let fixed = if usage { [90.0, 64.0, 90.0, 74.0, 420.0] } else { [90.0, 0.0, 0.0, 0.0, 290.0] };
                 let name_w = (ui.available_width() - fixed.iter().sum::<f32>() - 40.0).max(160.0);
                 let cell = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
                     ui.allocate_ui_with_layout(Vec2::new(w, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -286,8 +420,9 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 ui.add(egui::Label::new(RichText::new(&s.name).strong().color(pal::TEXT())).truncate());
-                                if !s.detail.is_empty() {
-                                    ui.add(egui::Label::new(RichText::new(&s.detail).size(11.5).color(pal::MUTED())).truncate());
+                                let detail = detail_with_ports(s);
+                                if !detail.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(detail).size(11.5).color(pal::MUTED())).truncate());
                                 }
                             });
                         });
@@ -325,6 +460,9 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                             if ui.button(format!("{}  Logs", icon::SCROLL)).clicked() {
                                 show_logs = Some((kind, s.name.clone()));
                             }
+                            if let Some(c) = forward_button(ui, &shared, &forwards, pending_id.as_deref(), &host, kind, s) {
+                                fwd_click = Some(c);
+                            }
                         });
                     });
                 }
@@ -340,6 +478,9 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some((k, n, what)) = act {
         ask_action(app, &host, k, &n, what);
+    }
+    if let Some(c) = fwd_click {
+        handle_click(app, ui.ctx(), &host, kind, c);
     }
 }
 
@@ -397,6 +538,10 @@ pub fn running_tab(app: &mut App, ui: &mut egui::Ui, s: &crate::ssh::TermSession
     let mut toggle: Option<(Kind, String)> = None;
     let mut act: Option<(Kind, String, &'static str)> = None;
     let mut open_page: Option<Kind> = None;
+    let mut fwd_click: Option<(Kind, FwdClick)> = None;
+    let forwards = app.vault.forwards.clone();
+    let shared = app.shared.clone();
+    let pending_id = app.pages.services.pending.as_ref().map(|p| p.fwd.id.clone());
     let mut any = false;
     egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
         for k in [Kind::Pm2, Kind::Docker] {
@@ -439,6 +584,16 @@ pub fn running_tab(app: &mut App, ui: &mut egui::Ui, s: &crate::ssh::TermSession
                             act = Some((k, s.name.clone(), "start"));
                         }
                     });
+                    if !s.ports.is_empty() || rule_for(&forwards, &host.id, k, s).is_some() {
+                        ui.horizontal(|ui| {
+                            if let Some(c) = forward_button(ui, &shared, &forwards, pending_id.as_deref(), &host, k, s) {
+                                fwd_click = Some((k, c));
+                            }
+                            if s.running && !s.ports.is_empty() {
+                                ui.label(RichText::new(s.ports.iter().map(|p| format!(":{}", p.port)).collect::<Vec<_>>().join(" ")).monospace().size(11.5).color(pal::MUTED()));
+                            }
+                        });
+                    }
                     match logs.as_ref().filter(|(lk, ln, _)| *lk == k && ln == &s.name) {
                         Some((_, _, Ok(t))) => {
                             let tail: Vec<&str> = t.lines().collect();
@@ -488,6 +643,9 @@ pub fn running_tab(app: &mut App, ui: &mut egui::Ui, s: &crate::ssh::TermSession
         app.pages.services.show_stopped = false;
         open_for(app, &host.id, Some(k));
     }
+    if let Some((k, c)) = fwd_click {
+        handle_click(app, ui.ctx(), &host, k, c);
+    }
 }
 
 pub fn has_running(app: &App, host_id: &str) -> bool {
@@ -496,6 +654,138 @@ pub fn has_running(app: &App, host_id: &str) -> bool {
 }
 
 pub fn dialogs(app: &mut App, ctx: &egui::Context) {
+    confirm_dialog(app, ctx);
+    forward_dialog(app, ctx);
+    poll_pending(app, ctx);
+}
+
+fn forward_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(mut d) = app.pages.services.forward.clone() else { return };
+    if d.free.is_none_or(|(p, _)| p != d.local) {
+        d.free = Some((d.local, port_free(d.local)));
+    }
+    let mut answer = None;
+    crate::changes_page::modal(ctx, "service-forward", |ui| {
+        ui.label(RichText::new(format!("Open {} on this computer", d.name)).strong().size(16.0).color(pal::TEXT()));
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Burrow passes a port of {} to your computer through SSH. Nothing changes on the server and only you can reach it.", d.host.display_name())).color(pal::MUTED()));
+        ui.add_space(12.0);
+        egui::Grid::new("fwd-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+            ui.label("Port on the server");
+            ui.horizontal(|ui| {
+                let before = d.remote;
+                if !d.ports.is_empty() {
+                    let current = d.ports.iter().find(|p| p.port == d.remote).map(port_text).unwrap_or_else(|| "other".into());
+                    egui::ComboBox::from_id_salt("fwd-remote").width(140.0).selected_text(current).show_ui(ui, |ui| {
+                        for p in &d.ports {
+                            ui.selectable_value(&mut d.remote, p.port, port_text(p));
+                        }
+                    });
+                }
+                ui.add(egui::DragValue::new(&mut d.remote).range(1..=65535));
+                if d.remote != before {
+                    d.local = local_port_for(d.remote);
+                }
+            });
+            ui.end_row();
+            ui.label("Port on this computer");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut d.local).range(1..=65535));
+                if matches!(d.free, Some((_, true))) {
+                    ui.label(RichText::new("free").size(12.0).color(pal::OK()));
+                } else {
+                    ui.label(RichText::new("used by another program").size(12.0).color(pal::WARN()));
+                }
+            });
+            ui.end_row();
+        });
+        if d.ports.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Burrow could not see which port this app listens on, so check the number.").size(12.0).color(pal::MUTED()));
+        }
+        ui.add_space(8.0);
+        ui.checkbox(&mut d.auto, "Forward it automatically whenever Burrow starts");
+        ui.checkbox(&mut d.open, "Open it in the browser when it's ready");
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(matches!(d.free, Some((_, true))), kit::primary_button("Forward")).clicked() {
+                answer = Some(true);
+            }
+            if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(90.0, 0.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                answer = Some(false);
+            }
+        });
+    });
+    match answer {
+        Some(true) => {
+            app.pages.services.forward = None;
+            start_rule(app, d);
+        }
+        Some(false) => app.pages.services.forward = None,
+        None => app.pages.services.forward = Some(d),
+    }
+}
+
+fn start_rule(app: &mut App, d: ForwardDraft) {
+    let dest_host = d.ports.iter().find(|p| p.port == d.remote).map(|p| p.host.clone()).unwrap_or_else(|| "127.0.0.1".into());
+    let old = d.existing.as_ref().and_then(|id| app.vault.forwards.iter().find(|f| &f.id == id)).cloned();
+    let fwd = PortForward {
+        id: old.as_ref().map(|f| f.id.clone()).unwrap_or_else(crate::model::new_id),
+        name: old.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| rule_name(d.kind, &d.name)),
+        host_id: d.host.id.clone(),
+        kind: ForwardKind::Local,
+        bind_address: "127.0.0.1".into(),
+        bind_port: d.local,
+        dest_host,
+        dest_port: d.remote,
+        auto_start: d.auto,
+    };
+    match app.vault.forwards.iter_mut().find(|f| f.id == fwd.id) {
+        Some(f) => *f = fwd.clone(),
+        None => app.vault.forwards.push(fwd.clone()),
+    }
+    app.save();
+    app.shared.stop_forward(&fwd.id);
+    app.pages.services.pending = Some(Pending { fwd, open: d.open, since: Instant::now(), started: false });
+}
+
+fn poll_pending(app: &mut App, ctx: &egui::Context) {
+    let Some((fwd, open, since, started)) = app.pages.services.pending.as_ref().map(|p| (p.fwd.clone(), p.open, p.since, p.started)) else { return };
+    ctx.request_repaint_after(Duration::from_millis(200));
+    if since.elapsed() > Duration::from_secs(45) {
+        app.pages.services.pending = None;
+        return;
+    }
+    if !started {
+        if app.shared.forward_running(&fwd.id) {
+            return;
+        }
+        if let Some(p) = app.pages.services.pending.as_mut() {
+            p.started = true;
+        }
+        if let Err(e) = app.shared.start_forward(fwd, app.vault.clone(), false) {
+            app.pages.services.pending = None;
+            app.toast(e.to_string(), false);
+        }
+        return;
+    }
+    match app.shared.forward_status(&fwd.id) {
+        Some((true, st, _)) if st.starts_with("Active") => {
+            app.pages.services.pending = None;
+            app.toast(format!("{} is on localhost:{}", fwd.name, fwd.bind_port), true);
+            if open {
+                ctx.open_url(egui::OpenUrl::new_tab(format!("http://localhost:{}", fwd.bind_port)));
+            }
+        }
+        Some((false, st, _)) => {
+            app.pages.services.pending = None;
+            app.toast(st, false);
+        }
+        _ => {}
+    }
+}
+
+fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
     let Some((host, kind, name, what)) = app.pages.services.confirm.clone() else { return };
     let mut answer = None;
     crate::changes_page::modal(ctx, "service-confirm", |ui| {

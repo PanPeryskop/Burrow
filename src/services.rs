@@ -24,6 +24,12 @@ impl Kind {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listen {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Service {
     pub name: String,
     pub status: String,
@@ -34,6 +40,8 @@ pub struct Service {
     pub restarts: Option<u64>,
     pub uptime: String,
     pub detail: String,
+    pub pid: Option<u32>,
+    pub ports: Vec<Listen>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -100,7 +108,14 @@ pub fn parse_pm2(json: &str) -> Result<Vec<Service>> {
             let env = &p["pm2_env"];
             let status = env["status"].as_str().unwrap_or("unknown").to_string();
             let since = env["pm_uptime"].as_i64().unwrap_or(0);
+            let env_port = [&env["PORT"], &env["env"]["PORT"]]
+                .into_iter()
+                .find_map(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0);
             Service {
+                pid: p["pid"].as_u64().filter(|p| *p > 0).and_then(|p| u32::try_from(p).ok()),
+                ports: env_port.map(|port| vec![Listen { host: "127.0.0.1".into(), port }]).unwrap_or_default(),
                 name: p["name"].as_str().unwrap_or("").to_string(),
                 running: status == "online",
                 failed: status == "errored",
@@ -113,6 +128,87 @@ pub fn parse_pm2(json: &str) -> Result<Vec<Service>> {
             }
         })
         .collect())
+}
+
+fn dest_host(h: &str) -> String {
+    let h = h.split('%').next().unwrap_or(h).trim_start_matches('[').trim_end_matches(']');
+    match h {
+        "" | "*" | "0.0.0.0" | "::" => "127.0.0.1".into(),
+        other => other.to_string(),
+    }
+}
+
+fn add_port(ports: &mut Vec<Listen>, l: Listen) {
+    if !ports.iter().any(|p| p.port == l.port) {
+        ports.push(l);
+        ports.sort_by_key(|p| p.port);
+    }
+}
+
+pub fn parse_listening(ss: &str) -> Vec<(Listen, Vec<u32>)> {
+    ss.lines()
+        .filter_map(|l| {
+            let cols: Vec<&str> = l.split_whitespace().collect();
+            if cols.first() != Some(&"LISTEN") {
+                return None;
+            }
+            let (h, p) = cols.get(3)?.rsplit_once(':')?;
+            let port: u16 = p.parse().ok()?;
+            let pids = l.match_indices("pid=").filter_map(|(i, _)| l[i + 4..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect();
+            Some((Listen { host: dest_host(h), port }, pids))
+        })
+        .collect()
+}
+
+fn family(ps: &str, root: u32) -> Vec<u32> {
+    let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
+    for l in ps.lines() {
+        let mut it = l.split_whitespace().filter_map(|x| x.parse::<u32>().ok());
+        if let (Some(pid), Some(ppid)) = (it.next(), it.next()) {
+            kids.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut out = vec![root];
+    let mut i = 0;
+    while i < out.len() && out.len() < 512 {
+        if let Some(k) = kids.get(&out[i]) {
+            out.extend(k.iter().filter(|p| !out.contains(p)).copied().collect::<Vec<_>>());
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn attach_ports(services: &mut [Service], ss: &str, ps: &str) {
+    let listening = parse_listening(ss);
+    for s in services.iter_mut() {
+        let Some(pid) = s.pid.filter(|_| s.running) else { continue };
+        let fam = family(ps, pid);
+        let mut found = vec![];
+        for (l, pids) in &listening {
+            if pids.iter().any(|p| fam.contains(p)) {
+                add_port(&mut found, l.clone());
+            }
+        }
+        if !found.is_empty() {
+            s.ports = found;
+        }
+    }
+}
+
+pub fn docker_ports(text: &str) -> Vec<Listen> {
+    let mut out = vec![];
+    for part in text.split(',') {
+        let Some((left, right)) = part.trim().split_once("->") else { continue };
+        if !right.ends_with("/tcp") {
+            continue;
+        }
+        let Some((h, p)) = left.rsplit_once(':') else { continue };
+        if let Ok(port) = p.parse::<u16>() {
+            add_port(&mut out, Listen { host: dest_host(h), port });
+        }
+    }
+    out
 }
 
 fn parse_size(s: &str) -> Option<u64> {
@@ -154,6 +250,8 @@ pub fn parse_docker(ps: &str, stats: &str) -> Vec<Service> {
                 restarts: None,
                 uptime: up,
                 detail: c["Image"].as_str().unwrap_or("").to_string(),
+                ports: if state == "running" { docker_ports(c["Ports"].as_str().unwrap_or("")) } else { vec![] },
+                pid: None,
                 status: if state.is_empty() { status } else { state },
                 name,
             }
@@ -191,9 +289,16 @@ pub async fn fetch(h: &SshHandle, kinds: &[Kind]) -> Listing {
         if !want(Kind::Pm2) {
             return None;
         }
-        Some(match run(h, "command -v pm2 >/dev/null || { echo __none__; exit 0; }; pm2 jlist 2>/dev/null", 30).await {
+        Some(match run(h, "command -v pm2 >/dev/null || { echo __none__; exit 0; }; pm2 jlist 2>/dev/null; echo __ports__; ss -ltnp 2>/dev/null; echo __ps__; ps -eo pid=,ppid= 2>/dev/null", 30).await {
             Ok(r) if r.stdout.trim() == "__none__" => Err(NOT_INSTALLED.to_string()),
-            Ok(r) => parse_pm2(&r.stdout).map_err(|e| e.to_string()),
+            Ok(r) => {
+                let (list, rest) = r.stdout.split_once("__ports__").unwrap_or((&r.stdout, ""));
+                let (ss, ps) = rest.split_once("__ps__").unwrap_or((rest, ""));
+                parse_pm2(list).map(|mut v| {
+                    attach_ports(&mut v, ss, ps);
+                    v
+                }).map_err(|e| e.to_string())
+            }
             Err(e) => Err(e.to_string()),
         })
     };
@@ -403,6 +508,22 @@ mod tests {
         assert_eq!(v[0].restarts, Some(3));
         assert_eq!(v[0].detail, "cluster · id 0");
         assert!(v[1].failed && !v[1].running);
+    }
+
+    #[test]
+    fn finds_ports_of_pm2_apps() {
+        let json = r#"[{"name":"api","pid":100,"pm_id":0,"monit":{},"pm2_env":{"status":"online","PORT":"4000"}},{"name":"web","pid":200,"pm_id":1,"monit":{},"pm2_env":{"status":"online","env":{"PORT":5000}}},{"name":"off","pid":0,"pm_id":2,"monit":{},"pm2_env":{"status":"stopped"}}]"#;
+        let mut v = parse_pm2(json).unwrap();
+        assert_eq!(v[0].ports, [Listen { host: "127.0.0.1".into(), port: 4000 }]);
+        assert_eq!(v[1].ports[0].port, 5000);
+        let ss = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\nLISTEN 0 511 *:3000 *:* users:((\"node /srv/api\",pid=101,fd=19))\nLISTEN 0 511 [::1]:9229 [::]:* users:((\"node\",pid=100,fd=20))\nLISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\nLISTEN 0 511 10.0.0.5:8080 0.0.0.0:* users:((\"node\",pid=200,fd=18))\n";
+        let ps = "  1     0\n100     1\n101   100\n200     1\n";
+        attach_ports(&mut v, ss, ps);
+        assert_eq!(v[0].ports, [Listen { host: "127.0.0.1".into(), port: 3000 }, Listen { host: "::1".into(), port: 9229 }]);
+        assert_eq!(v[1].ports, [Listen { host: "10.0.0.5".into(), port: 8080 }]);
+        assert!(v[2].ports.is_empty());
+        let d = docker_ports("0.0.0.0:8080->80/tcp, :::8080->80/tcp, 127.0.0.1:5432->5432/tcp, 53/udp, 9000/tcp");
+        assert_eq!(d, [Listen { host: "127.0.0.1".into(), port: 5432 }, Listen { host: "127.0.0.1".into(), port: 8080 }]);
     }
 
     #[test]
