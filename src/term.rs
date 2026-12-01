@@ -184,6 +184,9 @@ pub struct TermView {
     pub sel_start: Option<(u16, u16)>,
     pub sel_end: Option<(u16, u16)>,
     pub focus_next: bool,
+    pub typed: String,
+    pub enter_at: Option<std::time::Instant>,
+    pub after_enter: Vec<u8>,
 }
 
 impl TermView {
@@ -220,6 +223,7 @@ pub struct TermOpts {
     pub cursor: crate::model::CursorStyle,
     pub blink: bool,
     pub line_height: f32,
+    pub frozen: bool,
 }
 
 impl TermOpts {
@@ -232,6 +236,7 @@ impl TermOpts {
             cursor: s.cursor_style,
             blink: s.cursor_blink,
             line_height: s.line_height,
+            frozen: false,
         }
     }
 }
@@ -254,10 +259,6 @@ pub fn input_line(screen: &vt100::Screen) -> String {
     s
 }
 
-fn printable(bytes: &[u8]) -> Option<String> {
-    let t = std::str::from_utf8(bytes).ok()?;
-    t.chars().all(|c| !c.is_control()).then(|| t.to_string())
-}
 
 fn key_bytes(key: Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     let arrow = |ch: char| {
@@ -382,7 +383,7 @@ pub fn show(
     font_size: f32,
     opts: TermOpts,
 ) -> TermResult {
-    let TermOpts { copy_on_select, confirm_paste, guard, ai, .. } = opts;
+    let TermOpts { copy_on_select, confirm_paste, guard, ai, frozen, .. } = opts;
     let mut out = TermResult { input: vec![], copied: None, paste_to_confirm: None, held: None, explain: None };
     let rect = ui.available_rect_before_wrap();
     let id = ui.id().with(("term", sess.id));
@@ -660,44 +661,87 @@ pub fn show(
         }
     });
 
-    // ----- keyboard -----
-    if focused {
+    if let Some(at) = view.enter_at {
+        let quiet = sess.last_output.lock().unwrap().elapsed() >= std::time::Duration::from_millis(120);
+        let waited = at.elapsed();
+        if !guard || (quiet && waited >= std::time::Duration::from_millis(120)) || waited >= std::time::Duration::from_millis(900) {
+            view.enter_at = None;
+            let mut send = b"\r".to_vec();
+            send.append(&mut view.after_enter);
+            let typed = std::mem::take(&mut view.typed);
+            let command = crate::danger::strip_prompt(&typed_line);
+            let on_screen = if guard { crate::danger::check(&command) } else { vec![] };
+            let mut reasons = on_screen.clone();
+            if guard {
+                for r in crate::danger::check(&typed) {
+                    if !reasons.contains(&r) {
+                        reasons.push(r);
+                    }
+                }
+            }
+            if reasons.is_empty() {
+                out.input.extend_from_slice(&send);
+            } else {
+                let shown = if on_screen.is_empty() && !typed.trim().is_empty() { typed.trim().to_string() } else { command };
+                out.held = Some(Held { send, command: shown, reasons });
+            }
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+        }
+    }
+    if focused && !frozen {
         let events = ui.input(|i| i.events.clone());
         for ev in events {
             if out.held.is_some() {
                 break;
             }
+            let mut buf: Vec<u8> = vec![];
             match ev {
-                egui::Event::Text(t) => out.input.extend_from_slice(t.as_bytes()),
+                egui::Event::Text(t) => {
+                    buf.extend_from_slice(t.as_bytes());
+                    if view.enter_at.is_none() {
+                        view.typed.push_str(&t);
+                    }
+                }
                 egui::Event::Key { key, pressed: true, modifiers, .. } => {
                     if modifiers.ctrl && modifiers.shift && key == Key::C {
                         out.copied = selected_text.clone();
                         continue;
                     }
-                    if guard && key == Key::Enter && !modifiers.any() {
-                        let mut line = typed_line.clone();
-                        if let Some(t) = printable(&out.input) {
-                            line.push_str(&t);
-                        }
-                        let command = crate::danger::strip_prompt(&line);
-                        let reasons = crate::danger::check(&command);
-                        if !reasons.is_empty() {
-                            out.held = Some(Held { send: b"\r".to_vec(), command, reasons });
+                    if key == Key::Enter && !modifiers.any() {
+                        if guard && view.enter_at.is_none() {
+                            view.enter_at = Some(std::time::Instant::now());
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
                             continue;
+                        }
+                        if view.enter_at.is_none() {
+                            view.typed.clear();
+                        }
+                    }
+                    if view.enter_at.is_none() {
+                        match key {
+                            Key::Backspace if !modifiers.ctrl => {
+                                view.typed.pop();
+                            }
+                            Key::Escape => view.typed.clear(),
+                            Key::U | Key::C | Key::W if modifiers.ctrl => view.typed.clear(),
+                            Key::Backspace => view.typed.clear(),
+                            _ => {}
                         }
                     }
                     if let Some(b) = key_bytes(key, modifiers, app_cursor) {
-                        out.input.extend_from_slice(&b);
+                        buf.extend_from_slice(&b);
                     }
                 }
                 egui::Event::Copy => {
                     if let Some(t) = &selected_text {
                         out.copied = Some(t.clone());
                     } else {
-                        out.input.push(3);
+                        buf.push(3);
+                        view.typed.clear();
                     }
                 }
-                egui::Event::Cut => out.input.push(0x18),
+                egui::Event::Cut => buf.push(0x18),
                 egui::Event::Paste(s) => {
                     let s = s.replace("\x1b[200~", "").replace("\x1b[201~", "").replace("\r\n", "\r").replace('\n', "\r");
                     let reasons = if guard { crate::danger::check(&s.replace('\r', "\n")) } else { vec![] };
@@ -713,18 +757,28 @@ pub fn show(
                         out.held = Some(Held { send, command: s.trim_end_matches('\r').replace('\r', "\n"), reasons });
                     } else if !bracketed && confirm_paste && s.trim_end_matches('\r').contains('\r') {
                         out.paste_to_confirm = Some(s);
-                    } else if bracketed {
-                        out.input.extend_from_slice(b"\x1b[200~");
-                        out.input.extend_from_slice(s.as_bytes());
-                        out.input.extend_from_slice(b"\x1b[201~");
                     } else {
-                        out.input.extend_from_slice(s.as_bytes());
+                        if !s.contains('\r') && view.enter_at.is_none() {
+                            view.typed.push_str(&s);
+                        }
+                        if bracketed {
+                            buf.extend_from_slice(b"\x1b[200~");
+                            buf.extend_from_slice(s.as_bytes());
+                            buf.extend_from_slice(b"\x1b[201~");
+                        } else {
+                            buf.extend_from_slice(s.as_bytes());
+                        }
                     }
                 }
                 _ => {}
             }
+            if view.enter_at.is_some() {
+                view.after_enter.extend_from_slice(&buf);
+            } else {
+                out.input.extend_from_slice(&buf);
+            }
         }
-        if !out.input.is_empty() {
+        if !out.input.is_empty() || view.enter_at.is_some() {
             view.scroll = 0;
             view.sel_start = None;
             view.sel_end = None;

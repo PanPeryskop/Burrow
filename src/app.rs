@@ -26,6 +26,7 @@ pub enum Page {
     Settings,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Tab {
     Vault,
     Files(Box<FilesTab>),
@@ -120,7 +121,7 @@ impl App {
         crate::undo::prune_old(&shared.rt);
         let notes = crate::update::Notes::default();
         let last_seen = vault.settings.last_seen_version.clone();
-        if !last_seen.is_empty() && crate::update::newer(env!("CARGO_PKG_VERSION"), &last_seen) {
+        if vault.settings.check_updates && !last_seen.is_empty() && crate::update::newer(env!("CARGO_PKG_VERSION"), &last_seen) {
             notes.fetch(&cc.egui_ctx, &last_seen);
         }
         for f in vault.forwards.iter().filter(|f| f.auto_start) {
@@ -740,7 +741,8 @@ impl App {
         }
         let theme_idx = self.vault.settings.term_theme.min(self.themes.len() - 1);
         let font = self.vault.settings.font_size;
-        let opts = term::TermOpts { guard: self.guarded(&s), ai: self.vault.settings.ai.enabled, ..term::TermOpts::from_settings(&self.vault.settings) };
+        let frozen = self.held.is_some() || self.paste_confirm.is_some();
+        let opts = term::TermOpts { guard: self.guarded(&s), ai: self.vault.settings.ai.enabled, frozen, ..term::TermOpts::from_settings(&self.vault.settings) };
         let split_sess = match &self.tabs[idx] {
             Tab::Term { split: Some((id, _)), .. } => self.shared.session(*id),
             _ => None,
