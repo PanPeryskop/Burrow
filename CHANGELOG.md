@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0
+## 0.6.1
 
 ### Sync between your computers
 - Turn on sync in Settings on two or more computers with the same sync password, and they find each other on your network by themselves.
@@ -49,6 +49,9 @@
 ### Also
 - Snippets run on many servers group identical output and show how the odd ones differ. Agents get the same grouping from `run_command_on_many`.
 - Burrow is now released under the MIT License.
+
+### Fixes
+- Safety fixes for app server folders, AI model names, very long command output, scripts opened from a server, update checks and adding Burrow to Claude Code.
 
 ## 0.4.2
 
