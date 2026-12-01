@@ -522,7 +522,11 @@ impl Mcp {
         let r = self.dispatch(name, a, v).await;
         let after = Vault::load();
         if !after.broken {
-            change.vault = crate::undo::vault_diff(&before, &after);
+            let target_app = a["app"].as_str().or(a["name"].as_str()).map(|t| t.trim().to_lowercase());
+            change.vault = crate::undo::vault_diff(&before, &after, crate::undo::sections_for(name))
+                .into_iter()
+                .filter(|i| i.section != "apps" || target_app.as_deref().is_none_or(|t| i.label.to_lowercase() == t))
+                .collect();
         }
         change.ok = r.is_ok();
         if !change.undoable() && change.reason.is_empty() {
@@ -996,15 +1000,18 @@ fn tracked(name: &str, need: Need, a: &Value) -> bool {
 impl Mcp {
     async fn capture(&mut self, c: &mut crate::undo::Change, name: &str, a: &Value, v: &Vault) {
         use crate::undo::{self, Snap, Step};
-        let app_host = |v: &Vault| -> Option<(AppDef, Host)> {
-            let app = a["app"].as_str().or(a["name"].as_str()).and_then(|r| v.find_app(r)).cloned()?;
-            let host = v.host_by_id(&app.host_id).cloned()?;
-            Some((app, host))
+        let app_of = |v: &Vault| -> Option<AppDef> { a["app"].as_str().or(a["name"].as_str()).and_then(|r| v.find_app(r)).cloned() };
+        let host_ref = match name {
+            "deploy_app" | "app_rollback" | "app_restart" | "app_remove" | "set_app_env" | "expose_app" => app_of(v).map(|app| app.host_id).or_else(|| a["host"].as_str().map(String::from)),
+            _ => a["host"].as_str().map(String::from),
         };
-        let host = match name {
-            "deploy_app" | "app_rollback" | "app_restart" | "app_remove" | "set_app_env" | "expose_app" => app_host(v).map(|x| x.1).or_else(|| a["host"].as_str().and_then(|h| v.find_host(h).cloned())),
-            _ => a["host"].as_str().and_then(|h| v.find_host(h).cloned()),
+        let Some(host) = host_ref.and_then(|r| self.host(v, &r).ok()) else {
+            if matches!(name, "run_command_on_many" | "run_snippet") {
+                c.reason = "Commands can't be undone automatically".into();
+            }
+            return;
         };
+        let host = Some(host);
         if let Some(h) = &host {
             c.host_id = h.id.clone();
             c.host = h.display_name();
@@ -1107,12 +1114,12 @@ impl Mcp {
                         c.steps.push(Step::AuthorizedKey { key: k.public_key.trim().to_string() });
                     }
                 }
-                "deploy_app" | "app_rollback" => match app_host(v) {
-                    Some((app, _)) if !app.current_release.is_empty() => c.steps.push(Step::Release { app_id: app.id, release: app.current_release }),
+                "deploy_app" | "app_rollback" => match app_of(v) {
+                    Some(app) if !app.current_release.is_empty() => c.steps.push(Step::Release { app_id: app.id, release: app.current_release }),
                     _ => c.note = "This was the first deploy of the app: undo only removes it from Burrow. Remove it on the Apps page to stop it on the server.".into(),
                 },
                 "set_app_env" => {
-                    if let Some((app, _)) = app_host(v) {
+                    if let Some(app) = app_of(v) {
                         c.steps.push(Step::Env { app_id: app.id });
                     }
                 }

@@ -297,10 +297,23 @@ fn items(v: &Value, section: &str) -> Vec<(String, Value)> {
     v[section].as_array().map(|a| a.iter().map(|x| (item_key(section, x), x.clone())).collect()).unwrap_or_default()
 }
 
-pub fn vault_diff(before: &Vault, after: &Vault) -> Vec<VaultItem> {
+pub fn sections_for(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "add_host" | "update_host" | "delete_host" => &["hosts", "forwards"],
+        "save_snippet" | "delete_snippet" => &["snippets"],
+        "generate_key" | "delete_key" => &["keys", "hosts"],
+        "install_key_on_host" => &["hosts"],
+        "save_port_forward" | "delete_port_forward" => &["forwards"],
+        "forget_known_host" => &["known_hosts"],
+        "deploy_app" | "app_rollback" | "app_remove" | "set_app_env" | "expose_app" => &["apps"],
+        _ => &[],
+    }
+}
+
+pub fn vault_diff(before: &Vault, after: &Vault, sections: &[&str]) -> Vec<VaultItem> {
     let (Ok(b), Ok(a)) = (serde_json::to_value(before), serde_json::to_value(after)) else { return vec![] };
     let mut out = vec![];
-    for section in SECTIONS {
+    for section in SECTIONS.iter().filter(|s| sections.contains(s)) {
         let bi = items(&b, section);
         let ai = items(&a, section);
         let mut keys: Vec<String> = bi.iter().map(|x| x.0.clone()).collect();
@@ -319,32 +332,80 @@ pub fn vault_diff(before: &Vault, after: &Vault) -> Vec<VaultItem> {
             };
             if !same {
                 let label = item_label(section, av.as_ref().or(bv.as_ref()).unwrap_or(&Value::Null));
-                out.push(VaultItem { section: section.into(), id: k, label, before: bv, after: av });
+                out.push(VaultItem { section: section.to_string(), id: k, label, before: bv, after: av });
             }
         }
     }
     out
 }
 
+fn status_fields(section: &str) -> &'static [&'static str] {
+    match section {
+        "apps" => &["last_status", "last_deploy", "current_release", "detected_kind"],
+        "hosts" => &["last_connected", "connect_count"],
+        "known_hosts" => &["added"],
+        _ => &[],
+    }
+}
+
+fn changed_fields(before: &Value, after: &Value) -> Vec<String> {
+    let empty = serde_json::Map::new();
+    let b = before.as_object().unwrap_or(&empty);
+    let a = after.as_object().unwrap_or(&empty);
+    let mut keys: Vec<String> = b.keys().cloned().collect();
+    for k in a.keys() {
+        if !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    keys.into_iter().filter(|k| b.get(k) != a.get(k)).collect()
+}
+
 pub fn vault_undo(v: &mut Vault, list: &[VaultItem], force: bool) -> Result<()> {
     let mut j = serde_json::to_value(&*v)?;
     for item in list.iter().rev() {
-        let arr = j[item.section.as_str()].as_array_mut().ok_or_else(|| anyhow!("unknown part of the vault: {}", item.section))?;
-        let pos = arr.iter().position(|x| item_key(&item.section, x) == item.id);
-        if !force && item.section != "apps" {
-            let now = pos.map(|p| comparable(&item.section, &arr[p]));
-            let expected = item.after.as_ref().map(|a| comparable(&item.section, a));
-            if now != expected {
-                bail!("{CONFLICT}{} {} was changed again after the agent", section_noun(&item.section), item.label);
+        let section = item.section.as_str();
+        let arr = j[section].as_array_mut().ok_or_else(|| anyhow!("unknown part of the vault: {section}"))?;
+        let pos = arr.iter().position(|x| item_key(section, x) == item.id);
+        let conflict = || anyhow!("{CONFLICT}{} {} was changed again after the agent", section_noun(section), item.label);
+        match (pos, &item.before, &item.after) {
+            (Some(p), Some(b), Some(a)) => {
+                let fields = changed_fields(b, a);
+                if !force && fields.iter().any(|f| !status_fields(section).contains(&f.as_str()) && arr[p].get(f) != a.get(f)) {
+                    bail!(conflict());
+                }
+                if let Some(cur) = arr[p].as_object_mut() {
+                    for f in fields {
+                        match b.get(&f) {
+                            Some(val) => {
+                                cur.insert(f, val.clone());
+                            }
+                            None => {
+                                cur.remove(&f);
+                            }
+                        }
+                    }
+                }
             }
-        }
-        match (pos, &item.before) {
-            (Some(p), Some(b)) => arr[p] = b.clone(),
-            (Some(p), None) => {
+            (Some(p), None, Some(a)) => {
+                if !force && comparable(section, &arr[p]) != comparable(section, a) {
+                    bail!(conflict());
+                }
                 arr.remove(p);
             }
-            (None, Some(b)) => arr.push(b.clone()),
-            (None, None) => {}
+            (Some(p), Some(b), None) => {
+                if !force {
+                    bail!(conflict());
+                }
+                arr[p] = b.clone();
+            }
+            (None, Some(b), after) => {
+                if !force && after.is_some() {
+                    bail!(conflict());
+                }
+                arr.push(b.clone());
+            }
+            (Some(_), None, None) | (None, None, _) => {}
         }
     }
     let broken = v.broken;
@@ -691,7 +752,7 @@ mod tests {
         after.hosts[0].label = "renamed".into();
         after.hosts.push(Host { id: "b".into(), label: "B".into(), address: "b.example".into(), ..Default::default() });
         after.snippets.push(Snippet { id: "s".into(), name: "x".into(), ..Default::default() });
-        let diff = vault_diff(&base, &after);
+        let diff = vault_diff(&base, &after, &SECTIONS);
         assert_eq!(diff.len(), 3);
         let mut v = after.clone();
         vault_undo(&mut v, &diff, false).unwrap();
@@ -704,7 +765,7 @@ mod tests {
         let base = Vault { hosts: vec![Host { id: "a".into(), label: "A".into(), ..Default::default() }], ..Default::default() };
         let mut after = base.clone();
         after.hosts[0].label = "agent".into();
-        let diff = vault_diff(&base, &after);
+        let diff = vault_diff(&base, &after, &SECTIONS);
         let mut later = after.clone();
         later.hosts[0].label = "user".into();
         let err = vault_undo(&mut later.clone(), &diff, false).unwrap_err().to_string();
@@ -718,11 +779,51 @@ mod tests {
         let base = Vault { hosts: vec![Host { id: "a".into(), label: "A".into(), ..Default::default() }], ..Default::default() };
         let mut after = base.clone();
         after.hosts[0].label = "agent".into();
-        let diff = vault_diff(&base, &after);
+        let diff = vault_diff(&base, &after, &SECTIONS);
         let mut later = after.clone();
         later.hosts[0].connect_count += 1;
         later.hosts[0].last_connected = "now".into();
         assert!(vault_undo(&mut later, &diff, false).is_ok());
+    }
+
+    #[test]
+    fn undo_keeps_unrelated_later_edits() {
+        let base = Vault { hosts: vec![Host { id: "a".into(), label: "A".into(), notes: "old".into(), ..Default::default() }], ..Default::default() };
+        let mut after = base.clone();
+        after.hosts[0].notes = "agent".into();
+        let diff = vault_diff(&base, &after, &SECTIONS);
+        let mut later = after.clone();
+        later.hosts[0].label = "renamed by user".into();
+        vault_undo(&mut later, &diff, false).unwrap();
+        assert_eq!(later.hosts[0].notes, "old");
+        assert_eq!(later.hosts[0].label, "renamed by user");
+    }
+
+    #[test]
+    fn diff_only_looks_at_the_tools_sections() {
+        let base = Vault::default();
+        let mut after = base.clone();
+        after.hosts.push(Host { id: "h".into(), ..Default::default() });
+        after.snippets.push(Snippet { id: "s".into(), name: "x".into(), ..Default::default() });
+        let d = vault_diff(&base, &after, sections_for("save_snippet"));
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].section, "snippets");
+        assert!(vault_diff(&base, &after, sections_for("run_command")).is_empty());
+    }
+
+    #[test]
+    fn app_status_changes_are_not_conflicts() {
+        let app = crate::model::AppDef { id: "x".into(), name: "api".into(), env: vec![("A".into(), "1".into())], ..Default::default() };
+        let base = Vault { apps: vec![app], ..Default::default() };
+        let mut after = base.clone();
+        after.apps[0].env = vec![("A".into(), "2".into())];
+        let diff = vault_diff(&base, &after, sections_for("set_app_env"));
+        let mut later = after.clone();
+        later.apps[0].last_status = "ok".into();
+        later.apps[0].current_release = "r2".into();
+        vault_undo(&mut later, &diff, false).unwrap();
+        assert_eq!(later.apps[0].env, vec![("A".to_string(), "1".to_string())]);
+        assert_eq!(later.apps[0].current_release, "r2");
     }
 
     #[test]
