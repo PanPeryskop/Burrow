@@ -418,6 +418,9 @@ pub struct Settings {
     pub cursor_style: CursorStyle,
     pub cursor_blink: bool,
     pub line_height: f32,
+    pub persistent_terminals: bool,
+    pub external_editor: String,
+    pub watched_domains: Vec<String>,
 }
 
 impl Default for Settings {
@@ -442,6 +445,9 @@ impl Default for Settings {
             cursor_style: CursorStyle::Block,
             cursor_blink: false,
             line_height: 1.0,
+            persistent_terminals: false,
+            external_editor: String::new(),
+            watched_domains: vec![],
         }
     }
 }
@@ -860,7 +866,7 @@ struct Backup {
     data: String,
 }
 
-fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
+pub fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
     argon2::Argon2::default()
         .hash_password_into(password.as_bytes(), salt, &mut key)
@@ -868,6 +874,7 @@ fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     Ok(key)
 }
 
+#[cfg(test)]
 pub fn export_encrypted(v: &Vault, password: &str) -> Result<String> {
     use base64::Engine;
     use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};

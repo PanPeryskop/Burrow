@@ -185,6 +185,7 @@ pub fn spawn(spec: LocalSpec, exe: String, scrollback: usize, repaint: impl Fn()
         last_output: Mutex::new(Instant::now()),
         started: model::now(),
         local: Some(spec.clone()),
+        tmux: None,
     });
     let s = sess.clone();
     let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(repaint);

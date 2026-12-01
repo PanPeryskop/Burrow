@@ -4,16 +4,26 @@ mod agent_page;
 mod ai;
 mod app;
 mod apps_page;
+mod bundle;
+mod bundle_page;
+mod certs;
 mod changes_page;
 mod danger;
 mod deploy;
 mod files;
+mod fleet;
 mod integrations;
+mod inventory;
+mod inventory_page;
 mod local;
 mod mcp;
 mod model;
 mod pages;
+mod remote_edit;
+mod persist;
 mod secure;
+mod services;
+mod services_page;
 mod shared;
 mod ssh;
 mod term;
@@ -54,6 +64,10 @@ fn main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("Burrow - SSH terminal, files and tunnels\n\n  burrow        open the app\n  burrow --mcp  run the MCP server for AI agents (stdio)");
         return;
+    }
+
+    if let Some(f) = args.iter().skip(1).find(|a| a.to_lowercase().ends_with(".burrow")) {
+        let _ = bundle::OPEN_FILE.set(f.clone());
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("runtime");

@@ -94,6 +94,9 @@ fn defs() -> Vec<ToolDef> {
         ToolDef { name: "run_command", desc: "Run a shell command on a server and return stdout, stderr and exit code. Non-interactive (no TTY); use app_run_in_terminal for interactive programs.", props: json!({"host": s(HOST), "command": s("Shell command line"), "cwd": s("Folder to run in"), "timeout_secs": n("Give up after this many seconds (default 120)"), "stdin": s("Text to feed to the command's input")}), required: &["host", "command"], need: Exec },
         ToolDef { name: "run_command_on_many", desc: "Run the same command on several servers in parallel.", props: json!({"hosts": arr("Host labels/addresses/ids"), "group": s("Or: every host in this group"), "command": s("Shell command line"), "timeout_secs": n("Per host, default 120")}), required: &["command"], need: Exec },
         ToolDef { name: "run_snippet", desc: "Run a saved snippet on one or more servers.", props: json!({"snippet": s("Snippet name or id"), "hosts": arr("Host labels/addresses/ids")}), required: &["snippet", "hosts"], need: Exec },
+        ToolDef { name: "server_state", desc: "Snapshot of a server (OS, open ports, running services, cron jobs and timers, users, disks, certificates, containers, pm2, package count) and what changed since the previous scan. Reuses the last scan unless refresh=true or it is older than an hour. Read this before exploring a server you don't know.", props: json!({"host": s(HOST), "refresh": b("Scan again now (takes a few seconds)")}), required: &["host"], need: Read },
+        ToolDef { name: "list_services", desc: "What runs on a server under pm2, Docker and systemd: name, status, CPU, memory, restarts. Failed ones are marked.", props: json!({"host": s(HOST), "kinds": arr("Any of pm2, docker, systemd (default all)")}), required: &["host"], need: Read },
+        ToolDef { name: "service_logs", desc: "Recent log lines of a pm2 process, Docker container or systemd service.", props: json!({"host": s(HOST), "kind": s("pm2, docker or systemd"), "name": s("Process, container or service name from list_services"), "lines": n("How many lines (default 100)")}), required: &["host", "kind", "name"], need: Read },
         ToolDef { name: "server_overview", desc: "Quick health report: OS, uptime/load, CPU, memory, disks, top processes, listening ports.", props: json!({"host": s(HOST)}), required: &["host"], need: Exec },
         ToolDef { name: "list_directory", desc: "List files and folders on a server (SFTP) with size, date and permissions.", props: json!({"host": s(HOST), "path": s("Folder (default: home)"), "show_hidden": b("Include dot-files (default true)")}), required: &["host"], need: Read },
         ToolDef { name: "read_file", desc: "Read a text file from a server.", props: json!({"host": s(HOST), "path": s("File path"), "max_bytes": n("Limit (default 200000)")}), required: &["host", "path"], need: Read },
@@ -1202,21 +1205,60 @@ impl Mcp {
                         Err(e) => tasks.push((h.display_name(), None, Some(e.to_string()))),
                     }
                 }
-                let mut out = String::new();
+                let mut results: Vec<(String, String, bool)> = vec![];
                 for (label, jh, err) in tasks {
-                    out.push_str(&format!("===== {label} =====\n"));
-                    match (jh, err) {
+                    let (text, ok) = match (jh, err) {
                         (Some(j), _) => match j.await {
-                            Ok(Ok(r)) => out.push_str(&exec_text(&r)),
-                            Ok(Err(e)) => out.push_str(&format!("error: {e}\n")),
-                            Err(e) => out.push_str(&format!("error: {e}\n")),
+                            Ok(Ok(r)) => (exec_text(&r), r.exit_code == Some(0)),
+                            Ok(Err(e)) => (format!("error: {e}\n"), false),
+                            Err(e) => (format!("error: {e}\n"), false),
                         },
-                        (None, Some(e)) => out.push_str(&format!("error: {e}\n")),
-                        _ => {}
-                    }
-                    out.push('\n');
+                        (None, Some(e)) => (format!("error: {e}\n"), false),
+                        _ => (String::new(), false),
+                    };
+                    results.push((label, text, ok));
                 }
-                Ok(Value::String(out))
+                Ok(Value::String(crate::fleet::as_text(&crate::fleet::group(&results))))
+            }
+            "server_state" => {
+                let h = self.host(v, arg(a, "host")?)?;
+                let history = crate::inventory::load(&h.id);
+                let fresh = history.last().and_then(|s| chrono::NaiveDateTime::parse_from_str(&s.at, "%Y-%m-%d %H:%M:%S").ok()).is_some_and(|t| (chrono::Local::now().naive_local() - t).num_minutes() < 60);
+                if fresh && !a["refresh"].as_bool().unwrap_or(false) {
+                    let n = history.len();
+                    return Ok(crate::inventory_page::summary(&history[n - 1], if n > 1 { history.get(n - 2) } else { None }));
+                }
+                let (snap, prev) = crate::inventory::scan(&h, v).await?;
+                Ok(crate::inventory_page::summary(&snap, prev.as_ref()))
+            }
+            "list_services" | "service_logs" => {
+                use crate::services::Kind;
+                let parse = |k: &str| match k.trim().to_lowercase().as_str() {
+                    "pm2" => Some(Kind::Pm2),
+                    "docker" => Some(Kind::Docker),
+                    "systemd" | "systemctl" | "service" => Some(Kind::Systemd),
+                    _ => None,
+                };
+                let h = self.host(v, arg(a, "host")?)?;
+                let handle = self.ssh(&h, v).await?;
+                if name == "service_logs" {
+                    let kind = parse(arg(a, "kind")?).ok_or_else(|| anyhow!("kind must be pm2, docker or systemd"))?;
+                    let lines = a["lines"].as_u64().unwrap_or(100).clamp(1, 2000) as u32;
+                    return Ok(Value::String(crate::services::logs(&handle, kind, arg(a, "name")?, lines).await?));
+                }
+                let mut kinds: Vec<Kind> = str_list(a, "kinds").iter().filter_map(|k| parse(k)).collect();
+                if kinds.is_empty() {
+                    kinds = vec![Kind::Pm2, Kind::Docker, Kind::Systemd];
+                }
+                let l = crate::services::fetch(&handle, &kinds).await;
+                let show = |r: &Option<std::result::Result<Vec<crate::services::Service>, String>>, only_active: bool| -> Value {
+                    match r {
+                        None => Value::Null,
+                        Some(Err(e)) => json!({"error": e}),
+                        Some(Ok(v)) => json!(v.iter().filter(|s| !only_active || s.running || s.failed).map(|s| json!({"name": s.name, "status": s.status, "running": s.running, "failed": s.failed, "cpu_percent": s.cpu, "memory_bytes": s.mem, "restarts": s.restarts, "uptime": s.uptime, "detail": s.detail})).collect::<Vec<_>>()),
+                    }
+                };
+                Ok(json!({"host": h.display_name(), "pm2": show(&l.pm2, false), "docker": show(&l.docker, false), "systemd_running_or_failed": show(&l.systemd, true)}))
             }
             "server_overview" => {
                 let h = self.host(v, arg(a, "host")?)?;

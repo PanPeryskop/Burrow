@@ -540,7 +540,102 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
         if hosts.is_empty() {
             ui.label(RichText::new("Add a host first.").color(pal::MUTED()));
         }
+        ui.add_space(16.0);
+        certs_card(app, ui);
     });
+}
+
+fn certs_card(app: &mut App, ui: &mut egui::Ui) {
+    let (results, checking, at) = {
+        let w = app.certs.lock().unwrap();
+        (w.results.clone(), w.checking, w.at)
+    };
+    let domains = crate::certs::domains(&app.vault);
+    let mut remove: Option<String> = None;
+    let mut add = false;
+    let mut check = false;
+    kit::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            kit::heading(ui, "Certificates");
+            if checking {
+                ui.spinner();
+            } else if let Some(t) = at.filter(|_| !domains.is_empty()) {
+                let mins = t.elapsed().as_secs() / 60;
+                ui.label(RichText::new(if mins < 1 { "checked just now".to_string() } else { format!("checked {mins} min ago") }).size(12.0).color(pal::MUTED()));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!checking && !domains.is_empty(), egui::Button::new(format!("{}  Check now", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() {
+                    check = true;
+                }
+            });
+        });
+        ui.label(RichText::new(format!("Burrow checks the HTTPS certificates of your apps' domains and the ones you add, from this computer, twice a day, and warns you {} days before one expires.", crate::certs::WARN_DAYS)).size(12.0).color(pal::MUTED()));
+        ui.add_space(8.0);
+        let watched: Vec<String> = app.vault.settings.watched_domains.clone();
+        for d in &domains {
+            let r = results.iter().find(|r| &r.domain == d);
+            ui.horizontal(|ui| {
+                let (text, color) = match r {
+                    None => ("not checked yet".to_string(), pal::MUTED()),
+                    Some(r) => match (&r.error, r.days_left()) {
+                        (Some(e), _) => (e.clone(), pal::DANGER()),
+                        (_, Some(n)) if r.problem.is_some() && n >= 0 => (format!("{} · {n} days left", r.problem.clone().unwrap_or_default()), pal::DANGER()),
+                        (_, Some(n)) if n < 0 => (format!("expired {} days ago", -n), pal::DANGER()),
+                        (_, Some(n)) if n < crate::certs::WARN_DAYS => (format!("expires in {n} days"), pal::DANGER()),
+                        (_, Some(n)) if n < 30 => (format!("{n} days left"), pal::WARN()),
+                        (_, Some(n)) => (format!("{n} days left"), pal::OK()),
+                        _ => ("unknown".to_string(), pal::MUTED()),
+                    },
+                };
+                ui.label(RichText::new("\u{25CF}").color(color));
+                ui.allocate_ui_with_layout(Vec2::new(260.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_width(260.0);
+                    ui.add(egui::Label::new(RichText::new(d).monospace().size(12.5).color(pal::TEXT())).truncate());
+                });
+                ui.label(RichText::new(text).size(12.5).color(color));
+                if let Some(e) = r.and_then(|r| r.expires) {
+                    ui.label(RichText::new(e.with_timezone(&chrono::Local).format("until %Y-%m-%d").to_string()).size(11.5).color(pal::MUTED()));
+                }
+                let from_app = app.vault.apps.iter().any(|a| crate::certs::clean_domain(&a.domain).map(|(h, _)| h) == crate::certs::clean_domain(d).map(|(h, _)| h));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if from_app {
+                        ui.label(RichText::new("from Apps").size(11.5).color(pal::MUTED()));
+                    } else if watched.iter().any(|w| crate::certs::clean_domain(w).map(|(h, p)| if p == 443 { h } else { format!("{h}:{p}") }).as_deref() == Some(d.as_str())) && kit::ghost(ui, egui::Button::new(RichText::new("\u{00D7}").size(14.0)).frame(false)).on_hover_text("Stop watching").clicked() {
+                        remove = Some(d.clone());
+                    }
+                });
+            });
+        }
+        if domains.is_empty() {
+            ui.label(RichText::new("No domains yet. Add one below, or give an app a domain on the Apps page.").size(12.5).color(pal::MUTED()));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let r = ui.add(kit::field(&mut app.pages.cert_input).hint_text("example.com").desired_width(240.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let valid = crate::certs::clean_domain(&app.pages.cert_input).is_some();
+            if ui.add_enabled(valid, egui::Button::new(format!("{}  Watch domain", egui_phosphor::regular::PLUS))).clicked() || (enter && valid) {
+                add = true;
+            }
+        });
+    });
+    if let Some(d) = remove {
+        app.vault.settings.watched_domains.retain(|w| crate::certs::clean_domain(w).map(|(h, p)| if p == 443 { h } else { format!("{h}:{p}") }).as_deref() != Some(d.as_str()));
+        app.dirty = true;
+    }
+    if add {
+        let d = app.pages.cert_input.trim().to_string();
+        app.pages.cert_input.clear();
+        if !app.vault.settings.watched_domains.contains(&d) {
+            app.vault.settings.watched_domains.push(d);
+            app.dirty = true;
+        }
+        check = true;
+    }
+    if check {
+        crate::certs::run(&app.certs, ui.ctx(), crate::certs::domains(&app.vault));
+    }
 }
 
 #[cfg(test)]

@@ -21,7 +21,6 @@ pub struct PageState {
     pub snip_edit: Option<(Snippet, bool)>,
     pub run_hosts: HashSet<String>,
     pub run_results: Arc<Mutex<Vec<(String, String, bool)>>>,
-    pub backup_pw: String,
     pub agent_log: Vec<model::AgentLogEntry>,
     pub agent_log_at: Option<Instant>,
     pub delete_host: Option<String>,
@@ -32,6 +31,12 @@ pub struct PageState {
     pub monitor: crate::apps_page::MonitorState,
     pub agent_chat: crate::agent_page::AgentChatState,
     pub changes: crate::changes_page::ChangesState,
+    pub services: crate::services_page::ServicesState,
+    pub inventory: crate::inventory_page::InventoryState,
+    pub editors: Option<Vec<crate::remote_edit::Editor>>,
+    pub cert_input: String,
+    pub bundle: crate::bundle_page::BundleState,
+    pub custom_editor: bool,
 }
 
 /// One-click MCP setup state, filled in by a background thread.
@@ -159,6 +164,8 @@ pub fn vault(app: &mut App, ui: &mut egui::Ui) {
             Page::Logs => logs_page(app, ui),
             Page::Apps => crate::apps_page::apps_page(app, ui),
             Page::Monitor => crate::apps_page::monitor_page(app, ui),
+            Page::Services => crate::services_page::services_page(app, ui),
+            Page::Inventory => crate::inventory_page::inventory_page(app, ui),
             Page::Agents => agents_page(app, ui),
             Page::Changes => crate::changes_page::changes_page(app, ui),
             Page::AgentChat => crate::agent_page::agent_page(app, ui),
@@ -172,6 +179,8 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui) {
         ("\u{E560}", "Hosts", Page::Hosts),
         ("\u{E3FE}", "Apps", Page::Apps),
         ("\u{E154}", "Monitor", Page::Monitor),
+        (egui_phosphor::regular::STACK, "Services", Page::Services),
+        (egui_phosphor::regular::CLIPBOARD_TEXT, "Server state", Page::Inventory),
         ("\u{E2D6}", "Keychain", Page::Keychain),
         ("\u{E0A0}", "Port Forwarding", Page::Forwarding),
         ("\u{E860}", "Snippets", Page::Snippets),
@@ -445,8 +454,26 @@ fn host_menu(app: &mut App, resp: &egui::Response, h: &Host) {
             app.connect(h);
             ui.close_menu();
         }
+        let persistent_default = app.vault.settings.persistent_terminals;
+        let other = if persistent_default { ">_  Open a normal terminal" } else { "\u{221E}  Open a persistent terminal (tmux)" };
+        if ui.button(other).on_hover_text("A persistent terminal keeps running on the server when the connection drops or Burrow closes").clicked() {
+            app.open_terminal(h, None, (!persistent_default).then(crate::persist::new_name));
+            ui.close_menu();
+        }
+        if ui.button("\u{221E}  Persistent terminals…").clicked() {
+            app.show_kept(h);
+            ui.close_menu();
+        }
         if ui.button("\u{E24A}  Browse files (SFTP)").clicked() {
             app.open_sftp(Some(h));
+            ui.close_menu();
+        }
+        if ui.button(format!("{}  Services (pm2, Docker, systemd)", egui_phosphor::regular::STACK)).clicked() {
+            crate::services_page::open_for(app, &h.id, None);
+            ui.close_menu();
+        }
+        if ui.button(format!("{}  Server state (what changed)", egui_phosphor::regular::CLIPBOARD_TEXT)).clicked() {
+            crate::inventory_page::open_for(app, &h.id);
             ui.close_menu();
         }
         ui.separator();
@@ -1110,14 +1137,59 @@ fn snippets_page(app: &mut App, ui: &mut egui::Ui) {
                     app.pages.run_results.lock().unwrap().clear();
                 }
             });
-            for (host, out, ok) in results {
-                egui::CollapsingHeader::new(RichText::new(format!("{} {host}", if ok { "\u{E182}" } else { "\u{E4F6}" })).color(if ok { pal::OK() } else { pal::DANGER() }))
+            let done: Vec<(String, String, bool)> = results.iter().filter(|r| !r.0.ends_with("(running…)")).cloned().collect();
+            let running: Vec<String> = results.iter().filter(|r| r.0.ends_with("(running…)")).map(|r| r.0.trim_end_matches(" (running…)").to_string()).collect();
+            if !running.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(format!("Waiting for {}", running.join(", "))).color(pal::MUTED()));
+                });
+            }
+            let groups = crate::fleet::group(&done);
+            let head = crate::fleet::summary(&groups);
+            if !head.is_empty() {
+                ui.label(RichText::new(head).strong().color(if groups.len() == 1 { pal::OK() } else { pal::WARN() }));
+                ui.add_space(4.0);
+            }
+            let common = groups.first().map(|g| g.output.clone()).unwrap_or_default();
+            for (gi, g) in groups.iter().enumerate() {
+                let who = if g.hosts.len() > 3 { format!("{}, {} and {} more", g.hosts[0], g.hosts[1], g.hosts.len() - 2) } else { g.hosts.join(", ") };
+                let note = if g.hosts.len() > 1 { format!("  ·  {} servers, same output", g.hosts.len()) } else { String::new() };
+                let title = format!("{} {who}{note}", if g.ok { "\u{E182}" } else { "\u{E4F6}" });
+                egui::CollapsingHeader::new(RichText::new(title).color(if g.ok { pal::OK() } else { pal::DANGER() }))
+                    .id_salt(("run-group", gi))
                     .default_open(true)
                     .show(ui, |ui| {
+                        if g.hosts.len() > 3 {
+                            ui.label(RichText::new(g.hosts.join(", ")).size(11.5).color(pal::MUTED()));
+                        }
                         egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(out).monospace().size(12.0).color(pal::TEXT()));
+                            ui.label(RichText::new(&g.output).monospace().size(12.0).color(pal::TEXT()));
                         });
+                        if gi > 0 {
+                            egui::CollapsingHeader::new(RichText::new("Difference from the most common output").size(12.0).color(pal::MUTED())).id_salt(("run-diff", gi)).show(ui, |ui| {
+                                let lines = crate::undo::compact_diff(&crate::undo::line_diff(&common, &g.output), 2);
+                                egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for l in lines {
+                                        match l {
+                                            None => {
+                                                ui.label(RichText::new("   ⋯").monospace().size(12.0).color(pal::MUTED()));
+                                            }
+                                            Some((k, t)) => {
+                                                let c = match k {
+                                                    '+' => pal::OK(),
+                                                    '-' => pal::DANGER(),
+                                                    _ => pal::MUTED(),
+                                                };
+                                                ui.label(RichText::new(format!("{k} {t}")).monospace().size(12.0).color(c));
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        }
                     });
             }
         }
@@ -1515,10 +1587,72 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.label("Selection");
                 changed |= ui.checkbox(&mut s.copy_on_select, "Copy text as soon as it is selected").changed();
                 ui.end_row();
+                ui.label("Persistence");
+                ui.vertical(|ui| {
+                    changed |= ui.checkbox(&mut s.persistent_terminals, "Keep terminals running on the server (tmux)").changed();
+                    ui.label(RichText::new("Your work survives dropped connections, sleep and closing Burrow. Reattach from the host menu > Persistent terminals. Without this you can still open one from the host menu.").size(11.5).color(pal::MUTED()));
+                });
+                ui.end_row();
             });
             ui.add_space(10.0);
             let theme = &app.themes[s.term_theme.min(app.themes.len() - 1)];
             crate::term::preview(ui, theme, s.font_size);
+        });
+        ui.add_space(10.0);
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            kit::heading(ui, "Files");
+            ui.add_space(4.0);
+            if app.pages.editors.is_none() {
+                app.pages.editors = Some(crate::remote_edit::installed());
+            }
+            let found = app.pages.editors.clone().unwrap_or_default();
+            let s = &mut app.vault.settings;
+            let current = s.external_editor.trim().to_string();
+            let known = current.is_empty() || found.iter().any(|e| e.command == current);
+            if !known {
+                app.pages.custom_editor = true;
+            }
+            let mut rescan = false;
+            egui::Grid::new("files-grid").num_columns(2).spacing([18.0, 8.0]).show(ui, |ui| {
+                ui.label("Editor");
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let shown = if app.pages.custom_editor { "Other command…".to_string() } else { crate::remote_edit::editor_name(&current) };
+                        egui::ComboBox::from_id_salt("editor-pick").width(260.0).selected_text(format!("{}  {shown}", egui_phosphor::regular::CODE)).show_ui(ui, |ui| {
+                            if found.is_empty() {
+                                ui.label(RichText::new("No editors found on this computer").size(12.0).color(pal::MUTED()));
+                            }
+                            for e in &found {
+                                let selected = !app.pages.custom_editor && (e.command == current || (current.is_empty() && e.command == "code"));
+                                let label = if e.command == "code" { format!("{}   (default)", e.name) } else { e.name.to_string() };
+                                let r = ui.selectable_label(selected, label);
+                                let r = if e.command.contains(['/', '\\']) { r.on_hover_text(format!("Found at {}", e.command.trim_matches('\''))) } else { r.on_hover_text(format!("Runs: {}", e.command)) };
+                                if r.clicked() {
+                                    s.external_editor = if e.command == "code" { String::new() } else { e.command.clone() };
+                                    app.pages.custom_editor = false;
+                                    changed = true;
+                                }
+                            }
+                            ui.separator();
+                            if ui.selectable_label(app.pages.custom_editor, "Other command…").clicked() {
+                                app.pages.custom_editor = true;
+                            }
+                        });
+                        if kit::ghost(ui, egui::Button::new(RichText::new(egui_phosphor::regular::ARROW_CLOCKWISE).size(14.0)).frame(false)).on_hover_text("Look for installed editors again").clicked() {
+                            rescan = true;
+                        }
+                    });
+                    if app.pages.custom_editor {
+                        changed |= ui.add(kit::field(&mut s.external_editor).hint_text("e.g. nvim-qt or \"C:\\Tools\\editor.exe\" --wait").desired_width(300.0)).changed();
+                    }
+                    ui.label(RichText::new(format!("Open in {} on a server file opens a copy and uploads every save back to the server.", crate::remote_edit::editor_name(&s.external_editor))).size(11.5).color(pal::MUTED()));
+                });
+                ui.end_row();
+            });
+            if rescan {
+                app.pages.editors = None;
+            }
         });
         ui.add_space(10.0);
         kit::card_frame().show(ui, |ui| {
@@ -1572,42 +1706,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         ui.add_space(10.0);
-        kit::card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            kit::heading(ui, "Backup & move to another computer");
-            ui.label(RichText::new("Everything (hosts, passwords, keys, snippets, tunnels) in one file, locked with a password. Keep it in OneDrive or Dropbox to carry it around.").size(12.0).color(pal::MUTED()));
-            ui.horizontal(|ui| {
-                ui.label("Backup password");
-                ui.add(kit::field(&mut app.pages.backup_pw).password(true).desired_width(200.0));
-            });
-            ui.horizontal(|ui| {
-                if ui.add(kit::primary_button("Export backup…")).clicked() {
-                    match model::export_encrypted(&app.vault, &app.pages.backup_pw) {
-                        Ok(text) => {
-                            if let Some(p) = rfd::FileDialog::new().set_file_name("burrow-backup.json").save_file() {
-                                match std::fs::write(&p, text) {
-                                    Ok(_) => app.toast(format!("Backup saved to {}", p.display()), true),
-                                    Err(e) => app.toast(e.to_string(), false),
-                                }
-                            }
-                        }
-                        Err(e) => app.toast(e.to_string(), false),
-                    }
-                }
-                if ui.button("Import backup…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Backup", &["json"]).pick_file() {
-                        match std::fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|t| model::import_encrypted(&t, &app.pages.backup_pw)) {
-                            Ok(v) => {
-                                let n = model::merge(&mut app.vault, v);
-                                app.save();
-                                app.toast(format!("Imported {n} item(s)"), true);
-                            }
-                            Err(e) => app.toast(e.to_string(), false),
-                        }
-                    }
-                }
-            });
-        });
+        crate::bundle_page::card(app, ui);
         ui.add_space(10.0);
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1670,20 +1769,35 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         return;
     }
     ui.horizontal(|ui| {
-        let mut tabs = vec![("\u{E860}", "Snippets"), ("\u{E2CE}", "Session"), ("\u{E6C8}", "Look"), (egui_phosphor::regular::ROBOT, "Agent: Claude Code or Codex that sees this terminal")];
+        let mut tabs: Vec<(u8, &str, &str)> = vec![
+            (0, "\u{E860}", "Snippets"),
+            (1, "\u{E2CE}", "Session"),
+            (5, egui_phosphor::regular::STACK, "Running: pm2, Docker and failed services on this server"),
+            (2, "\u{E6C8}", "Look"),
+            (3, egui_phosphor::regular::ROBOT, "Agent: Claude Code or Codex that sees this terminal"),
+        ];
         if app.vault.settings.ai.enabled {
-            tabs.push((egui_phosphor::regular::SPARKLE, "AI helper: explain errors, write commands (Ctrl+Shift+Space)"));
+            tabs.push((4, egui_phosphor::regular::SPARKLE, "AI helper: explain errors, write commands (Ctrl+Shift+Space)"));
         }
-        for (i, (icon, tip)) in tabs.iter().enumerate() {
-            let sel = app.side_tab == i as u8;
-            if kit::icon_toggle(ui, icon, sel, Vec2::new(38.0, 30.0)).on_hover_text(*tip).clicked() {
-                app.side_tab = i as u8;
+        let running = crate::services_page::has_running(app, &s.host.id);
+        for (id, icon, tip) in tabs {
+            let sel = app.side_tab == id;
+            let r = kit::icon_toggle(ui, icon, sel, Vec2::new(38.0, 30.0)).on_hover_text(tip);
+            if id == 5 && running && !sel {
+                ui.painter().circle_filled(r.rect.right_top() + Vec2::new(-6.0, 6.0), 3.5, pal::OK());
+            }
+            if r.clicked() {
+                app.side_tab = id;
             }
         }
     });
     ui.add_space(10.0);
     if app.side_tab == 3 {
         crate::agent_page::side_agent_tab(app, ui, s);
+        return;
+    }
+    if app.side_tab == 5 {
+        crate::services_page::running_tab(app, ui, s);
         return;
     }
     if app.side_tab == 4 && app.vault.settings.ai.enabled {
@@ -1734,6 +1848,15 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
             ui.label(RichText::new(format!("Opened {}", s.started)).size(12.0).color(pal::MUTED()));
             if s.by_agent {
                 ui.label(RichText::new("\u{EB5A} Opened by an AI agent").color(pal::WARN()));
+            }
+            if s.tmux.is_some() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("\u{221E}  Persistent terminal").strong().color(pal::ACCENT()));
+                ui.label(RichText::new("It keeps running on the server in tmux. Closing this tab or losing the connection leaves it running; type exit to end it.").size(12.0).color(pal::MUTED()));
+                if ui.button("\u{221E}  All persistent terminals here").clicked() {
+                    let h = s.host.clone();
+                    app.show_kept(&h);
+                }
             }
             ui.add_space(10.0);
             if ui.button("\u{E24A}  Browse files on this server").clicked() {

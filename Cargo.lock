@@ -661,7 +661,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burrow"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -683,6 +683,7 @@ dependencies = [
  "rfd",
  "russh",
  "russh-sftp",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -692,6 +693,7 @@ dependencies = [
  "ureq",
  "uuid",
  "vt100",
+ "webpki-roots 0.26.11",
  "windows-sys 0.59.0",
  "winresource",
 ]

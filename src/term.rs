@@ -482,7 +482,18 @@ pub fn show(
             let lines = view.scroll_acc.trunc() as i32;
             view.scroll_acc -= lines as f32;
             if lines != 0 {
-                if parser.screen().alternate_screen() {
+                let mode = parser.screen().mouse_protocol_mode();
+                if mode != vt100::MouseProtocolMode::None {
+                    let (row, col) = ui.input(|i| i.pointer.hover_pos()).map(&to_cell).unwrap_or((0, 0));
+                    let button: u32 = if lines > 0 { 64 } else { 65 };
+                    for _ in 0..lines.unsigned_abs().min(10) {
+                        if parser.screen().mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr {
+                            out.input.extend_from_slice(format!("\x1b[<{button};{};{}M", col + 1, row + 1).as_bytes());
+                        } else {
+                            out.input.extend_from_slice(&[0x1b, b'[', b'M', (32 + button) as u8, (33 + col.min(222)) as u8, (33 + row.min(222)) as u8]);
+                        }
+                    }
+                } else if parser.screen().alternate_screen() {
                     let k = if lines > 0 { "\x1b[A" } else { "\x1b[B" };
                     for _ in 0..lines.unsigned_abs().min(10) {
                         out.input.extend_from_slice(k.as_bytes());

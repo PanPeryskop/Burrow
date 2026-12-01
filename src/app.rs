@@ -23,6 +23,8 @@ pub enum Page {
     AgentChat,
     Apps,
     Monitor,
+    Services,
+    Inventory,
     Settings,
 }
 
@@ -89,6 +91,9 @@ pub struct App {
     pub side_agents: std::collections::HashMap<u64, u64>,
     pub side_views: std::collections::HashMap<u64, TermView>,
     pub held: Option<HeldCmd>,
+    pub kept: std::sync::Arc<std::sync::Mutex<crate::persist::Manager>>,
+    pub certs: std::sync::Arc<std::sync::Mutex<crate::certs::Watch>>,
+    started: Instant,
     pub ai: crate::ai::AiState,
     pub notes: crate::update::Notes,
     look: Option<(usize, [u8; 3], u32)>,
@@ -119,6 +124,7 @@ impl App {
         }
         crate::shared::start_bridge(shared.clone());
         crate::undo::prune_old(&shared.rt);
+        std::thread::spawn(crate::remote_edit::prune_temp);
         let notes = crate::update::Notes::default();
         let last_seen = vault.settings.last_seen_version.clone();
         if vault.settings.check_updates && !last_seen.is_empty() && crate::update::newer(env!("CARGO_PKG_VERSION"), &last_seen) {
@@ -164,10 +170,16 @@ impl App {
             side_agents: Default::default(),
             side_views: Default::default(),
             held: None,
+            kept: Default::default(),
+            certs: Default::default(),
+            started: Instant::now(),
             ai: Default::default(),
             notes,
             look: None,
         };
+        if let Some(f) = crate::bundle::OPEN_FILE.get() {
+            crate::bundle_page::start_import(&mut app, std::path::PathBuf::from(f));
+        }
         if app.vault.settings.last_seen_version != env!("CARGO_PKG_VERSION") && !app.vault.broken {
             app.vault.settings.last_seen_version = env!("CARGO_PKG_VERSION").to_string();
             app.dirty = true;
@@ -320,7 +332,12 @@ impl App {
     }
 
     pub fn connect_with(&mut self, host: &Host, initial: Option<String>) {
-        let s = self.shared.open_session(host.clone(), self.vault.clone(), false, initial);
+        let tmux = self.vault.settings.persistent_terminals.then(crate::persist::new_name);
+        self.open_terminal(host, initial, tmux);
+    }
+
+    pub fn open_terminal(&mut self, host: &Host, initial: Option<String>, tmux: Option<String>) {
+        let s = self.shared.open_session(host.clone(), self.vault.clone(), false, initial, tmux);
         self.tabs.push(Tab::Term { sess: s.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false, split: None });
         self.active = self.tabs.len() - 1;
     }
@@ -394,7 +411,41 @@ impl App {
 
     // ----- background bookkeeping -----
 
+    fn watch_certs(&mut self, ctx: &egui::Context) {
+        let (checking, at, warn) = {
+            let w = self.certs.lock().unwrap();
+            (w.checking, w.at, if w.warned || w.checking { vec![] } else { w.results.iter().filter(|r| r.needs_attention()).cloned().collect::<Vec<_>>() })
+        };
+        if !warn.is_empty() {
+            self.certs.lock().unwrap().warned = true;
+            let list: Vec<String> = warn
+                .iter()
+                .map(|r| match (r.days_left(), &r.error) {
+                    (_, Some(_)) => format!("{} (could not check)", r.domain),
+                    _ if r.problem.is_some() && r.days_left().is_some_and(|d| d >= 0) => format!("{} ({})", r.domain, r.problem.clone().unwrap_or_default()),
+                    (Some(d), _) if d < 0 => format!("{} (expired)", r.domain),
+                    (Some(d), _) => format!("{} ({d} days left)", r.domain),
+                    _ => r.domain.clone(),
+                })
+                .collect();
+            self.toast(format!("Certificates need attention: {}. See Monitor.", list.join(", ")), false);
+        }
+        let due = match at {
+            None => self.started.elapsed() > Duration::from_secs(6),
+            Some(t) => t.elapsed() > Duration::from_secs(12 * 3600),
+        };
+        if due && !checking {
+            let domains = crate::certs::domains(&self.vault);
+            if domains.is_empty() {
+                self.certs.lock().unwrap().at = Some(Instant::now());
+            } else {
+                crate::certs::run(&self.certs, ctx, domains);
+            }
+        }
+    }
+
     fn housekeeping(&mut self, ctx: &egui::Context) {
+        self.watch_certs(ctx);
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
                 AppEvent::Connected { host, known, kind, by_agent } => {
@@ -506,7 +557,7 @@ impl App {
                                 SessState::Connecting => "",
                                 SessState::Closed(_) => "\u{E4E0} ",
                             };
-                            let agent = if s.by_agent { "\u{EB5A} " } else { "" };
+                            let agent = if s.by_agent { "\u{EB5A} " } else if s.tmux.is_some() { "\u{221E} " } else { "" };
                             prod = self.is_production(&s);
                             (format!("{agent}{dot}{}", s.host.display_name()), Some(s.host.color), true, st == SessState::Connecting)
                         }
@@ -821,7 +872,8 @@ impl App {
             return;
         }
         let host = self.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
-        let ns = self.shared.open_session(host, self.vault.clone(), false, None);
+        let tmux = s.tmux.as_ref().map(|_| crate::persist::new_name());
+        let ns = self.shared.open_session(host, self.vault.clone(), false, None, tmux);
         if let Some(Tab::Term { split, .. }) = self.tabs.get_mut(idx) {
             *split = Some((ns.id, TermView { focus_next: true, ..Default::default() }));
         }
@@ -837,7 +889,7 @@ impl App {
             Some(spec) => self.shared.open_local(spec),
             None => {
                 let host = self.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
-                self.shared.open_session(host, self.vault.clone(), false, None)
+                self.shared.open_session(host, self.vault.clone(), false, None, s.tmux.clone())
             }
         };
         if let Some(a) = agent {
@@ -888,10 +940,13 @@ impl App {
             ("Logs", Page::Logs),
             ("Apps", Page::Apps),
             ("Monitor", Page::Monitor),
+            ("Services (pm2, Docker, systemd)", Page::Services),
+            ("Server state (what changed)", Page::Inventory),
             ("AI agents (MCP)", Page::Agents),
             ("Agent changes (undo)", Page::Changes),
             ("Agent chat (Claude Code, Codex)", Page::AgentChat),
             ("Settings", Page::Settings),
+            ("Move to another computer (export, import)", Page::Settings),
         ] {
             if q.is_empty() || name.to_lowercase().contains(&q.to_lowercase()) {
                 items.push((format!("\u{E272} {name}"), "open".into(), Item::Action(name, page)));
@@ -1052,6 +1107,89 @@ impl App {
                     self.dirty = true;
                 }
             }
+        }
+    }
+
+    pub fn show_kept(&mut self, host: &Host) {
+        crate::persist::refresh(&self.kept, &self.shared.rt, &self.shared.ctx, host.clone(), self.vault.clone());
+    }
+
+    fn kept_ui(&mut self, ctx: &egui::Context) {
+        let (host, loading, result, busy) = {
+            let m = self.kept.lock().unwrap();
+            (m.host.clone(), m.loading, m.result.clone(), m.busy.clone())
+        };
+        let Some(host) = host else { return };
+        let mut close = false;
+        let mut attach: Option<String> = None;
+        let mut kill: Option<String> = None;
+        let mut new_one = false;
+        crate::changes_page::modal(ctx, "kept-terminals", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("\u{221E}  Persistent terminals on {}", host.display_name())).strong().size(16.0).color(pal::TEXT()));
+                if loading {
+                    ui.spinner();
+                }
+            });
+            ui.label(RichText::new("These keep running on the server in tmux, even when Burrow is closed or the connection drops. Attach to pick one up again.").size(12.0).color(pal::MUTED()));
+            ui.add_space(10.0);
+            match &result {
+                None => {
+                    ui.spinner();
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).color(pal::DANGER()));
+                }
+                Some(Ok(list)) if list.is_empty() => {
+                    ui.label(RichText::new("None yet. Open one with the button below.").color(pal::MUTED()));
+                }
+                Some(Ok(list)) => {
+                    for k in list {
+                        ui.horizontal(|ui| {
+                            let (dot, tip) = if k.attached { (pal::OK(), "open in a terminal right now") } else { (pal::MUTED(), "running in the background") };
+                            ui.label(RichText::new("\u{25CF}").color(dot)).on_hover_text(tip);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(RichText::new(&k.name).strong().color(pal::TEXT()));
+                                let what = if k.command.is_empty() { String::new() } else { format!(" · running {}", k.command) };
+                                ui.label(RichText::new(format!("since {}{what}", k.created)).size(11.5).color(pal::MUTED()));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_enabled(busy.is_none(), egui::Button::new("End")).on_hover_text("Stop it and everything running in it").clicked() {
+                                    kill = Some(k.name.clone());
+                                }
+                                if ui.add(kit::primary_button("Attach")).clicked() {
+                                    attach = Some(k.name.clone());
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("\u{221E}  New persistent terminal").clicked() {
+                    new_one = true;
+                }
+                if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            });
+        });
+        if let Some(name) = attach {
+            self.open_terminal(&host, None, Some(name));
+            close = true;
+        }
+        if new_one {
+            self.open_terminal(&host, None, Some(crate::persist::new_name()));
+            close = true;
+        }
+        if let Some(name) = kill {
+            crate::persist::kill(&self.kept, &self.shared.rt, &self.shared.ctx, host.clone(), self.vault.clone(), name);
+        }
+        if close {
+            *self.kept.lock().unwrap() = Default::default();
         }
     }
 
@@ -1341,6 +1479,9 @@ impl eframe::App for App {
         self.palette_ui(ctx);
         self.paste_confirm_ui(ctx);
         self.held_ui(ctx);
+        self.kept_ui(ctx);
+        crate::services_page::dialogs(self, ctx);
+        crate::bundle_page::dialogs(self, ctx);
         self.notes_ui(ctx);
         self.approvals_ui(ctx);
         self.toasts_ui(ctx);

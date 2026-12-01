@@ -220,6 +220,34 @@ pub fn load_blob(session: &str, name: &str) -> Result<Vec<u8>> {
     Ok(base64::engine::general_purpose::STANDARD.decode(crate::secure::open(&text)?.trim())?)
 }
 
+pub fn blob_names(session: &str) -> Vec<String> {
+    if !safe_id(session) {
+        return vec![];
+    }
+    std::fs::read_dir(blob_dir(session)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| safe_id(n)).collect()
+}
+
+pub fn write_blob(session: &str, name: &str, data: &[u8]) -> Result<()> {
+    if !safe_id(session) || !safe_id(name) {
+        bail!("bad backup name");
+    }
+    let d = blob_dir(session);
+    std::fs::create_dir_all(&d)?;
+    crate::secure::restrict_dir(&d);
+    let sealed = crate::secure::seal(&base64::engine::general_purpose::STANDARD.encode(data))?;
+    crate::secure::write_private(&d.join(name), sealed.as_bytes())?;
+    Ok(())
+}
+
+pub fn save_status_all(session: &str, all: &HashMap<String, Status>) {
+    if !safe_id(session) {
+        return;
+    }
+    if let Ok(t) = serde_json::to_string_pretty(all) {
+        let _ = crate::secure::write_private(&status_path(session), t.as_bytes());
+    }
+}
+
 pub fn load_status(id: &str) -> HashMap<String, Status> {
     std::fs::read_to_string(status_path(id)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }

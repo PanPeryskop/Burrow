@@ -37,7 +37,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn open_session(self: &Arc<Self>, host: Host, vault: Vault, by_agent: bool, initial: Option<String>) -> Arc<TermSession> {
+    pub fn open_session(self: &Arc<Self>, host: Host, vault: Vault, by_agent: bool, initial: Option<String>, tmux: Option<String>) -> Arc<TermSession> {
         let ctx = self.ctx.clone();
         let sess = ssh::spawn_session(
             &self.rt,
@@ -49,6 +49,7 @@ impl Shared {
             self.events.clone(),
             move || ctx.request_repaint(),
             by_agent,
+            tmux,
         );
         if let Some(cmd) = initial {
             sess.send(format!("{cmd}\r"));
@@ -262,7 +263,7 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
             let r = p["host"].as_str().unwrap_or("");
             let host = vault.find_host(r).cloned().ok_or_else(|| anyhow!("No saved host matches “{r}”"))?;
             let initial = p["command"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
-            let s = shared.open_session(host, vault, true, initial);
+            let s = shared.open_session(host, vault, true, initial, None);
             shared.requests.lock().unwrap().push(UiRequest::FocusSession(s.id));
             // give it a moment to connect so the agent gets a useful answer
             let start = Instant::now();

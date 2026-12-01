@@ -1,9 +1,11 @@
 [package]
 name = "burrow"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.95"
 description = "SSH terminal, SFTP and tunnels with a built-in MCP server for AI agents"
+license = "MIT"
+repository = "https://github.com/PanPeryskop/burrow"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "accesskit", "x11", "wayland"] }
@@ -29,6 +31,8 @@ raw-window-handle = "0.6"
 egui-phosphor = "0.9"
 tar = "0.4"
 ureq = { version = "2", features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
 flate2 = "1"
 sha2 = "0.10"
 portable-pty = "0.9"
@@ -68,6 +72,11 @@ category = "DeveloperTool"
 icons = ["assets/icon.png", "assets/icon.ico"]
 out-dir = "dist"
 before-packaging-command = "cargo build --release"
+
+[[package.metadata.packager.file-associations]]
+extensions = ["burrow"]
+name = "Burrow data"
+description = "Burrow hosts, keys and settings"
 
 [[package.metadata.packager.binaries]]
 path = "burrow"

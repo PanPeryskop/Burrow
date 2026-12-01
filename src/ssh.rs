@@ -437,6 +437,7 @@ pub struct TermSession {
     pub last_output: Mutex<std::time::Instant>,
     pub started: String,
     pub local: Option<crate::local::LocalSpec>,
+    pub tmux: Option<String>,
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -497,6 +498,7 @@ pub fn spawn_session(
     events: std::sync::mpsc::Sender<AppEvent>,
     repaint: impl Fn() + Send + Sync + 'static,
     by_agent: bool,
+    tmux: Option<String>,
 ) -> Arc<TermSession> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let sess = Arc::new(TermSession {
@@ -510,6 +512,7 @@ pub fn spawn_session(
         last_output: Mutex::new(std::time::Instant::now()),
         started: now(),
         local: None,
+        tmux: tmux.clone(),
     });
     let s = sess.clone();
     rt.spawn(async move {
@@ -544,9 +547,12 @@ pub fn spawn_session(
             let (r, c) = s.parser.lock().unwrap().screen().size();
             ch.request_pty(false, "xterm-256color", c as u32, r as u32, 0, 0, &[])
                 .await?;
-            ch.request_shell(false).await?;
+            match &tmux {
+                Some(name) => ch.exec(false, crate::persist::start_script(Some(name.as_str()).filter(|n| !n.is_empty()))).await?,
+                None => ch.request_shell(false).await?,
+            }
             *s.state.lock().unwrap() = SessState::Connected;
-            if !host.startup_snippet.is_empty() {
+            if !host.startup_snippet.is_empty() && tmux.is_none() {
                 if let Some(sn) = vault.find_snippet(&host.startup_snippet) {
                     let mut cmd = sn.command.clone();
                     cmd.push('\n');

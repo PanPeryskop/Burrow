@@ -444,6 +444,7 @@ enum Msg {
     Done { msg: String, ok: bool, refresh: [bool; 2] },
     EditorLoaded(Result<String>),
     OpenLocal(String),
+    ExternalReady(usize, String, PathBuf, Arc<SftpConn>, Option<u32>),
 }
 
 const TRANSFER_HEAD: f32 = 36.0;
@@ -518,6 +519,7 @@ enum Act {
     CopyPath(usize, Vec<String>),
     DragOut(usize, Vec<String>),
     Dialog(Dialog),
+    OpenExternal(usize, String),
 }
 
 pub struct FilesTab {
@@ -535,6 +537,9 @@ pub struct FilesTab {
     rt: tokio::runtime::Handle,
     acts: Vec<Act>,
     initialised: bool,
+    watches: Vec<crate::remote_edit::Watch>,
+    watch_at: Option<Instant>,
+    editor_label: String,
 }
 
 impl FilesTab {
@@ -555,6 +560,9 @@ impl FilesTab {
             rt: rt.clone(),
             acts: vec![],
             initialised: false,
+            watches: vec![],
+            watch_at: None,
+            editor_label: "VS Code".into(),
         }
     }
 
@@ -739,7 +747,55 @@ impl FilesTab {
                     }
                 }
                 Msg::OpenLocal(p) => open_with_system(&p),
+                Msg::ExternalReady(pane, remote, local, conn, stamp) => {
+                    let name = crate::remote_edit::file_name(&remote);
+                    let opened = match crate::remote_edit::launch(&cx.vault.settings.external_editor, &local) {
+                        Ok(()) => {
+                            cx.toasts.push((format!("Opened {name} in {}. Every save goes back to the server.", self.editor_label), true));
+                            true
+                        }
+                        Err(e) if runs_code(&name) => {
+                            crate::remote_edit::remove_copy(&local);
+                            cx.toasts.push((format!("{e}. {name} is a program, so Burrow won't open it with the default app."), false));
+                            false
+                        }
+                        Err(e) => {
+                            open_with_system(&local.to_string_lossy());
+                            cx.toasts.push((format!("{e}. Opened {name} with the default app instead; saves still go back to the server."), false));
+                            true
+                        }
+                    };
+                    if opened {
+                        self.watches.retain(|w| w.remote != remote || w.pane != pane);
+                        self.watches.push(crate::remote_edit::Watch { pane, remote, conn, tracker: crate::remote_edit::Tracker::new(local), stamp: Arc::new(Mutex::new(stamp)) });
+                    }
+                }
             }
+        }
+        if !self.watches.is_empty() && self.watch_at.is_none_or(|t| t.elapsed() > Duration::from_millis(800)) {
+            self.watch_at = Some(Instant::now());
+            let mut uploads = vec![];
+            for w in self.watches.iter_mut() {
+                if let Some(data) = w.tracker.changed() {
+                    uploads.push((w.conn.clone(), w.remote.clone(), Self::rf(w.pane), w.name(), data, w.stamp.clone()));
+                }
+            }
+            for (c, remote, refresh, name, data, stamp) in uploads {
+                self.spawn_op(refresh, move || async move {
+                    use tokio::io::AsyncWriteExt;
+                    let known = *stamp.lock().unwrap();
+                    let now = c.sftp.metadata(remote.clone()).await.ok().and_then(|m| m.mtime);
+                    if crate::remote_edit::conflict(known, now) {
+                        bail!("{name} was changed on the server after you opened it, so your save was not uploaded. Close it and open it again to get the latest version.");
+                    }
+                    let mut f = c.sftp.create(remote.clone()).await.map_err(|e| anyhow!("Could not upload {name}: {e}"))?;
+                    f.write_all(&data).await?;
+                    f.shutdown().await?;
+                    *stamp.lock().unwrap() = c.sftp.metadata(remote.clone()).await.ok().and_then(|m| m.mtime);
+                    Ok(format!("Uploaded {name}"))
+                });
+            }
+            self.ctx.request_repaint_after(Duration::from_millis(900));
         }
         for t in self.transfers.iter_mut() {
             if t.finished_at.is_none() && t.state.lock().unwrap().is_some() {
@@ -757,8 +813,10 @@ impl FilesTab {
         self.poll(cx);
 
         let full = ui.available_rect_before_wrap();
+        self.editor_label = crate::remote_edit::editor_name(&cx.vault.settings.external_editor);
+        let watch_h = if self.watches.is_empty() { 0.0 } else { 34.0 };
         let transfers_h = self.transfers_height();
-        let body = Rect::from_min_max(full.min, Pos2::new(full.max.x, full.max.y - transfers_h));
+        let body = Rect::from_min_max(full.min, Pos2::new(full.max.x, full.max.y - transfers_h - watch_h));
         let mid = body.center().x;
         let rects = [
             Rect::from_min_max(body.min, Pos2::new(mid - 1.0, body.max.y)),
@@ -770,6 +828,22 @@ impl FilesTab {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rects[i]).id_salt(("pane", self.id, i)));
             child.set_clip_rect(rects[i]);
             self.pane_ui(&mut child, i, cx);
+        }
+        if watch_h > 0.0 {
+            let r = Rect::from_min_max(Pos2::new(full.min.x, full.max.y - transfers_h - watch_h), Pos2::new(full.max.x, full.max.y - transfers_h));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(("watches", self.id)).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            child.painter().rect_filled(r, 0.0, pal::ACCENT().gamma_multiply(0.12));
+            child.painter().hline(r.x_range(), r.top(), (1.0, pal::LINE()));
+            child.add_space(12.0);
+            let names: Vec<String> = self.watches.iter().map(|w| w.name()).collect();
+            child.label(RichText::new(format!("{}  Editing in {}: {}", egui_phosphor::regular::CODE, self.editor_label, names.join(", "))).color(pal::TEXT()));
+            child.label(RichText::new("· every save uploads it to the server").size(12.0).color(pal::MUTED()));
+            child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(10.0);
+                if ui.button("Stop").on_hover_text("Stop uploading changes from these files").clicked() {
+                    self.watches.clear();
+                }
+            });
         }
         if transfers_h > 0.0 {
             let r = Rect::from_min_max(Pos2::new(full.min.x, full.max.y - transfers_h), full.max);
@@ -1141,6 +1215,11 @@ impl FilesTab {
         }
         if !e.is_dir && ui.button("\u{E3B4}  Edit as text").clicked() {
             self.acts.push(Act::Edit(i, e.name.clone()));
+            close = true;
+        }
+        if !e.is_dir && ui.button(format!("{}  Open in {}", egui_phosphor::regular::CODE, self.editor_label)).on_hover_text(if remote { "Edit it in your editor; every save goes back to the server" } else { "Open it in your editor" }).clicked() {
+            let full = self.panes[i].full(&e.name);
+            self.acts.push(Act::OpenExternal(i, full));
             close = true;
         }
         ui.separator();
@@ -1792,9 +1871,11 @@ impl FilesTab {
     }
 
     fn editor_ui(&mut self, ctx: &egui::Context, cx: &mut FilesCx) {
+        let editor_label = self.editor_label.clone();
         let Some(ed) = self.editor.as_mut() else { return };
         let mut open = true;
         let mut save = false;
+        let mut open_external: Option<(usize, String)> = None;
         let dirty = ed.text != ed.original;
         let title = format!("{}{}", if dirty { "● " } else { "" }, ed.path);
         egui::Window::new(title)
@@ -1817,6 +1898,14 @@ impl FilesTab {
                         ed.text = ed.original.clone();
                     }
                     ui.label(RichText::new(format!("{} lines", ed.text.lines().count())).color(pal::MUTED()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = format!("{}  Open in {}", egui_phosphor::regular::CODE, editor_label);
+                        let r = ui.add_enabled(!dirty, egui::Button::new(label));
+                        let r = if dirty { r.on_disabled_hover_text("Save or revert your changes first") } else { r.on_hover_text("Continue in your editor; every save goes back to the server") };
+                        if r.clicked() {
+                            open_external = Some((ed.pane, ed.path.clone()));
+                        }
+                    });
                 });
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut ed.text).code_editor().desired_width(f32::INFINITY).desired_rows(30));
@@ -1843,6 +1932,10 @@ impl FilesTab {
                     Err(e) => cx.toasts.push((e.to_string(), false)),
                 },
             }
+        }
+        if let Some((pane, path)) = open_external {
+            self.acts.push(Act::OpenExternal(pane, path));
+            open = false;
         }
         if !open {
             self.editor = None;
@@ -1914,6 +2007,38 @@ impl FilesTab {
                         ctx.request_repaint();
                     });
                 }
+            }
+            Act::OpenExternal(i, full) => {
+                if self.panes[i].mode == Mode::Local {
+                    if let Err(e) = crate::remote_edit::launch(&cx.vault.settings.external_editor, std::path::Path::new(&full)) {
+                        cx.toasts.push((e.to_string(), false));
+                    }
+                    return;
+                }
+                let Some(c) = self.panes[i].conn() else { return };
+                let name = crate::remote_edit::file_name(&full);
+                let local = match crate::remote_edit::temp_path(&name) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        cx.toasts.push((e.to_string(), false));
+                        return;
+                    }
+                };
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                cx.toasts.push((format!("Opening {name}…"), true));
+                self.rt.spawn(async move {
+                    let prog = Progress::default();
+                    match crate::transfer::download_file(&c.sftp, &full, &local, &prog).await {
+                        Ok(_) => {
+                            let stamp = c.sftp.metadata(full.clone()).await.ok().and_then(|m| m.mtime);
+                            let _ = tx.send(Msg::ExternalReady(i, full, local, c, stamp));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::Done { msg: format!("Could not open {name}: {e}"), ok: false, refresh: [false; 2] });
+                        }
+                    }
+                    ctx.request_repaint();
+                });
             }
             Act::Edit(i, name) => {
                 let full = self.panes[i].full(&name);
