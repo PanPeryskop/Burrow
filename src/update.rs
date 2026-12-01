@@ -63,6 +63,12 @@ fn matches_arch(url: &str) -> bool {
     arm == (std::env::consts::ARCH == "aarch64")
 }
 
+fn names_asset(sums: &str, url: &str, version: &str) -> bool {
+    let file = url.rsplit('/').next().unwrap_or("");
+    let named = sums.split_whitespace().nth(1).map(|n| n.trim_start_matches('*'));
+    named == Some(file) && file.contains(&format!("_{version}_"))
+}
+
 fn parse_checksum(text: &str) -> Option<String> {
     let token = text.split_whitespace().next()?.to_ascii_lowercase();
     (token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit())).then_some(token)
@@ -177,6 +183,9 @@ impl Updater {
                 use std::io::{Read, Write};
                 let sums = agent().get(&sum_url).call()?.into_string()?;
                 verify_signature(sums.as_bytes(), &agent().get(&sig_url).call()?.into_string()?)?;
+                if !names_asset(&sums, &url, &version) {
+                    anyhow::bail!("the signed checksum is for a different file than this release");
+                }
                 let expected = parse_checksum(&sums).ok_or_else(|| anyhow::anyhow!("the release has no valid checksum"))?;
                 let resp = agent().get(&url).call()?;
                 let total: u64 = resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -260,7 +269,7 @@ pub fn pick_releases(list: &serde_json::Value, since: &str, upto: &str) -> Vec<R
         if r.body.is_empty() {
             return true;
         }
-        let dup = seen.contains(&r.body);
+        let dup = seen.iter().any(|b| b.contains(&r.body));
         seen.push(r.body.clone());
         !dup
     });
@@ -370,10 +379,28 @@ mod tests {
     }
 
     #[test]
+    fn notes_repeated_with_fixes_show_once() {
+        let list = serde_json::json!([
+            {"tag_name": "v0.6.1", "body": "Big features
+
+### Fixes
+- small fixes"},
+            {"tag_name": "v0.6.0", "body": "Big features"},
+            {"tag_name": "v0.5.1", "body": "Older"}
+        ]);
+        let v: Vec<String> = super::pick_releases(&list, "0.5.0", "0.6.1").into_iter().map(|r| r.version).collect();
+        assert_eq!(v, ["0.6.1", "0.5.1"]);
+    }
+
+    #[test]
     fn checksum_parse() {
         let h = "a".repeat(64);
         assert_eq!(super::parse_checksum(&format!("{h}  burrow_0.3.0_x64-setup.exe\n")), Some(h.clone()));
         assert_eq!(super::parse_checksum(&h.to_uppercase()), Some(h));
         assert_eq!(super::parse_checksum("not a hash"), None);
+        let sums = format!("{}  burrow_0.6.0_x64-setup.exe\n", "a".repeat(64));
+        assert!(super::names_asset(&sums, "https://x/download/v0.6.0/burrow_0.6.0_x64-setup.exe", "0.6.0"));
+        assert!(!super::names_asset(&sums, "https://x/download/v0.7.0/burrow_0.7.0_x64-setup.exe", "0.7.0"));
+        assert!(!super::names_asset(&format!("{}  burrow_0.5.0_x64-setup.exe", "a".repeat(64)), "https://x/burrow_0.5.0_x64-setup.exe", "0.7.0"));
     }
 }
