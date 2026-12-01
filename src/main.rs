@@ -15,6 +15,8 @@ mod fleet;
 mod integrations;
 mod inventory;
 mod inventory_page;
+mod lan_sync;
+mod lan_sync_page;
 mod local;
 mod mcp;
 mod model;

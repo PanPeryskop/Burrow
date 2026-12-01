@@ -36,6 +36,7 @@ pub struct PageState {
     pub editors: Option<Vec<crate::remote_edit::Editor>>,
     pub cert_input: String,
     pub bundle: crate::bundle_page::BundleState,
+    pub sync_ui: crate::lan_sync_page::SyncUi,
     pub custom_editor: bool,
 }
 
@@ -1705,6 +1706,8 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                 app.pages.settings_saved_at = Some(Instant::now());
             }
         });
+        ui.add_space(10.0);
+        crate::lan_sync_page::card(app, ui);
         ui.add_space(10.0);
         crate::bundle_page::card(app, ui);
         ui.add_space(10.0);

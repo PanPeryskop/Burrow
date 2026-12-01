@@ -421,6 +421,53 @@ pub struct Settings {
     pub persistent_terminals: bool,
     pub external_editor: String,
     pub watched_domains: Vec<String>,
+    pub sync: SyncSettings,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    #[default]
+    TwoWay,
+    Receive,
+    Send,
+}
+
+impl SyncMode {
+    pub const ALL: [SyncMode; 3] = [SyncMode::TwoWay, SyncMode::Receive, SyncMode::Send];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SyncMode::TwoWay => "Both ways",
+            SyncMode::Receive => "Only receive newer data",
+            SyncMode::Send => "Only send my data",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            SyncMode::TwoWay => "both ways",
+            SyncMode::Receive => "only receives",
+            SyncMode::Send => "only sends",
+        }
+    }
+
+    pub fn serves(self) -> bool {
+        matches!(self, SyncMode::TwoWay | SyncMode::Send)
+    }
+
+    pub fn accepts(self) -> bool {
+        matches!(self, SyncMode::TwoWay | SyncMode::Receive)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SyncSettings {
+    pub enabled: bool,
+    pub mode: SyncMode,
+    pub password: String,
+    pub auto: bool,
+    pub addresses: Vec<String>,
 }
 
 impl Default for Settings {
@@ -448,6 +495,7 @@ impl Default for Settings {
             persistent_terminals: false,
             external_editor: String::new(),
             watched_domains: vec![],
+            sync: SyncSettings::default(),
         }
     }
 }
@@ -565,6 +613,12 @@ impl AppDef {
 pub fn data_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
+        if let Some(custom) = std::env::var_os("BURROW_DATA_DIR").filter(|v| !v.is_empty()) {
+            let d = PathBuf::from(custom);
+            let _ = std::fs::create_dir_all(&d);
+            crate::secure::restrict_dir(&d);
+            return d;
+        }
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
         let d = base.join(APP_NAME);
         migrate_old_data(&base.join("Shellport"), &d);

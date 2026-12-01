@@ -94,6 +94,7 @@ pub struct App {
     pub kept: std::sync::Arc<std::sync::Mutex<crate::persist::Manager>>,
     pub certs: std::sync::Arc<std::sync::Mutex<crate::certs::Watch>>,
     started: Instant,
+    pub sync: crate::lan_sync::Hub,
     pub ai: crate::ai::AiState,
     pub notes: crate::update::Notes,
     look: Option<(usize, [u8; 3], u32)>,
@@ -173,6 +174,7 @@ impl App {
             kept: Default::default(),
             certs: Default::default(),
             started: Instant::now(),
+            sync: Default::default(),
             ai: Default::default(),
             notes,
             look: None,
@@ -444,7 +446,12 @@ impl App {
         }
     }
 
+    pub fn started_at(&self) -> Instant {
+        self.started
+    }
+
     fn housekeeping(&mut self, ctx: &egui::Context) {
+        crate::lan_sync::tick(self);
         self.watch_certs(ctx);
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
