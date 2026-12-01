@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0
+## 0.5.1
 
 ### Services: pm2, Docker and systemd
 - New **Services** page: what pm2, Docker and systemd run on a server, with status, CPU, memory, restarts and uptime. Failed ones come first, and processes that restart a lot are highlighted.
