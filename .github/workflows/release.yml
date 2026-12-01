@@ -53,6 +53,12 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ] && [ "${{ runner.arch }}" = "ARM64" ]; then
             for f in *-setup.exe; do [ -f "$f" ] && mv "$f" "${f%-setup.exe}_setup.exe"; done
           fi
+          case "${{ runner.os }}-${{ runner.arch }}" in
+            Windows-X64) cp *_x64-setup.exe Burrow-windows-x64.exe ;;
+            Windows-ARM64) cp *_arm64_setup.exe Burrow-windows-arm64.exe ;;
+            macOS-ARM64) cp *_aarch64.dmg Burrow-macos-arm64.dmg ;;
+            Linux-X64) cp *_x86_64.AppImage Burrow-linux-x86_64.AppImage; cp *_amd64.deb Burrow-linux-amd64.deb ;;
+          esac
           for f in *.exe *.dmg *.deb *.AppImage; do
             [ -f "$f" ] || continue
             if command -v sha256sum >/dev/null; then sha256sum "$f" > "$f.sha256"; else shasum -a 256 "$f" > "$f.sha256"; fi

@@ -25,11 +25,21 @@ Burrow is a desktop app for working with your servers over SSH. Save your server
 
 ## Install
 
-Download the installer for your system from the [Releases](../../releases) page:
+Download the latest version for your system:
 
-- **Windows:** `burrow_x.y.z_x64-setup.exe`. No admin rights needed. It adds Burrow to the Start menu and, if you tick the box at the end, to your desktop.
-- **macOS:** the `.dmg` file. Open it and drag Burrow to Applications.
-- **Linux:** the `.AppImage` (make it executable and run it) or the `.deb` package.
+| System | Download |
+|---|---|
+| Windows (most PCs) | [Burrow for Windows x64](https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-windows-x64.exe) |
+| Windows on ARM (Surface Pro X, Snapdragon laptops) | [Burrow for Windows ARM64](https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-windows-arm64.exe) |
+| macOS (Apple Silicon, M1 and newer) | [Burrow for macOS](https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-macos-arm64.dmg) |
+| Linux x86_64, any distribution | [Burrow AppImage](https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-linux-x86_64.AppImage) |
+| Debian, Ubuntu x86_64 | [Burrow .deb](https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-linux-amd64.deb) |
+
+Older versions and checksums are on the [Releases](../../releases) page.
+
+- **Windows:** no admin rights needed. The installer adds Burrow to the Start menu and, if you tick the box at the end, to your desktop.
+- **macOS:** open the `.dmg` and drag Burrow to Applications.
+- **Linux:** make the `.AppImage` executable and run it, or install the `.deb` package.
 
 Burrow checks for new versions when it starts and shows an **Update** button when one is out. On Windows it installs the update and restarts by itself, but only after checking that the installer is signed with the Burrow release key. Updates don't add a desktop shortcut, and after an update Burrow shows what changed (also under Settings > Updates > What's new). You can turn update checks off in Settings.
 
