@@ -1,6 +1,21 @@
 # Changelog
 
-## 0.5.1
+## 0.6.0
+
+### Sync between your computers
+- Turn on sync in Settings on two or more computers with the same sync password, and they find each other on your network by themselves.
+- Hosts and their passwords, keys, snippets, tunnels, apps, known servers and settings stay the same everywhere. Edits and deletions travel too; if both computers changed the same thing, the one saved later wins. Things you added on both computers (the same server or snippet) are not doubled.
+- Pick what each computer does: sync both ways, only receive newer data, or only send its data.
+- Sync when you click **Sync now**, or automatically when Burrow starts.
+- Everything goes straight between your computers, encrypted with the sync password, never through the internet. A computer with a different password sees nothing.
+- A computer behind a second router can still sync: add the address of a computer, or a whole network like 192.168.1.0/24, and Burrow looks there too.
+- Agent permissions, agent chat, the editor and the sync settings themselves stay on each computer, so one computer can never give agents more power on another.
+
+### Open a server app on your computer
+- Click **Forward** next to a pm2 app or a Docker container on the Services page or in the Running tab. Burrow finds the port it listens on, picks a free port on your computer and opens it in your browser at `localhost`.
+- Keep it forwarded every time Burrow starts, or stop it with one click. The rule also shows up under Port Forwarding.
+- The ports each app listens on are shown next to its name.
+
 
 ### Services: pm2, Docker and systemd
 - New **Services** page: what pm2, Docker and systemd run on a server, with status, CPU, memory, restarts and uptime. Failed ones come first, and processes that restart a lot are highlighted.
