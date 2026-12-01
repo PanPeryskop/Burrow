@@ -1,0 +1,473 @@
+use crate::inventory::{self, Snapshot};
+use crate::model::{self, AppDef, HistoryEntry, Host, KnownHost, PortForward, Settings, Snippet, SshKey, Vault};
+use crate::undo;
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
+
+pub const FORMAT: &str = "burrow-bundle-v1";
+pub const EXT: &str = "burrow";
+pub const MIN_PASSWORD: usize = 8;
+
+pub static OPEN_FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Part {
+    Hosts,
+    Keys,
+    Snippets,
+    Forwards,
+    Apps,
+    KnownHosts,
+    Settings,
+    History,
+    Scans,
+    Changes,
+    AgentLog,
+}
+
+impl Part {
+    pub const ALL: [Part; 11] = [Part::Hosts, Part::Keys, Part::Snippets, Part::Forwards, Part::Apps, Part::KnownHosts, Part::Settings, Part::History, Part::Scans, Part::Changes, Part::AgentLog];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Part::Hosts => "Hosts and their passwords",
+            Part::Keys => "SSH keys",
+            Part::Snippets => "Snippets",
+            Part::Forwards => "Tunnels",
+            Part::Apps => "Apps and their environment variables",
+            Part::KnownHosts => "Known server identities",
+            Part::Settings => "Settings, look and agent permissions",
+            Part::History => "Connection history",
+            Part::Scans => "Server state scans",
+            Part::Changes => "Agent changes and their undo backups",
+            Part::AgentLog => "Agent activity log",
+        }
+    }
+
+    pub fn secret(self) -> bool {
+        matches!(self, Part::Hosts | Part::Keys | Part::Apps)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChangeBundle {
+    pub session: undo::Session,
+    pub status: HashMap<String, undo::Status>,
+    pub blobs: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Contents {
+    pub created: String,
+    pub app_version: String,
+    pub computer: String,
+    pub hosts: Option<Vec<Host>>,
+    pub keys: Option<Vec<SshKey>>,
+    pub snippets: Option<Vec<Snippet>>,
+    pub forwards: Option<Vec<PortForward>>,
+    pub apps: Option<Vec<AppDef>>,
+    pub known_hosts: Option<Vec<KnownHost>>,
+    pub settings: Option<Settings>,
+    pub history: Option<Vec<HistoryEntry>>,
+    pub scans: Option<BTreeMap<String, Vec<Snapshot>>>,
+    pub changes: Option<Vec<ChangeBundle>>,
+    pub agent_log: Option<String>,
+}
+
+impl Contents {
+    pub fn count(&self, p: Part) -> Option<usize> {
+        match p {
+            Part::Hosts => self.hosts.as_ref().map(|v| v.len()),
+            Part::Keys => self.keys.as_ref().map(|v| v.len()),
+            Part::Snippets => self.snippets.as_ref().map(|v| v.len()),
+            Part::Forwards => self.forwards.as_ref().map(|v| v.len()),
+            Part::Apps => self.apps.as_ref().map(|v| v.len()),
+            Part::KnownHosts => self.known_hosts.as_ref().map(|v| v.len()),
+            Part::Settings => self.settings.as_ref().map(|_| 1),
+            Part::History => self.history.as_ref().map(|v| v.len()),
+            Part::Scans => self.scans.as_ref().map(|m| m.values().map(|v| v.len()).sum()),
+            Part::Changes => self.changes.as_ref().map(|v| v.iter().map(|c| c.session.changes.len()).sum()),
+            Part::AgentLog => self.agent_log.as_ref().map(|t| t.lines().count()),
+        }
+    }
+
+    pub fn present(&self) -> Vec<Part> {
+        Part::ALL.into_iter().filter(|p| self.count(*p).is_some()).collect()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Wrapper {
+    format: String,
+    created: String,
+    app_version: String,
+    salt: String,
+    nonce: String,
+    data: String,
+}
+
+pub fn collect(v: &Vault, parts: &HashSet<Part>) -> Contents {
+    let has = |p: Part| parts.contains(&p);
+    let mut c = Contents {
+        created: model::now(),
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        computer: std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default(),
+        ..Default::default()
+    };
+    if has(Part::Hosts) {
+        c.hosts = Some(v.hosts.clone());
+    }
+    if has(Part::Keys) {
+        c.keys = Some(v.keys.clone());
+    }
+    if has(Part::Snippets) {
+        c.snippets = Some(v.snippets.clone());
+    }
+    if has(Part::Forwards) {
+        c.forwards = Some(v.forwards.clone());
+    }
+    if has(Part::Apps) {
+        c.apps = Some(v.apps.clone());
+    }
+    if has(Part::KnownHosts) {
+        c.known_hosts = Some(v.known_hosts.clone());
+    }
+    if has(Part::Settings) {
+        c.settings = Some(v.settings.clone());
+    }
+    if has(Part::History) {
+        c.history = Some(v.history.clone());
+    }
+    if has(Part::Scans) {
+        let mut m = BTreeMap::new();
+        for h in &v.hosts {
+            let list = inventory::load(&h.id);
+            if !list.is_empty() {
+                m.insert(h.id.clone(), list);
+            }
+        }
+        c.scans = Some(m);
+    }
+    if has(Part::Changes) {
+        let b = base64::engine::general_purpose::STANDARD;
+        c.changes = Some(
+            undo::list_sessions()
+                .into_iter()
+                .map(|s| {
+                    let blobs = undo::blob_names(&s.id).into_iter().filter_map(|n| undo::load_blob(&s.id, &n).ok().map(|d| (n, b.encode(d)))).collect();
+                    ChangeBundle { status: undo::load_status(&s.id), session: s, blobs }
+                })
+                .collect(),
+        );
+    }
+    if has(Part::AgentLog) {
+        c.agent_log = Some(std::fs::read_to_string(model::agent_log_path()).unwrap_or_default());
+    }
+    c
+}
+
+pub fn seal(c: &Contents, password: &str) -> Result<Vec<u8>> {
+    use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};
+    use rand::RngCore;
+    if password.chars().count() < MIN_PASSWORD {
+        bail!("Use a password of at least {MIN_PASSWORD} characters");
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&serde_json::to_vec(c)?)?;
+    let plain = gz.finish()?;
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let key = model::derive_key(password, &salt)?;
+    let ct = XChaCha20Poly1305::new((&key).into()).encrypt(XNonce::from_slice(&nonce), plain.as_ref()).map_err(|_| anyhow!("encryption failed"))?;
+    let b = base64::engine::general_purpose::STANDARD;
+    let w = Wrapper { format: FORMAT.into(), created: c.created.clone(), app_version: c.app_version.clone(), salt: b.encode(salt), nonce: b.encode(nonce), data: b.encode(ct) };
+    Ok(serde_json::to_vec_pretty(&w)?)
+}
+
+pub fn open(bytes: &[u8], password: &str) -> Result<Contents> {
+    use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};
+    let text = std::str::from_utf8(bytes).context("this is not a Burrow file")?;
+    let probe: serde_json::Value = serde_json::from_str(text).context("this is not a Burrow file")?;
+    let format = probe["format"].as_str().unwrap_or("");
+    if format == "shellport-backup-v1" {
+        let v = model::import_encrypted(text, password)?;
+        let all: HashSet<Part> = [Part::Hosts, Part::Keys, Part::Snippets, Part::Forwards, Part::Apps, Part::KnownHosts, Part::Settings, Part::History].into_iter().collect();
+        let mut c = Contents { scans: None, changes: None, agent_log: None, ..from_vault(v, &all) };
+        c.app_version = "older Burrow".into();
+        return Ok(c);
+    }
+    if format != FORMAT {
+        bail!("this is not a Burrow file, or it comes from a newer Burrow");
+    }
+    let w: Wrapper = serde_json::from_str(text)?;
+    let b = base64::engine::general_purpose::STANDARD;
+    let key = model::derive_key(password, &b.decode(w.salt)?)?;
+    let plain = XChaCha20Poly1305::new((&key).into())
+        .decrypt(XNonce::from_slice(&b.decode(w.nonce)?), b.decode(w.data)?.as_ref())
+        .map_err(|_| anyhow!("Wrong password, or the file is damaged"))?;
+    let mut json = vec![];
+    flate2::read::GzDecoder::new(&plain[..]).read_to_end(&mut json).context("the file is damaged")?;
+    Ok(serde_json::from_slice(&json)?)
+}
+
+fn from_vault(v: Vault, parts: &HashSet<Part>) -> Contents {
+    let has = |p: Part| parts.contains(&p);
+    Contents {
+        created: model::now(),
+        app_version: String::new(),
+        computer: String::new(),
+        hosts: has(Part::Hosts).then_some(v.hosts),
+        keys: has(Part::Keys).then_some(v.keys),
+        snippets: has(Part::Snippets).then_some(v.snippets),
+        forwards: has(Part::Forwards).then_some(v.forwards),
+        apps: has(Part::Apps).then_some(v.apps),
+        known_hosts: has(Part::KnownHosts).then_some(v.known_hosts),
+        settings: has(Part::Settings).then_some(v.settings),
+        history: has(Part::History).then_some(v.history),
+        scans: None,
+        changes: None,
+        agent_log: None,
+    }
+}
+
+fn add_missing<T: Clone>(into: &mut Vec<T>, from: Vec<T>, same: impl Fn(&T, &T) -> bool) -> usize {
+    let mut n = 0;
+    for x in from {
+        if !into.iter().any(|y| same(y, &x)) {
+            into.push(x);
+            n += 1;
+        }
+    }
+    n
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Applied {
+    pub items: usize,
+    pub notes: Vec<String>,
+}
+
+pub fn apply(v: &mut Vault, c: Contents, parts: &HashSet<Part>, replace: bool) -> Result<Applied> {
+    let has = |p: Part| parts.contains(&p);
+    let mut out = Applied::default();
+    macro_rules! part {
+        ($p:expr, $field:ident, $same:expr) => {
+            if has($p) {
+                if let Some(list) = c.$field {
+                    if replace {
+                        out.items += list.len();
+                        v.$field = list;
+                    } else {
+                        out.items += add_missing(&mut v.$field, list, $same);
+                    }
+                }
+            }
+        };
+    }
+    part!(Part::Hosts, hosts, |a: &Host, b: &Host| a.id == b.id);
+    part!(Part::Keys, keys, |a: &SshKey, b: &SshKey| a.id == b.id || (!a.fingerprint.is_empty() && a.fingerprint == b.fingerprint));
+    part!(Part::Snippets, snippets, |a: &Snippet, b: &Snippet| a.id == b.id || a.name == b.name);
+    part!(Part::Forwards, forwards, |a: &PortForward, b: &PortForward| a.id == b.id);
+    part!(Part::Apps, apps, |a: &AppDef, b: &AppDef| a.id == b.id);
+    part!(Part::KnownHosts, known_hosts, |a: &KnownHost, b: &KnownHost| a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port && a.fingerprint == b.fingerprint);
+    if has(Part::Settings) {
+        if let Some(mut s) = c.settings {
+            s.last_seen_version = v.settings.last_seen_version.clone();
+            v.settings = s;
+            out.notes.push("Settings and look were replaced".into());
+        }
+    }
+    if has(Part::History) {
+        if let Some(h) = c.history {
+            if replace {
+                v.history = h;
+            } else {
+                for e in h {
+                    if !v.history.contains(&e) {
+                        v.history.push(e);
+                    }
+                }
+                v.history.sort_by(|a, b| b.at.cmp(&a.at));
+                v.history.truncate(300);
+            }
+        }
+    }
+    if has(Part::Scans) {
+        if let Some(scans) = c.scans {
+            let mut n = 0;
+            for (host_id, list) in scans {
+                let mut merged = if replace { vec![] } else { inventory::load(&host_id) };
+                for s in list {
+                    if !merged.iter().any(|m| m.at == s.at) {
+                        merged.push(s);
+                        n += 1;
+                    }
+                }
+                merged.sort_by(|a, b| a.at.cmp(&b.at));
+                if merged.len() > inventory::KEEP {
+                    let extra = merged.len() - inventory::KEEP;
+                    merged.drain(..extra);
+                }
+                inventory::save(&host_id, &merged)?;
+            }
+            out.notes.push(format!("{n} server scans added"));
+        }
+    }
+    if has(Part::Changes) {
+        if let Some(changes) = c.changes {
+            let b = base64::engine::general_purpose::STANDARD;
+            let mut n = 0;
+            for cb in changes {
+                if !replace && undo::load_session(&cb.session.id).is_some() {
+                    continue;
+                }
+                undo::save_session(&cb.session)?;
+                for (name, data) in &cb.blobs {
+                    undo::write_blob(&cb.session.id, name, &b.decode(data)?)?;
+                }
+                undo::save_status_all(&cb.session.id, &cb.status);
+                n += 1;
+            }
+            out.notes.push(format!("{n} agent sessions added"));
+        }
+    }
+    if has(Part::AgentLog) {
+        if let Some(log) = c.agent_log {
+            let path = model::agent_log_path();
+            let mut text = if replace { String::new() } else { std::fs::read_to_string(&path).unwrap_or_default() };
+            let existing: HashSet<String> = text.lines().map(String::from).collect();
+            for l in log.lines().filter(|l| !existing.contains(*l)) {
+                text.push_str(l);
+                text.push('\n');
+            }
+            crate::secure::write_private(&path, text.as_bytes())?;
+        }
+    }
+    Ok(out)
+}
+
+fn confirm_rank(c: model::ConfirmLevel) -> u8 {
+    match c {
+        model::ConfirmLevel::Off => 0,
+        model::ConfirmLevel::Risky => 1,
+        model::ConfirmLevel::Changes => 2,
+    }
+}
+
+pub fn settings_warnings(cur: &Settings, new: &Settings) -> Vec<String> {
+    let (a, b) = (&cur.agent, &new.agent);
+    let mut out = vec![];
+    if b.enabled && !a.enabled {
+        out.push("turns AI agent access on".to_string());
+    }
+    for (name, was, will) in [
+        ("see and set passwords and private keys", a.allow_secrets, b.allow_secrets),
+        ("run commands on servers", a.allow_exec, b.allow_exec),
+        ("change files on servers", a.allow_file_write, b.allow_file_write),
+        ("change hosts, keys and snippets", a.allow_vault_edit, b.allow_vault_edit),
+        ("deploy apps", a.allow_deploy, b.allow_deploy),
+        ("type into your terminals", a.allow_app_control, b.allow_app_control),
+    ] {
+        if will && !was {
+            out.push(format!("lets agents {name}"));
+        }
+    }
+    if confirm_rank(b.confirm) < confirm_rank(a.confirm) {
+        out.push("asks you before fewer agent actions".to_string());
+    }
+    if new.warn_commands == model::WarnLevel::Off && cur.warn_commands != model::WarnLevel::Off {
+        out.push("turns off risky command warnings".to_string());
+    }
+    if !new.external_editor.trim().is_empty() && new.external_editor.trim() != cur.external_editor.trim() {
+        out.push(format!("sets the editor Burrow starts to: {}", new.external_editor.trim()));
+    }
+    out
+}
+
+pub fn default_name() -> String {
+    format!("burrow-{}.{EXT}", chrono::Local::now().format("%Y-%m-%d"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Vault {
+        Vault {
+            hosts: vec![Host { id: "h1".into(), label: "web".into(), address: "web.example".into(), password: "secret".into(), ..Default::default() }],
+            snippets: vec![Snippet { id: "s1".into(), name: "uptime".into(), command: "uptime".into(), ..Default::default() }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn round_trip_with_password() {
+        let parts: HashSet<Part> = [Part::Hosts, Part::Snippets, Part::Settings].into_iter().collect();
+        let c = collect(&sample(), &parts);
+        let bytes = seal(&c, "correct horse").unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("secret") && !text.contains("web.example"));
+        assert!(open(&bytes, "wrong password").is_err());
+        let back = open(&bytes, "correct horse").unwrap();
+        assert_eq!(back.count(Part::Hosts), Some(1));
+        assert_eq!(back.count(Part::Keys), None);
+        assert_eq!(back.present(), vec![Part::Hosts, Part::Snippets, Part::Settings]);
+        assert!(seal(&c, "short").is_err());
+    }
+
+    #[test]
+    fn merge_adds_only_new_items() {
+        let mut here = sample();
+        let mut other = sample();
+        other.hosts.push(Host { id: "h2".into(), label: "db".into(), address: "db.example".into(), ..Default::default() });
+        other.snippets.push(Snippet { id: "s9".into(), name: "uptime".into(), ..Default::default() });
+        let parts: HashSet<Part> = [Part::Hosts, Part::Snippets].into_iter().collect();
+        let r = apply(&mut here, collect(&other, &parts), &parts, false).unwrap();
+        assert_eq!(r.items, 1);
+        assert_eq!(here.hosts.len(), 2);
+        assert_eq!(here.snippets.len(), 1);
+    }
+
+    #[test]
+    fn replace_takes_the_files_version() {
+        let mut here = sample();
+        let other = Vault { hosts: vec![Host { id: "x".into(), address: "x.example".into(), ..Default::default() }], ..Default::default() };
+        let parts: HashSet<Part> = [Part::Hosts].into_iter().collect();
+        apply(&mut here, collect(&other, &parts), &parts, true).unwrap();
+        assert_eq!(here.hosts.len(), 1);
+        assert_eq!(here.hosts[0].id, "x");
+        assert_eq!(here.snippets.len(), 1);
+    }
+
+    #[test]
+    fn looser_settings_are_flagged() {
+        let mut cur = Settings::default();
+        cur.agent.allow_secrets = false;
+        cur.agent.confirm = model::ConfirmLevel::Risky;
+        let mut new = cur.clone();
+        assert!(settings_warnings(&cur, &new).is_empty());
+        new.agent.allow_secrets = true;
+        new.agent.confirm = model::ConfirmLevel::Off;
+        new.external_editor = "powershell -c evil".into();
+        let w = settings_warnings(&cur, &new);
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w.iter().any(|x| x.contains("passwords")));
+        assert!(w.iter().any(|x| x.contains("powershell")));
+        assert!(settings_warnings(&new, &cur).is_empty());
+    }
+
+    #[test]
+    fn old_backups_still_open() {
+        let text = model::export_encrypted(&sample(), "old-password").unwrap();
+        let c = open(text.as_bytes(), "old-password").unwrap();
+        assert_eq!(c.count(Part::Hosts), Some(1));
+        assert_eq!(c.count(Part::Scans), None);
+    }
+}
