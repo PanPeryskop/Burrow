@@ -5,19 +5,23 @@ Burrow is a desktop app for working with your servers over SSH. Save your server
 ## What you can do
 
 - **Terminals.** Open as many server terminals as you like in tabs, or split one tab into two side by side (Ctrl+Shift+D). Pick a color theme, font size, line spacing and cursor style, scroll back through output, and type into all open terminals at once when you need to.
+- **Persistent terminals.** Open a terminal that keeps running on the server in tmux: a dropped connection, sleep or closing Burrow doesn't stop your build or `htop`. Reattach from the host menu > Persistent terminals, or make every terminal persistent in Settings. Nothing to install besides tmux, which most servers already have.
 - **Risky command warnings.** Mark a server as production and Burrow holds Enter on commands like `rm -rf`, `DROP TABLE`, `shutdown` or `chmod -R 777`, explains what could go wrong and waits for you. Production tabs are marked in red. You can turn the warnings on for every server, or off, in Settings.
 - **AI helper in the terminal.** Select an error and right-click > Explain with AI, or press Ctrl+Shift+Space and describe what you want ("find files over 1 GB in /var"). You get a plain explanation and a command you can insert with one click. It uses Claude Code or Codex installed on your computer, with no tools, so it can only answer, never run anything. Text that looks like passwords, tokens or private keys is hidden before it is sent.
-- **Files.** Browse your computer and a server side by side. Drag and drop to copy, edit text files in place, zip and unzip, change permissions. Whole folders travel as one compressed stream, so thousands of small files go over in seconds; single files go several at a time and pick up where they stopped if the connection drops.
+- **Files.** Browse your computer and a server side by side. Drag and drop to copy, edit text files in place or right-click > Open in VS Code (or Cursor, Zed and others, picked in Settings): every save goes straight back to the server. Zip and unzip, change permissions. Whole folders travel as one compressed stream, so thousands of small files go over in seconds; single files go several at a time and pick up where they stopped if the connection drops.
 - **Agent chat.** Run Claude Code or Codex in a tab inside Burrow, in the folder you choose. It gets Burrow's tools automatically, and a side panel shows every action it takes on your servers.
 - **Apps.** Deploy a project folder to a server in one click. Burrow recognizes Node.js, Python, static sites and Docker projects, installs dependencies, keeps the app running, keeps older versions and rolls back automatically if a new version doesn't start. Add a domain and it gets HTTPS on its own.
-- **Monitor.** See load, memory and disk of all your servers on one screen.
+- **Monitor.** See load, memory and disk of all your servers on one screen, and the HTTPS certificates of your domains, with a warning 14 days before one expires.
+- **Services.** See what pm2, Docker and systemd run on a server, with CPU, memory, restarts and failed services first. Restart, stop or start them, and read their logs in a panel you can resize. The Running tab next to a terminal shows the same for that server at a glance.
+- **Server state.** One click reads a server's services, open ports, scheduled tasks, users, packages, certificates and disks. Scan again later and Burrow shows exactly what changed in between, like a new port or an upgraded package.
 - **Tunnels.** Reach a database or web panel on a server as if it ran on your computer, or route your traffic through a server with a SOCKS proxy. Tunnels can start automatically with the app.
 - **Jump hosts.** Reach servers that are only accessible through another server.
 - **Keys.** Create SSH keys and install them on a server in one step, so you can log in without a password.
-- **Snippets.** Save commands you use often and run them on one server or many at once.
+- **Snippets.** Save commands you use often and run them on one server or many at once. Servers that print the same output are grouped, and the odd ones out show their difference.
 - **Quick connect.** Press Ctrl+K and type `user@server` to connect without saving anything.
 - **Look.** Four app themes (including a light one), any accent color, and an interface size slider.
-- **Safety.** Burrow remembers each server's identity and warns you if it ever changes. Your saved data is encrypted on disk, and backups can be exported to a single password-protected file.
+- **Safety.** Burrow remembers each server's identity and warns you if it ever changes. Your saved data is encrypted on disk.
+- **Move to another computer.** Export everything (hosts, passwords, keys, snippets, tunnels, apps, settings, history, server scans, agent changes) into one compressed `.burrow` file locked with a password. Double-click it on the other computer, see what's inside, and add it to what's there or replace it.
 
 ## Install
 
@@ -63,10 +67,14 @@ For other MCP apps, see `mcp/claude_desktop_config.example.json`. The `skill/bur
 
 ## Your data
 
-Everything you save lives in one file on your computer (`%APPDATA%\Burrow\vault.json` on Windows). On Windows it is encrypted with your Windows account, so the file is useless to anyone who copies it. On macOS and Linux only your user account can read it. Burrow itself sends nothing anywhere except your SSH connections and the update check. If you connect an AI assistant, whatever it reads through Burrow goes to that assistant's provider. The same goes for the terminal AI helper: when you use it, the text you ask about and the last lines of that terminal go through Claude Code or Codex to their provider. Use **Settings > Backup** to export an encrypted copy you can move to another computer.
+Everything you save lives in one file on your computer (`%APPDATA%\Burrow\vault.json` on Windows). On Windows it is encrypted with your Windows account, so the file is useless to anyone who copies it. On macOS and Linux only your user account can read it. Burrow itself sends nothing anywhere except your SSH connections, the update check (which also fetches the release notes after an update) and, if you have domains on the Monitor page, a TLS connection to each of them twice a day to read its certificate. If you connect an AI assistant, whatever it reads through Burrow goes to that assistant's provider. The same goes for the terminal AI helper: when you use it, the text you ask about and the last lines of that terminal go through Claude Code or Codex to their provider. Use **Settings > Move to another computer** to export an encrypted `.burrow` file you can carry to another computer or keep as a backup.
 
 ## Building from source
 
 You need [Rust](https://rustup.rs). Run `cargo build --release`; the app ends up in `target/release`.
 
 Fonts: Inter and JetBrains Mono, both under the SIL Open Font License (see `assets/fonts`).
+
+## License
+
+Burrow is released under the [MIT License](LICENSE).

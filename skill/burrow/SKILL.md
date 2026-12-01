@@ -20,6 +20,8 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 | One-off command, need output | `run_command` (no TTY, returns stdout, stderr, exit code) |
 | Same command on many servers | `run_command_on_many` with `hosts` or `group` |
 | Quick health check | `server_overview` |
+| Learn a server you don't know, or what changed lately | `server_state` (reuses the last scan; `refresh: true` scans again) |
+| What runs under pm2, Docker, systemd | `list_services`, then `service_logs` |
 | Read a file | `read_file` (use `max_bytes` for big logs) |
 | Write or append a file | `write_file` |
 | Browse folders | `list_directory`, `file_info`, `search_files` |
