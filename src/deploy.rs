@@ -173,6 +173,13 @@ pub fn check_domain(d: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn check_remote_dir(d: &str) -> Result<()> {
+    if d.chars().any(|c| c.is_control() || matches!(c, '"' | '\\' | '{' | '}' | '`' | '$')) {
+        bail!("The server folder can't contain quotes, backslashes, braces, $ or ` (got “{}”)", d.trim());
+    }
+    Ok(())
+}
+
 pub fn check_env(env: &[(String, String)]) -> Result<()> {
     for (k, _) in env {
         let valid = !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -613,6 +620,7 @@ async fn app_logs_raw(s: &Session, app: &AppDef, kind: AppKind, lines: u32) -> S
 /// What a deploy would do, without touching the server.
 pub fn plan(app: &AppDef) -> Result<Value> {
     check_domain(&app.domain)?;
+    check_remote_dir(&app.remote_dir)?;
     check_health_path(&app.health_path)?;
     check_env(&app.env)?;
     let files = collect_files(Path::new(&app.local_path))?;
@@ -647,6 +655,7 @@ pub fn plan(app: &AppDef) -> Result<Value> {
 
 pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Result<Value> {
     check_domain(&app.domain)?;
+    check_remote_dir(&app.remote_dir)?;
     check_health_path(&app.health_path)?;
     check_env(&app.env)?;
     let files = collect_files(Path::new(&app.local_path))?;
@@ -936,6 +945,7 @@ pub async fn apply_env(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value
 
 pub async fn expose(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, open_port: bool) -> Result<Value> {
     check_domain(&app.domain)?;
+    check_remote_dir(&app.remote_dir)?;
     let s = open(&host, &vault).await?;
     let base = base_dir(&app, &s.home);
     let kind = kind_of(&app);
@@ -1147,6 +1157,15 @@ mod tests {
         assert!(e.contains("\"name\": \"my-app\""));
         assert!(e.contains("a\\\"b"));
         assert!(e.contains("\"PORT\": \"4000\""));
+    }
+
+    #[test]
+    fn server_folders_cannot_break_the_caddy_config() {
+        assert!(check_remote_dir("~/apps/my-api").is_ok());
+        assert!(check_remote_dir("/srv/my app").is_ok());
+        for bad in ["/srv/x\"\n}\nevil.com {", "/srv/{x}", "/srv/$HOME", "/srv/a\\b", "/srv/`id`"] {
+            assert!(check_remote_dir(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

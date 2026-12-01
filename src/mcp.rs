@@ -871,6 +871,7 @@ impl Mcp {
                     bail!("Not allowed: custom install, build or start commands run on the server, and the user has disabled running commands for agents. Deploy without them, or ask the user.");
                 }
                 deploy::check_domain(&app.domain)?;
+                deploy::check_remote_dir(&app.remote_dir)?;
                 deploy::check_health_path(&app.health_path)?;
                 if let Some(env) = a["env"].as_object() {
                     for (k, val) in env {
