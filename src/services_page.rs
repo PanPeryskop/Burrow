@@ -1,0 +1,522 @@
+use crate::app::{App, Page};
+use crate::model::Host;
+use crate::services::{human_bytes, Hub, Kind, Service};
+use crate::ui::{self as kit, pal};
+use egui::{Color32, RichText, Sense, Vec2};
+use egui_phosphor::regular as icon;
+use std::time::{Duration, Instant};
+
+pub struct ServicesState {
+    pub hub: Hub,
+    pub host: String,
+    pub kind: Kind,
+    pub filter: String,
+    pub show_stopped: bool,
+    pub follow: bool,
+    pub logs_at: Option<Instant>,
+    pub confirm: Option<(Host, Kind, String, &'static str)>,
+    pub side_open: Option<(Kind, String)>,
+}
+
+impl Default for ServicesState {
+    fn default() -> Self {
+        ServicesState { hub: Hub::default(), host: String::new(), kind: Kind::Pm2, filter: String::new(), show_stopped: false, follow: true, logs_at: None, confirm: None, side_open: None }
+    }
+}
+
+const ALL: [Kind; 3] = [Kind::Pm2, Kind::Docker, Kind::Systemd];
+
+fn dot(ui: &mut egui::Ui, s: &Service) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+    let c = if s.failed { pal::DANGER() } else if s.running { pal::OK() } else { pal::MUTED() };
+    ui.painter().circle_filled(r.center(), 4.5, c);
+}
+
+fn ago(at: Option<Instant>) -> String {
+    match at {
+        None => "never".into(),
+        Some(t) => match t.elapsed().as_secs() {
+            s if s < 5 => "just now".into(),
+            s if s < 60 => format!("{s}s ago"),
+            s => format!("{}m ago", s / 60),
+        },
+    }
+}
+
+pub fn open_for(app: &mut App, host_id: &str, kind: Option<Kind>) {
+    app.active = 0;
+    app.page = Page::Services;
+    app.pages.services.host = host_id.to_string();
+    if let Some(k) = kind {
+        app.pages.services.kind = k;
+    }
+}
+
+fn request(app: &App, host: &Host, kinds: Vec<Kind>) {
+    app.pages.services.hub.refresh(&app.shared.rt, &app.shared.ctx, host.clone(), app.vault.clone(), kinds);
+}
+
+fn ask_action(app: &mut App, host: &Host, kind: Kind, name: &str, what: &'static str) {
+    if host.production && what != "start" {
+        app.pages.services.confirm = Some((host.clone(), kind, name.to_string(), what));
+    } else {
+        app.pages.services.hub.act(&app.shared.rt, &app.shared.ctx, host.clone(), app.vault.clone(), (kind, name.to_string(), what));
+    }
+}
+
+fn logs_box(ui: &mut egui::Ui, text: &str, height: f32, fill: bool) {
+    egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if fill {
+            ui.set_min_height(height);
+        }
+        let t = if text.trim().is_empty() { "No log lines yet." } else { text };
+        let label = egui::Label::new(RichText::new(t).monospace().size(11.5).color(pal::TEXT()));
+        if fill {
+            egui::ScrollArea::both().max_height(height).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                ui.add(label.extend());
+            });
+        } else {
+            egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
+                ui.add(label.wrap());
+            });
+        }
+    });
+}
+
+pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
+    let hosts: Vec<Host> = app.vault.hosts.clone();
+    if hosts.is_empty() {
+        ui.label(RichText::new("Services").strong().size(20.0).color(pal::TEXT()));
+        ui.label(RichText::new("Add a host first, then see what pm2, Docker and systemd run on it.").color(pal::MUTED()));
+        return;
+    }
+    if !hosts.iter().any(|h| h.id == app.pages.services.host) {
+        app.pages.services.host = hosts[0].id.clone();
+    }
+    let host = hosts.iter().find(|h| h.id == app.pages.services.host).cloned().unwrap_or_else(|| hosts[0].clone());
+    let (listing, loading, error, at, logs, logs_loading, busy, message) = {
+        let all = app.pages.services.hub.hosts.lock().unwrap();
+        match all.get(&host.id) {
+            Some(s) => (s.listing.clone(), s.loading, s.error.clone(), s.at, s.logs.clone(), s.logs_loading, s.busy.clone(), s.message.clone()),
+            None => (None, false, None, None, None, false, None, None),
+        }
+    };
+    let stale = at.is_none_or(|t| t.elapsed() > Duration::from_secs(10));
+    if stale && !loading && error.is_none() {
+        request(app, &host, ALL.to_vec());
+    }
+    if let (Some((k, n, _)), true) = (&logs, app.pages.services.follow) {
+        if !logs_loading && app.pages.services.logs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+            app.pages.services.logs_at = Some(Instant::now());
+            app.pages.services.hub.load_logs(&app.shared.rt, &app.shared.ctx, host.clone(), app.vault.clone(), *k, n.clone());
+        }
+    }
+    ui.ctx().request_repaint_after(Duration::from_secs(1));
+
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Services").strong().size(20.0).color(pal::TEXT()));
+            ui.label(RichText::new("What pm2, Docker and systemd run on a server. Nothing is installed on it: Burrow just asks over SSH.").color(pal::MUTED()));
+        });
+    });
+    ui.add_space(10.0);
+    let mut pick = host.id.clone();
+    let mut refresh = false;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("services-host").width(220.0).selected_text(format!("{}  {}", icon::HARD_DRIVES, host.display_name())).show_ui(ui, |ui| {
+            for h in &hosts {
+                ui.selectable_value(&mut pick, h.id.clone(), h.display_name());
+            }
+        });
+        if ui.add_enabled(!loading, egui::Button::new(format!("{}  Refresh", icon::ARROW_CLOCKWISE))).clicked() {
+            refresh = true;
+        }
+        if loading {
+            ui.spinner();
+        } else {
+            ui.label(RichText::new(format!("Updated {}", ago(at))).size(12.0).color(pal::MUTED()));
+        }
+        if let Some(b) = &busy {
+            ui.label(RichText::new(format!("{b}…")).size(12.5).color(pal::ACCENT()));
+        } else if let Some((m, ok)) = &message {
+            ui.label(RichText::new(m).size(12.5).color(if *ok { pal::OK() } else { pal::DANGER() }));
+        }
+    });
+    if pick != host.id {
+        app.pages.services.host = pick;
+        return;
+    }
+    if refresh {
+        app.pages.services.hub.hosts.lock().unwrap().entry(host.id.clone()).or_default().error = None;
+        request(app, &host, ALL.to_vec());
+    }
+    if let Some(e) = &error {
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("Could not reach {}: {e}", host.display_name())).color(pal::DANGER()));
+        if ui.button("Try again").clicked() {
+            app.pages.services.hub.hosts.lock().unwrap().entry(host.id.clone()).or_default().error = None;
+        }
+        return;
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        for k in ALL {
+            let count = listing.as_ref().and_then(|l| l.get(k).as_ref()).and_then(|r| r.as_ref().ok()).map(|v| if k == Kind::Systemd { v.iter().filter(|s| s.running || s.failed).count() } else { v.len() });
+            let failed = listing.as_ref().and_then(|l| l.get(k).as_ref()).and_then(|r| r.as_ref().ok()).map(|v| v.iter().filter(|s| s.failed).count()).unwrap_or(0);
+            let label = match count {
+                Some(n) if failed > 0 => format!("{}  {n}  ·  {failed} failed", k.label()),
+                Some(n) => format!("{}  {n}", k.label()),
+                None => k.label().to_string(),
+            };
+            let text = if failed > 0 { RichText::new(label).color(pal::DANGER()) } else { RichText::new(label) };
+            ui.selectable_value(&mut app.pages.services.kind, k, text);
+        }
+    });
+    ui.add_space(6.0);
+    let kind = app.pages.services.kind;
+    if kind == Kind::Systemd {
+        ui.horizontal(|ui| {
+            ui.add(kit::field(&mut app.pages.services.filter).hint_text(format!("{}  Filter services", icon::MAGNIFYING_GLASS)).desired_width(240.0));
+            ui.checkbox(&mut app.pages.services.show_stopped, "Show stopped ones");
+        });
+        ui.add_space(4.0);
+    }
+    let mut act: Option<(Kind, String, &'static str)> = None;
+    let mut show_logs: Option<(Kind, String)> = None;
+    let list = listing.as_ref().and_then(|l| l.get(kind).clone());
+    let mut close_logs = false;
+    if let Some((k, n, text)) = &logs {
+        let max_h = (ui.available_height() - 140.0).max(180.0);
+        egui::TopBottomPanel::bottom(egui::Id::new("services-logs"))
+            .resizable(true)
+            .min_height(140.0)
+            .max_height(max_h)
+            .default_height((ui.available_height() * 0.42).max(200.0))
+            .frame(egui::Frame::new().fill(pal::BG()).inner_margin(egui::Margin { left: 0, right: 0, top: 12, bottom: 0 }))
+            .show_inside(ui, |ui| {
+                ui.set_min_height(ui.max_rect().height());
+                let top = ui.max_rect().top() - 6.0;
+                let grip = egui::Rect::from_center_size(egui::pos2(ui.max_rect().center().x, top), Vec2::new(44.0, 4.0));
+                ui.painter().rect_filled(grip, 2.0, pal::MUTED().gamma_multiply(0.6));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}  {} logs: {n}", icon::SCROLL, k.label())).strong().color(pal::TEXT()));
+                    if logs_loading {
+                        ui.spinner();
+                    }
+                    ui.label(RichText::new("drag the line above to resize").size(11.0).color(pal::MUTED()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_logs = true;
+                        }
+                        ui.checkbox(&mut app.pages.services.follow, "Follow");
+                    });
+                });
+                ui.add_space(4.0);
+                match text {
+                    Ok(t) => logs_box(ui, t, (ui.available_height() - 22.0).max(60.0), true),
+                    Err(e) => {
+                        ui.label(RichText::new(e).color(pal::DANGER()));
+                    }
+                }
+            });
+    }
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match list {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Asking the server").color(pal::MUTED()));
+            });
+        }
+        Some(Err(e)) if e == "not installed" => {
+            ui.label(RichText::new(format!("{} is not installed on {}.", kind.label(), host.display_name())).color(pal::MUTED()));
+        }
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).color(pal::DANGER()));
+        }
+        Some(Ok(items)) => {
+            let f = app.pages.services.filter.to_lowercase();
+            let mut shown: Vec<&Service> = items
+                .iter()
+                .filter(|s| kind != Kind::Systemd || app.pages.services.show_stopped || s.running || s.failed)
+                .filter(|s| kind != Kind::Systemd || f.is_empty() || s.name.to_lowercase().contains(&f) || s.detail.to_lowercase().contains(&f))
+                .collect();
+            shown.sort_by_key(|s| (!s.failed, !s.running));
+            let open_logs = logs.as_ref().filter(|(k, _, _)| *k == kind).map(|(_, n, _)| n.clone());
+            if shown.is_empty() {
+                ui.label(RichText::new(match kind {
+                    Kind::Pm2 => "pm2 is installed but runs nothing.",
+                    Kind::Docker => "No containers.",
+                    Kind::Systemd => "No services match.",
+                }).color(pal::MUTED()));
+            }
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let usage = kind != Kind::Systemd;
+                let fixed = if usage { [90.0, 64.0, 90.0, 74.0, 290.0] } else { [90.0, 0.0, 0.0, 0.0, 290.0] };
+                let name_w = (ui.available_width() - fixed.iter().sum::<f32>() - 40.0).max(160.0);
+                let cell = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+                    ui.allocate_ui_with_layout(Vec2::new(w, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_width(w);
+                        add(ui);
+                    });
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    for (w, h) in [(name_w, "Name"), (fixed[0], "Status"), (fixed[1], "CPU"), (fixed[2], "Memory"), (fixed[3], if kind == Kind::Pm2 { "Restarts" } else { "Up" })].into_iter().filter(|(w, _)| *w > 0.0) {
+                        cell(ui, w, &mut |ui| {
+                            ui.label(RichText::new(h).size(12.0).color(pal::MUTED()));
+                        });
+                    }
+                });
+                for (i, s) in shown.into_iter().enumerate() {
+                    let row_top = ui.cursor().top();
+                    let row = egui::Rect::from_min_size(egui::pos2(ui.min_rect().left() - 4.0, row_top), Vec2::new(ui.available_width() + 8.0, 44.0));
+                    if open_logs.as_deref() == Some(s.name.as_str()) {
+                        ui.painter().rect_filled(row, 6.0, pal::ACCENT().gamma_multiply(0.14));
+                        ui.painter().rect_stroke(row, 6.0, (1.0, pal::ACCENT().gamma_multiply(0.5)), egui::StrokeKind::Inside);
+                    } else if i % 2 == 0 {
+                        ui.painter().rect_filled(row, 6.0, pal::PANEL2());
+                    }
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 44.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add_space(4.0);
+                        dot(ui, s);
+                        ui.add_space(4.0);
+                        cell(ui, name_w, &mut |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.add(egui::Label::new(RichText::new(&s.name).strong().color(pal::TEXT())).truncate());
+                                if !s.detail.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(&s.detail).size(11.5).color(pal::MUTED())).truncate());
+                                }
+                            });
+                        });
+                        let status_color = if s.failed { pal::DANGER() } else if s.running { pal::OK() } else { pal::MUTED() };
+                        cell(ui, fixed[0], &mut |ui| {
+                            ui.label(RichText::new(&s.status).color(status_color));
+                        });
+                        if usage {
+                            cell(ui, fixed[1], &mut |ui| {
+                                ui.label(RichText::new(s.cpu.filter(|_| s.running).map(|c| format!("{c:.1}%")).unwrap_or_else(|| "-".into())).monospace().size(12.5));
+                            });
+                            cell(ui, fixed[2], &mut |ui| {
+                                ui.label(RichText::new(s.mem.filter(|m| *m > 0).map(human_bytes).unwrap_or_else(|| "-".into())).monospace().size(12.5));
+                            });
+                            cell(ui, fixed[3], &mut |ui| {
+                                let many = s.restarts.is_some_and(|r| r > 10);
+                                let t = if kind == Kind::Pm2 { s.restarts.map(|r| r.to_string()).unwrap_or_else(|| "-".into()) } else if s.uptime.is_empty() { "-".into() } else { s.uptime.clone() };
+                                let label = ui.label(RichText::new(t).monospace().size(12.5).color(if many { pal::WARN() } else { pal::TEXT() }));
+                                if many {
+                                    label.on_hover_text("Restarted many times: it may be crashing. Check its logs.");
+                                }
+                            });
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if s.running {
+                                if ui.add_enabled(busy.is_none(), egui::Button::new(format!("{}  Stop", icon::STOP))).clicked() {
+                                    act = Some((kind, s.name.clone(), "stop"));
+                                }
+                            } else if ui.add_enabled(busy.is_none(), egui::Button::new(format!("{}  Start", icon::PLAY))).clicked() {
+                                act = Some((kind, s.name.clone(), "start"));
+                            }
+                            if ui.add_enabled(busy.is_none(), egui::Button::new(format!("{}  Restart", icon::ARROW_CLOCKWISE))).clicked() {
+                                act = Some((kind, s.name.clone(), "restart"));
+                            }
+                            if ui.button(format!("{}  Logs", icon::SCROLL)).clicked() {
+                                show_logs = Some((kind, s.name.clone()));
+                            }
+                        });
+                    });
+                }
+            });
+        }
+    });
+    if close_logs {
+        app.pages.services.hub.hosts.lock().unwrap().entry(host.id.clone()).or_default().logs = None;
+    }
+    if let Some((k, n)) = show_logs {
+        app.pages.services.logs_at = Some(Instant::now());
+        app.pages.services.hub.load_logs(&app.shared.rt, &app.shared.ctx, host.clone(), app.vault.clone(), k, n);
+    }
+    if let Some((k, n, what)) = act {
+        ask_action(app, &host, k, &n, what);
+    }
+}
+
+pub fn running_tab(app: &mut App, ui: &mut egui::Ui, s: &crate::ssh::TermSession) {
+    let host = app.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
+    let (listing, loading, error, at, logs, busy, message) = {
+        let all = app.pages.services.hub.hosts.lock().unwrap();
+        match all.get(&host.id) {
+            Some(st) => (st.listing.clone(), st.loading, st.error.clone(), st.at, st.logs.clone(), st.busy.clone(), st.message.clone()),
+            None => (None, false, None, None, None, None, None),
+        }
+    };
+    if at.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) && !loading && error.is_none() {
+        request(app, &host, ALL.to_vec());
+    }
+    if let Some((k, n)) = app.pages.services.side_open.clone() {
+        if app.pages.services.logs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
+            app.pages.services.logs_at = Some(Instant::now());
+            app.pages.services.hub.load_logs(&app.shared.rt, &app.shared.ctx, host.clone(), app.vault.clone(), k, n);
+        }
+    }
+    ui.ctx().request_repaint_after(Duration::from_secs(1));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Running here").strong().size(15.0).color(pal::TEXT()));
+        if loading {
+            ui.spinner();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if kit::ghost(ui, egui::Button::new(RichText::new(icon::ARROW_SQUARE_OUT).size(14.0)).frame(false)).on_hover_text("Open the Services page").clicked() {
+                open_for(app, &host.id, None);
+            }
+        });
+    });
+    ui.label(RichText::new(format!("pm2, Docker and failed services · updated {}", ago(at))).size(11.5).color(pal::MUTED()));
+    if let Some(b) = &busy {
+        ui.label(RichText::new(format!("{b}…")).size(12.0).color(pal::ACCENT()));
+    } else if let Some((m, ok)) = &message {
+        ui.label(RichText::new(m).size(12.0).color(if *ok { pal::OK() } else { pal::DANGER() }));
+    }
+    ui.add_space(6.0);
+    if let Some(e) = &error {
+        ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
+        if ui.button("Try again").clicked() {
+            app.pages.services.hub.hosts.lock().unwrap().entry(host.id.clone()).or_default().error = None;
+        }
+        return;
+    }
+    let Some(l) = listing else {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Looking").color(pal::MUTED()));
+        });
+        return;
+    };
+    let mut toggle: Option<(Kind, String)> = None;
+    let mut act: Option<(Kind, String, &'static str)> = None;
+    let mut open_page: Option<Kind> = None;
+    let mut any = false;
+    egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+        for k in [Kind::Pm2, Kind::Docker] {
+            let Some(Ok(items)) = l.get(k) else { continue };
+            if items.is_empty() {
+                continue;
+            }
+            any = true;
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{} · {}", k.label(), items.len())).size(12.0).strong().color(pal::MUTED()));
+            for s in items {
+                let open = app.pages.services.side_open.as_ref().is_some_and(|(ok, on)| *ok == k && on == &s.name);
+                let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                ui.painter().rect_filled(row, 7.0, if open || resp.hovered() { pal::CARD_HOVER() } else { pal::CARD() });
+                let c = if s.failed { pal::DANGER() } else if s.running { pal::OK() } else { pal::MUTED() };
+                ui.painter().circle_filled(row.left_center() + Vec2::new(12.0, 0.0), 4.5, c);
+                let clip = egui::Rect::from_min_max(row.min, egui::pos2(row.right() - 90.0, row.bottom()));
+                ui.painter().with_clip_rect(clip).text(row.left_center() + Vec2::new(24.0, -7.0), egui::Align2::LEFT_CENTER, &s.name, egui::FontId::proportional(13.5), pal::TEXT());
+                ui.painter().with_clip_rect(clip).text(row.left_center() + Vec2::new(24.0, 8.0), egui::Align2::LEFT_CENTER, &s.status, egui::FontId::proportional(11.0), c);
+                let usage = match (s.cpu, s.mem.filter(|m| *m > 0)) {
+                    _ if !s.running => String::new(),
+                    (Some(cpu), Some(m)) => format!("{cpu:.0}%  {}", human_bytes(m)),
+                    (_, Some(m)) => human_bytes(m),
+                    _ => String::new(),
+                };
+                ui.painter().text(row.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, usage, egui::FontId::monospace(11.0), pal::MUTED());
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    toggle = Some((k, s.name.clone()));
+                }
+                if open {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(busy.is_none(), egui::Button::new(format!("{}  Restart", icon::ARROW_CLOCKWISE))).clicked() {
+                            act = Some((k, s.name.clone(), "restart"));
+                        }
+                        if s.running {
+                            if ui.add_enabled(busy.is_none(), egui::Button::new(format!("{}  Stop", icon::STOP))).clicked() {
+                                act = Some((k, s.name.clone(), "stop"));
+                            }
+                        } else if ui.add_enabled(busy.is_none(), egui::Button::new(format!("{}  Start", icon::PLAY))).clicked() {
+                            act = Some((k, s.name.clone(), "start"));
+                        }
+                    });
+                    match logs.as_ref().filter(|(lk, ln, _)| *lk == k && ln == &s.name) {
+                        Some((_, _, Ok(t))) => {
+                            let tail: Vec<&str> = t.lines().collect();
+                            let text = tail[tail.len().saturating_sub(60)..].join("\n");
+                            logs_box(ui, &text, 220.0, false);
+                        }
+                        Some((_, _, Err(e))) => {
+                            ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
+                        }
+                        None => {
+                            ui.spinner();
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.add_space(2.0);
+            }
+        }
+        if let Some(Ok(units)) = l.get(Kind::Systemd) {
+            let failed: Vec<&Service> = units.iter().filter(|u| u.failed).collect();
+            if !failed.is_empty() {
+                any = true;
+                ui.add_space(6.0);
+                let text = format!("{}  {} failed service{}", icon::WARNING, failed.len(), if failed.len() == 1 { "" } else { "s" });
+                if ui.add(egui::Button::new(RichText::new(text).color(pal::DANGER())).fill(pal::DANGER().gamma_multiply(0.12))).on_hover_text(failed.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")).clicked() {
+                    open_page = Some(Kind::Systemd);
+                }
+            }
+        }
+        if !any {
+            ui.label(RichText::new("Nothing runs under pm2 or Docker here, and no service has failed.").size(12.5).color(pal::MUTED()));
+        }
+    });
+    if let Some(t) = toggle {
+        if app.pages.services.side_open.as_ref() == Some(&t) {
+            app.pages.services.side_open = None;
+        } else {
+            app.pages.services.side_open = Some(t.clone());
+            app.pages.services.logs_at = Some(Instant::now());
+            app.pages.services.hub.load_logs(&app.shared.rt, &app.shared.ctx, host.clone(), app.vault.clone(), t.0, t.1);
+        }
+    }
+    if let Some((k, n, what)) = act {
+        ask_action(app, &host, k, &n, what);
+    }
+    if let Some(k) = open_page {
+        app.pages.services.show_stopped = false;
+        open_for(app, &host.id, Some(k));
+    }
+}
+
+pub fn has_running(app: &App, host_id: &str) -> bool {
+    let all = app.pages.services.hub.hosts.lock().unwrap();
+    all.get(host_id).and_then(|s| s.listing.as_ref()).is_some_and(|l| [Kind::Pm2, Kind::Docker].iter().any(|k| matches!(l.get(*k), Some(Ok(v)) if !v.is_empty())))
+}
+
+pub fn dialogs(app: &mut App, ctx: &egui::Context) {
+    let Some((host, kind, name, what)) = app.pages.services.confirm.clone() else { return };
+    let mut answer = None;
+    crate::changes_page::modal(ctx, "service-confirm", |ui| {
+        ui.label(RichText::new(format!("{} {name} on {}?", if what == "stop" { "Stop" } else { "Restart" }, host.display_name())).strong().size(16.0).color(pal::TEXT()));
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("{} is a production server. {} {} will interrupt it for its users.", host.display_name(), kind.label(), name)).color(pal::MUTED()));
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let label = if what == "stop" { "Stop it" } else { "Restart it" };
+            if ui.add(egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(pal::DANGER()).min_size(Vec2::new(110.0, 32.0))).clicked() {
+                answer = Some(true);
+            }
+            if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(100.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                answer = Some(false);
+            }
+        });
+    });
+    if let Some(go) = answer {
+        app.pages.services.confirm = None;
+        if go {
+            app.pages.services.hub.act(&app.shared.rt, &app.shared.ctx, host, app.vault.clone(), (kind, name, what));
+        }
+    }
+}
