@@ -129,7 +129,12 @@ pub fn headless(kind: AgentKind, model_name: &str, answer_file: &Path) -> Result
             resolve("claude", Some(("@anthropic-ai/claude-code", &["cli.js"])), args, "", None)?
         }
         AgentKind::Codex => {
-            let mut args: Vec<String> = ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "--color", "never", "-c", "mcp_servers={}"].iter().map(|s| s.to_string()).collect();
+            let mut args: Vec<String> = ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "--color", "never"].iter().map(|s| s.to_string()).collect();
+            for name in crate::integrations::codex_mcp_names(&crate::integrations::codex_config_text()) {
+                let key = if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { name } else { format!("\"{}\"", name.replace('"', "")) };
+                args.push("-c".into());
+                args.push(format!("mcp_servers.{key}.enabled=false"));
+            }
             args.extend(model_args("--model"));
             args.push("-o".into());
             args.push(answer_file.to_string_lossy().to_string());

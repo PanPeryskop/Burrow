@@ -268,6 +268,29 @@ fn codex_dir() -> PathBuf {
 
 const CODEX_HEADER: &str = "[mcp_servers.burrow]";
 
+pub fn codex_mcp_names(text: &str) -> Vec<String> {
+    let mut out = vec!["burrow".to_string()];
+    for line in text.lines() {
+        let t = line.trim();
+        let Some(inner) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) else { continue };
+        let Some(rest) = inner.trim().strip_prefix("mcp_servers.") else { continue };
+        let name = if let Some(q) = rest.strip_prefix('"') {
+            q.split('"').next().unwrap_or("").to_string()
+        } else {
+            rest.split('.').next().unwrap_or("").trim().to_string()
+        };
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+pub fn codex_config_text() -> String {
+    let dir = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(codex_dir);
+    std::fs::read_to_string(dir.join("config.toml")).unwrap_or_default()
+}
+
 fn codex_status(exe: &str) -> Result<Status> {
     if !codex_dir().exists() {
         return Ok(Status::Missing);
@@ -330,6 +353,12 @@ fn codex_write(exe: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_every_codex_mcp_server() {
+        let text = "model = \"x\"\n[mcp_servers.pencil]\ncommand = \"p\"\n[mcp_servers.pencil.env]\nA = \"1\"\n[mcp_servers.\"my tools\"]\ncommand = \"t\"\n[profiles.fast]\n";
+        assert_eq!(codex_mcp_names(text), ["burrow", "pencil", "my tools"]);
+    }
 
     #[test]
     fn toml_block_is_found_and_bounded() {
