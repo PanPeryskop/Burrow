@@ -362,11 +362,19 @@ pub async fn exec(handle: &SshHandle, cmd: &str, timeout: Duration, stdin: Optio
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut code = None;
+    let mut cut = false;
+    let keep = |buf: &mut Vec<u8>, data: &[u8], cut: &mut bool| {
+        let room = MAX_OUTPUT.saturating_sub(buf.len());
+        if data.len() > room {
+            *cut = true;
+        }
+        buf.extend_from_slice(&data[..data.len().min(room)]);
+    };
     let read = async {
         while let Some(msg) = ch.wait().await {
             match msg {
-                ChannelMsg::Data { data } => out.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
+                ChannelMsg::Data { data } => keep(&mut out, &data, &mut cut),
+                ChannelMsg::ExtendedData { data, .. } => keep(&mut err, &data, &mut cut),
                 ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
                 ChannelMsg::Close => break,
                 _ => {}
@@ -377,13 +385,19 @@ pub async fn exec(handle: &SshHandle, cmd: &str, timeout: Duration, stdin: Optio
     if timed_out {
         let _ = ch.close().await;
     }
+    let mut stdout = String::from_utf8_lossy(&out).to_string();
+    if cut {
+        stdout.push_str(&format!("\n[output cut at {} MB]", MAX_OUTPUT / (1024 * 1024)));
+    }
     Ok(ExecResult {
-        stdout: String::from_utf8_lossy(&out).to_string(),
+        stdout,
         stderr: String::from_utf8_lossy(&err).to_string(),
         exit_code: code,
         timed_out,
     })
 }
+
+pub const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
