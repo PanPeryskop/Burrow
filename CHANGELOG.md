@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.4.1
+## 0.4.2
+
+### Fixes
+- Risky command warnings now also catch commands typed or pasted quickly on a slow connection, before the server echoes them back. Enter on production servers waits a moment for the echo.
+- While a warning or paste confirmation is open, the terminal ignores keys, so "Run anyway" always runs the command you saw.
+- Burrow no longer touches servers that agents are blocked from, or may only read, when it prepares an undo.
+- Undoing an agent change only puts back what that change did. Your own edits made while the agent was working stay, and app status changes no longer count as conflicts.
+- The terminal AI helper now switches off every MCP server in Codex, so it really can only answer.
+- What's new is only fetched when update checks are on.
 
 ### Undo what AI agents changed
 - New **Agent changes** page: every change an assistant makes through Burrow is listed by session, with a backup taken first.
