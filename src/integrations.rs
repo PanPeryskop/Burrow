@@ -218,8 +218,9 @@ fn claude(args: &[&str]) -> Result<std::process::Output> {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg("claude").args(args);
+        let found = crate::local::find_program("claude").ok_or_else(|| anyhow!("could not run claude: it was not found"))?;
+        let mut c = Command::new(found);
+        c.args(args);
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
         c
     };

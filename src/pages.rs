@@ -1697,6 +1697,9 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     changed |= ui.add(kit::field(&mut ai.model).hint_text("Default (e.g. sonnet, haiku, gpt-5)").desired_width(200.0)).changed();
                     ui.end_row();
                 });
+                if !crate::local::valid_model(&ai.model) {
+                    ui.label(RichText::new("The model name can only use letters, digits and - . _ : / @").size(12.0).color(pal::WARN()));
+                }
                 if let Some(problem) = crate::ai::check_kind(ai.kind) {
                     ui.label(RichText::new(problem).size(12.0).color(pal::WARN()));
                 }

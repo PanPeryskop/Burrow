@@ -114,7 +114,14 @@ fn codex_mcp_config(exe: &str) -> Vec<String> {
     vec!["-c".into(), format!("mcp_servers.burrow.command={command}"), "-c".into(), "mcp_servers.burrow.args=[\"--mcp\"]".into()]
 }
 
+pub fn valid_model(name: &str) -> bool {
+    name.trim().chars().all(|c| c.is_ascii_alphanumeric() || "-._:/@[]".contains(c))
+}
+
 pub fn headless(kind: AgentKind, model_name: &str, answer_file: &Path) -> Result<(PathBuf, Vec<String>)> {
+    if !valid_model(model_name) {
+        bail!("The AI model name can only use letters, digits and - . _ : / @ (got “{}”)", model_name.trim());
+    }
     let model_args = |flag: &str| -> Vec<String> {
         if model_name.trim().is_empty() {
             vec![]
@@ -299,6 +306,16 @@ fn run(s: &Arc<TermSession>, spec: &LocalSpec, exe: &str, mut rx: tokio::sync::m
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_names_cannot_carry_commands() {
+        for ok in ["", "sonnet", "claude-sonnet-4-5", "gpt-5.1", "openai/gpt-oss:20b", "model@v2"] {
+            assert!(super::valid_model(ok), "{ok}");
+        }
+        for bad in ["sonnet & calc", "x|y", "a\"b", "%PATH%", "x^y", "m;rm"] {
+            assert!(!super::valid_model(bad), "{bad}");
+        }
+    }
+
     use super::*;
 
     #[test]
