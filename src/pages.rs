@@ -25,6 +25,8 @@ pub struct PageState {
     pub agent_log_at: Option<Instant>,
     pub delete_host: Option<String>,
     pub side_snip_filter: String,
+    pub side_hist_filter: String,
+    pub notes_edit: Option<String>,
     pub settings_saved_at: Option<Instant>,
     pub mcp: Arc<Mutex<McpUi>>,
     pub apps: crate::apps_page::AppsState,
@@ -37,6 +39,8 @@ pub struct PageState {
     pub cert_input: String,
     pub bundle: crate::bundle_page::BundleState,
     pub sync_ui: crate::lan_sync_page::SyncUi,
+    pub backups: crate::backup::BackupState,
+    pub security: crate::security::SecurityState,
     pub custom_editor: bool,
 }
 
@@ -167,6 +171,8 @@ pub fn vault(app: &mut App, ui: &mut egui::Ui) {
             Page::Monitor => crate::apps_page::monitor_page(app, ui),
             Page::Services => crate::services_page::services_page(app, ui),
             Page::Inventory => crate::inventory_page::inventory_page(app, ui),
+            Page::Backups => crate::backup::page(app, ui),
+            Page::Security => crate::security::page(app, ui),
             Page::Agents => agents_page(app, ui),
             Page::Changes => crate::changes_page::changes_page(app, ui),
             Page::AgentChat => crate::agent_page::agent_page(app, ui),
@@ -182,6 +188,8 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui) {
         ("\u{E154}", "Monitor", Page::Monitor),
         (egui_phosphor::regular::STACK, "Services", Page::Services),
         (egui_phosphor::regular::CLIPBOARD_TEXT, "Server state", Page::Inventory),
+        (egui_phosphor::regular::SHIELD_CHECK, "Security", Page::Security),
+        (egui_phosphor::regular::ARCHIVE, "Backups", Page::Backups),
         ("\u{E2D6}", "Keychain", Page::Keychain),
         ("\u{E0A0}", "Port Forwarding", Page::Forwarding),
         ("\u{E860}", "Snippets", Page::Snippets),
@@ -477,6 +485,22 @@ fn host_menu(app: &mut App, resp: &egui::Response, h: &Host) {
             crate::inventory_page::open_for(app, &h.id);
             ui.close_menu();
         }
+        if ui.button(format!("{}  Disk usage", egui_phosphor::regular::HARD_DRIVES)).clicked() {
+            crate::disk::open(app, h);
+            ui.close_menu();
+        }
+        if ui.button(format!("{}  Scheduled tasks (cron)", egui_phosphor::regular::CALENDAR_DOTS)).clicked() {
+            crate::cron::open(app, h);
+            ui.close_menu();
+        }
+        if ui.button(format!("{}  Open database", egui_phosphor::regular::DATABASE)).clicked() {
+            crate::dbopen::open(app, h);
+            ui.close_menu();
+        }
+        if crate::wol::parse_mac(&h.mac).is_some() && ui.button(format!("{}  Wake up", egui_phosphor::regular::POWER)).on_hover_text("Send a Wake-on-LAN signal on your network").clicked() {
+            crate::wol::wake_ui(app, h);
+            ui.close_menu();
+        }
         ui.separator();
         if ui.button("\u{E3B4}  Edit").clicked() {
             app.edit_host(&h.id);
@@ -585,6 +609,7 @@ fn host_editor(app: &mut App, ui: &mut egui::Ui) {
     let mut close = false;
     let mut connect = false;
     let mut delete = false;
+    let mut find_mac = false;
     // header: title, \u{E1FE} menu, close
     ui.horizontal(|ui| {
         ui.label(RichText::new(if ed.is_new { "New Host" } else { "Edit Host" }).strong().size(16.0).color(pal::TEXT()));
@@ -729,6 +754,26 @@ fn host_editor(app: &mut App, ui: &mut egui::Ui) {
                     ui.add(egui::DragValue::new(&mut h.keepalive_secs).range(0..=600));
                 });
             });
+            if let Some(r) = ed.mac_job.result() {
+                match r {
+                    Ok(m) if crate::wol::parse_mac(&m).is_some() => h.mac = m,
+                    _ => {}
+                }
+                ed.mac_job.reset();
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(egui_phosphor::regular::POWER).color(pal::MUTED()));
+                let w = ui.available_width();
+                ui.add(kit::field(&mut h.mac).hint_text("MAC address, to wake it up").desired_width(w - 60.0));
+                if ed.mac_job.running() {
+                    ui.spinner();
+                } else if ui.small_button("Find").on_hover_text("Ask the server for its network card address. Wake-on-LAN works for computers on your own network.").clicked() {
+                    find_mac = true;
+                }
+            });
+            if !h.mac.trim().is_empty() && crate::wol::parse_mac(&h.mac).is_none() {
+                ui.label(RichText::new("Write it like 1c:2b:3a:4d:5e:6f").size(11.5).color(pal::DANGER()));
+            }
         });
         section(ui, "More", |ui| {
             toggle_row(ui, egui_phosphor::regular::SHIELD_WARNING, "Production server", &mut h.production);
@@ -742,6 +787,21 @@ fn host_editor(app: &mut App, ui: &mut egui::Ui) {
             ui.add(egui::TextEdit::multiline(&mut h.notes).hint_text("Notes").desired_rows(3).desired_width(f32::INFINITY));
         });
     });
+    if find_mac {
+        let vault = app.vault.clone();
+        if let Some(ed) = app.editor.as_ref() {
+            let h = ed.host.clone();
+            ed.mac_job.start(&app.shared.rt, &app.shared.ctx, async move {
+                let out = crate::job::sh_ok(&h, &vault, crate::wol::MAC_CMD, 20).await?;
+                let m = out.trim().to_string();
+                if crate::wol::parse_mac(&m).is_none() {
+                    anyhow::bail!("no address");
+                }
+                Ok(m)
+            });
+        }
+    }
+    let Some(ed) = app.editor.as_mut() else { return };
     if save {
         let mut h = ed.host.clone();
         h.address = h.address.trim().to_string();
@@ -1061,6 +1121,8 @@ fn snippets_page(app: &mut App, ui: &mut egui::Ui) {
             ui.add(kit::field(&mut s.name).desired_width(f32::INFINITY));
             field(ui, "Commands (one per line)");
             ui.add(egui::TextEdit::multiline(&mut s.command).code_editor().desired_rows(4).desired_width(f32::INFINITY));
+            ui.label(RichText::new("Write {{name}} or {{name:default}} where a value goes, like git checkout {{branch:main}}. Burrow asks for it before running.").size(11.5).color(pal::MUTED()));
+            ui.checkbox(&mut s.stop_on_error, "Stop at the first command that fails");
             field(ui, "Description");
             ui.add(kit::field(&mut s.description).desired_width(f32::INFINITY));
             ui.add_space(8.0);
@@ -1117,12 +1179,12 @@ fn snippets_page(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             }
                             if ui.add_enabled(!app.pages.run_hosts.is_empty(), kit::primary_button("Run")).clicked() {
-                                run_snippet(app, &s);
+                                app.use_snippet(&s, crate::app::SnipThen::Hosts);
                                 ui.close_menu();
                             }
                         });
                         if ui.button("Paste into terminal").clicked() {
-                            app.send_to_terminal(&s.command, false);
+                            app.use_snippet(&s, crate::app::SnipThen::Paste);
                         }
                     });
                 });
@@ -1197,11 +1259,11 @@ fn snippets_page(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-fn run_snippet(app: &mut App, s: &Snippet) {
+pub fn run_on_chosen(app: &mut App, command: &str) {
     let hosts: Vec<Host> = app.vault.hosts.iter().filter(|h| app.pages.run_hosts.contains(&h.id)).cloned().collect();
     for h in hosts {
         let vault = app.vault.clone();
-        let cmd = s.command.clone();
+        let cmd = command.to_string();
         let results = app.pages.run_results.clone();
         let ctx = app.shared.ctx.clone();
         let events = app.shared.events.clone();
@@ -1594,6 +1656,18 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     ui.label(RichText::new("Your work survives dropped connections, sleep and closing Burrow. Reattach from the host menu > Persistent terminals. Without this you can still open one from the host menu.").size(11.5).color(pal::MUTED()));
                 });
                 ui.end_row();
+                ui.label("History");
+                ui.vertical(|ui| {
+                    changed |= ui.checkbox(&mut s.remember_commands, "Remember the commands I run on each server").changed();
+                    ui.label(RichText::new("Kept on this computer only, encrypted, with passwords and tokens hidden. Find them in the terminal side panel and in Ctrl+K.").size(11.5).color(pal::MUTED()));
+                });
+                ui.end_row();
+                ui.label("Ports");
+                ui.vertical(|ui| {
+                    changed |= ui.checkbox(&mut s.offer_forwards, "Offer to open ports a server starts listening on").changed();
+                    ui.label(RichText::new("When a command prints something like \"Listening on port 3000\", Burrow offers to open it in your browser through SSH. Ctrl+click any link in a terminal to open it.").size(11.5).color(pal::MUTED()));
+                });
+                ui.end_row();
             });
             ui.add_space(10.0);
             let theme = &app.themes[s.term_theme.min(app.themes.len() - 1)];
@@ -1769,6 +1843,81 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// Right-hand panel next to a terminal: snippets, session info, look.
+fn history_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
+    let w = ui.available_width();
+    if !app.vault.settings.remember_commands {
+        ui.label(RichText::new("Burrow does not remember the commands you run. Turn it on in Settings > Terminal.").size(12.5).color(pal::MUTED()));
+        return;
+    }
+    ui.add(kit::field(&mut app.pages.side_hist_filter).hint_text("\u{E30C} Search commands").desired_width(w));
+    ui.add_space(6.0);
+    ui.label(RichText::new("Click to paste, \u{E3D0} to run, right-click for more").size(11.5).color(pal::MUTED()));
+    let list: Vec<(String, u32, String)> = app.commands.find(Some(&s.host.id), &app.pages.side_hist_filter).into_iter().take(400).map(|e| (e.command.clone(), e.count, e.at.clone())).collect();
+    let (mut forget, mut keep, mut forget_all) = (None, None, false);
+    egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+        if list.is_empty() {
+            ui.label(RichText::new("Commands you run on this server show up here. They stay on this computer, encrypted, with passwords and tokens hidden.").size(12.0).color(pal::MUTED()));
+        }
+        for (cmd, count, at) in &list {
+            let (row, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click());
+            let run_rect = egui::Rect::from_center_size(egui::pos2(row.right() - 18.0, row.center().y), Vec2::splat(26.0));
+            let run = ui.interact(run_rect, resp.id.with("run"), Sense::click());
+            ui.painter().rect_filled(row, 7.0, if resp.hovered() || run.hovered() { pal::CARD_HOVER() } else { pal::CARD() });
+            let clip = egui::Rect::from_min_max(row.min, egui::pos2(run_rect.left() - 4.0, row.bottom()));
+            let p = ui.painter().with_clip_rect(clip);
+            p.text(row.left_center() + Vec2::new(10.0, -8.0), egui::Align2::LEFT_CENTER, cmd, egui::FontId::monospace(12.0), pal::TEXT());
+            let when = at.get(..16).unwrap_or(at);
+            let sub = if *count > 1 { format!("{when} · {count} times") } else { when.to_string() };
+            p.text(row.left_center() + Vec2::new(10.0, 10.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.0), pal::MUTED());
+            if run.hovered() {
+                ui.painter().rect_filled(run_rect, 6.0, pal::ACCENT());
+            }
+            ui.painter().text(run_rect.center(), egui::Align2::CENTER_CENTER, "\u{E3D0}", egui::FontId::proportional(12.0), pal::TEXT());
+            if run.on_hover_text("Run now").clicked() {
+                app.send_to_terminal(cmd, true);
+            } else {
+                let resp = resp.on_hover_text(cmd);
+                if resp.clicked() {
+                    app.send_to_terminal(cmd, false);
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("\u{E860}  Save as snippet").clicked() {
+                        keep = Some(cmd.clone());
+                        ui.close_menu();
+                    }
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(cmd.clone());
+                        ui.close_menu();
+                    }
+                    if ui.button("Forget this command").clicked() {
+                        forget = Some(cmd.clone());
+                        ui.close_menu();
+                    }
+                });
+            }
+            ui.add_space(2.0);
+        }
+        if !list.is_empty() {
+            ui.add_space(6.0);
+            if ui.button("Forget all commands for this server").clicked() {
+                forget_all = true;
+            }
+        }
+    });
+    if let Some(c) = forget {
+        app.commands.forget(Some(&s.host.id), Some(&c));
+    }
+    if forget_all {
+        app.commands.forget(Some(&s.host.id), None);
+    }
+    if let Some(c) = keep {
+        let name: String = c.chars().take(40).collect();
+        app.pages.snip_edit = Some((Snippet { name, command: c, ..Default::default() }, true));
+        app.active = 0;
+        app.page = Page::Snippets;
+    }
+}
+
 pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
     if s.local.is_some() {
         crate::agent_page::agent_side(app, ui, s);
@@ -1777,6 +1926,7 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
     ui.horizontal(|ui| {
         let mut tabs: Vec<(u8, &str, &str)> = vec![
             (0, "\u{E860}", "Snippets"),
+            (6, egui_phosphor::regular::CLOCK_COUNTER_CLOCKWISE, "History: commands you ran on this server"),
             (1, "\u{E2CE}", "Session"),
             (5, egui_phosphor::regular::STACK, "Running: pm2, Docker and failed services on this server"),
             (2, "\u{E6C8}", "Look"),
@@ -1804,6 +1954,10 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
     }
     if app.side_tab == 5 {
         crate::services_page::running_tab(app, ui, s);
+        return;
+    }
+    if app.side_tab == 6 {
+        history_tab(app, ui, s);
         return;
     }
     if app.side_tab == 4 && app.vault.settings.ai.enabled {
@@ -1835,9 +1989,9 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
                     }
                     ui.painter().text(run_rect.center(), egui::Align2::CENTER_CENTER, "\u{E3D0}", egui::FontId::proportional(12.0), pal::TEXT());
                     if run.on_hover_text("Run now").clicked() {
-                        app.send_to_terminal(&sn.command, true);
+                        app.use_snippet(&sn, crate::app::SnipThen::Run);
                     } else if resp.on_hover_text(&sn.command).clicked() {
-                        app.send_to_terminal(&sn.command, false);
+                        app.use_snippet(&sn, crate::app::SnipThen::Paste);
                     }
                     ui.add_space(2.0);
                 }
@@ -1887,6 +2041,11 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
             if app.broadcast {
                 ui.label(RichText::new("Broadcast is on").color(pal::WARN()));
             }
+            ui.add_space(10.0);
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt("host-notes").auto_shrink([false, true]).show(ui, |ui| {
+                crate::notes::view(app, ui, s);
+            });
         }
         _ => {
             let mut changed = false;
