@@ -19,6 +19,28 @@ const MAX_FRAME: u32 = 32 * 1024 * 1024;
 const LOCAL_SETTINGS: [&str; 5] = ["sync", "last_seen_version", "external_editor", "agent", "agent_chat"];
 const LOCAL_HOST_FIELDS: [&str; 2] = ["agent_access", "agent_read_only"];
 const MAX_PROBES: usize = 16;
+const FAR: &str = "1.1.1.1";
+const COMMON_NETS: [[u8; 3]; 19] = [
+    [192, 168, 0],
+    [192, 168, 1],
+    [192, 168, 2],
+    [192, 168, 3],
+    [192, 168, 8],
+    [192, 168, 10],
+    [192, 168, 11],
+    [192, 168, 20],
+    [192, 168, 31],
+    [192, 168, 50],
+    [192, 168, 88],
+    [192, 168, 100],
+    [192, 168, 178],
+    [192, 168, 254],
+    [10, 0, 0],
+    [10, 0, 1],
+    [10, 1, 1],
+    [10, 10, 10],
+    [172, 16, 0],
+];
 pub const COLLECTIONS: [&str; 7] = ["hosts", "keys", "snippets", "forwards", "apps", "known_hosts", "settings"];
 
 pub type Items = BTreeMap<String, BTreeMap<String, Value>>;
@@ -468,6 +490,55 @@ fn range(net: Ipv4Addr, bits: u32) -> Vec<Ipv4Addr> {
     (1..size - 1).map(|i| Ipv4Addr::from(start + i)).collect()
 }
 
+pub fn ipv4s_in(text: &str) -> Vec<Ipv4Addr> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.')).filter_map(|w| w.trim_matches('.').parse::<Ipv4Addr>().ok()).filter(|ip| ip.is_private()).collect()
+}
+
+fn ping_hop(ttl: u8) -> Vec<Ipv4Addr> {
+    let t = ttl.to_string();
+    let args: [&str; 7] = if cfg!(windows) {
+        ["-n", "1", "-i", &t, "-w", "800", FAR]
+    } else if cfg!(target_os = "macos") {
+        ["-c", "1", "-m", &t, "-t", "1", FAR]
+    } else {
+        ["-c", "1", "-t", &t, "-W", "1", FAR]
+    };
+    let mut c = std::process::Command::new("ping");
+    c.args(args).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c.output().map(|o| ipv4s_in(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+}
+
+pub fn routers() -> Vec<Ipv4Addr> {
+    let hops: Vec<_> = (1..=3u8).map(|t| std::thread::spawn(move || ping_hop(t))).collect();
+    let mut out = vec![];
+    for ip in hops.into_iter().flat_map(|h| h.join().unwrap_or_default()) {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+pub fn wide_targets(own: Option<Ipv4Addr>, routers: &[Ipv4Addr]) -> Vec<SocketAddr> {
+    let net = |ip: Ipv4Addr| {
+        let o = ip.octets();
+        [o[0], o[1], o[2]]
+    };
+    let mine = own.map(net);
+    let mut nets: Vec<[u8; 3]> = vec![];
+    for n in routers.iter().map(|r| net(*r)).chain(COMMON_NETS) {
+        if Some(n) != mine && !nets.contains(&n) {
+            nets.push(n);
+        }
+    }
+    nets.into_iter().flat_map(|n| range(Ipv4Addr::new(n[0], n[1], n[2], 0), 24)).map(|a| SocketAddr::new(IpAddr::V4(a), PORT)).collect()
+}
+
 pub fn parse_target(text: &str) -> Result<Vec<SocketAddr>> {
     let t = text.trim();
     if t.is_empty() {
@@ -531,6 +602,8 @@ pub struct Inner {
     pub probing: HashSet<String>,
     pub refused: HashMap<String, (SocketAddr, Instant, bool)>,
     pub local_ip: Option<Ipv4Addr>,
+    pub wide: bool,
+    pub discovered: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Default)]
@@ -831,32 +904,56 @@ impl Hub {
                     Err(_) => {}
                 }
             }
-            targets.sort();
-            targets.dedup();
-            targets.truncate(2048);
-            let gate = Arc::new(tokio::sync::Semaphore::new(96));
-            let mut tasks = tokio::task::JoinSet::new();
-            for t in targets {
-                let (gate, me, hub, ctx) = (gate.clone(), me.clone(), hub.clone(), ctx.clone());
-                tasks.spawn(async move {
-                    let Ok(_permit) = gate.acquire().await else { return };
-                    if let Ok(p) = probe(t, &me).await {
-                        let mut g = hub.inner.lock().unwrap();
-                        let keep = g.peers.get(&p.id).is_some_and(|old| !old.scanned && old.seen.elapsed() < Duration::from_secs(12));
-                        if !keep {
-                            g.peers.insert(p.id.clone(), p);
-                        }
-                        ctx.request_repaint();
-                    }
-                });
+            hub.probe_all(&me, &ctx, targets, 96).await;
+            if whole_network && hub.inner.lock().unwrap().peers.is_empty() {
+                hub.inner.lock().unwrap().wide = true;
+                ctx.request_repaint();
+                let hops = tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(routers)).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+                let found = hub.probe_all(&me, &ctx, wide_targets(ip, &hops), 128).await;
+                let mut g = hub.inner.lock().unwrap();
+                g.wide = false;
+                if g.me.as_ref().is_some_and(|m| m.key == me.key) {
+                    g.discovered.extend(found);
+                }
             }
-            while tasks.join_next().await.is_some() {}
             let mut g = hub.inner.lock().unwrap();
             g.scanning = false;
             g.scanned_at = Some(Instant::now());
             g.bad_addresses = bad;
             ctx.request_repaint();
         });
+    }
+
+    async fn probe_all(&self, me: &Me, ctx: &egui::Context, mut targets: Vec<SocketAddr>, at_once: usize) -> Vec<SocketAddr> {
+        let mut seen = HashSet::new();
+        targets.retain(|t| seen.insert(*t));
+        targets.truncate(8192);
+        let gate = Arc::new(tokio::sync::Semaphore::new(at_once));
+        let mut tasks = tokio::task::JoinSet::new();
+        for t in targets {
+            let (gate, me, hub, ctx) = (gate.clone(), me.clone(), self.clone(), ctx.clone());
+            tasks.spawn(async move {
+                let _permit = gate.acquire().await.ok()?;
+                let p = probe(t, &me).await.ok()?;
+                let mut g = hub.inner.lock().unwrap();
+                if g.me.as_ref().is_none_or(|m| m.key != me.key) {
+                    return None;
+                }
+                let keep =g.peers.get(&p.id).is_some_and(|old| !old.scanned && old.seen.elapsed() < Duration::from_secs(12));
+                if !keep {
+                    g.peers.insert(p.id.clone(), p);
+                }
+                ctx.request_repaint();
+                Some(t)
+            });
+        }
+        let mut found = vec![];
+        while let Some(r) = tasks.join_next().await {
+            if let Ok(Some(a)) = r {
+                found.push(a);
+            }
+        }
+        found
     }
 
     fn begin(&self, peer: &str) -> Option<Me> {
@@ -958,6 +1055,20 @@ pub fn tick(app: &mut crate::app::App) {
         hub.scan(&app.shared.rt, &app.shared.ctx, &s.addresses, true);
     } else if !s.addresses.is_empty() && scanned_at.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
         hub.scan(&app.shared.rt, &app.shared.ctx, &s.addresses, false);
+    }
+    let found = std::mem::take(&mut hub.inner.lock().unwrap().discovered);
+    if !found.is_empty() {
+        let list = &mut app.vault.settings.sync.addresses;
+        let before = list.len();
+        for a in found {
+            let text = if a.port() == PORT { a.ip().to_string() } else { a.to_string() };
+            if !list.contains(&text) {
+                list.push(text);
+            }
+        }
+        if list.len() > before {
+            app.save();
+        }
     }
     let events = std::mem::take(&mut hub.inner.lock().unwrap().events);
     for e in events {
@@ -1282,6 +1393,25 @@ mod tests {
         assert!(parse_target("10.0.0.0/16").is_err());
         assert!(parse_target("bad host!").is_err());
         assert_eq!(range(Ipv4Addr::new(10, 1, 2, 3), 32), [Ipv4Addr::new(10, 1, 2, 3)]);
+    }
+
+    #[test]
+    fn looks_behind_other_routers() {
+        let win = "Badanie 1.1.1.1 z 32 bajtami danych:\r\nOdpowied\u{17a} z 192.168.1.1: Up\u{142}yn\u{105}\u{142} czas wyga\u{15b}ni\u{119}cia (TTL).";
+        assert_eq!(ipv4s_in(win), [Ipv4Addr::new(192, 168, 1, 1)]);
+        assert_eq!(ipv4s_in("From 10.0.0.1 icmp_seq=1 Time to live exceeded"), [Ipv4Addr::new(10, 0, 0, 1)]);
+        assert!(ipv4s_in("36 bytes from 100.64.0.1: Time to live exceeded").is_empty());
+        let t = wide_targets(Some(Ipv4Addr::new(192, 168, 0, 7)), &[Ipv4Addr::new(192, 168, 0, 1), Ipv4Addr::new(192, 168, 77, 1)]);
+        assert_eq!(t[0], SocketAddr::from(([192, 168, 77, 1], PORT)));
+        assert!(!t.iter().any(|a| matches!(a.ip(), IpAddr::V4(v) if v.octets()[..3] == [192, 168, 0])));
+        assert!(t.contains(&SocketAddr::from(([192, 168, 1, 20], PORT))));
+        assert_eq!(t.len(), 19 * 254);
+    }
+
+    #[test]
+    #[ignore]
+    fn finds_routers_here() {
+        println!("routers {:?}", routers());
     }
 
     #[test]

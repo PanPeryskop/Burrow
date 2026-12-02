@@ -82,17 +82,24 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         }).size(12.0).color(pal::MUTED()));
         ui.add_space(10.0);
         let hub = app.sync.clone();
-        let (ready, deriving, scanning, error, busy, last, bad, port, local_ip, wrong, unreachable) = {
+        let (ready, deriving, scanning, wide, error, busy, last, bad, port, local_ip, wrong, unreachable) = {
             let g = hub.inner.lock().unwrap();
             let recent = |want: bool| g.refused.values().filter(|(_, at, w)| *w == want && at.elapsed() < Duration::from_secs(90)).count();
-            (g.me.is_some(), g.deriving, g.scanning, g.error.clone(), g.busy.clone(), g.last.clone(), g.bad_addresses.clone(), g.port, g.local_ip, recent(true), recent(false))
+            (g.me.is_some(), g.deriving, g.scanning, g.wide, g.error.clone(), g.busy.clone(), g.last.clone(), g.bad_addresses.clone(), g.port, g.local_ip, recent(true), recent(false))
         };
         let peers = hub.peers();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Computers found").strong().color(pal::TEXT()));
             if scanning || deriving {
                 ui.spinner();
-                ui.label(RichText::new(if deriving { "preparing the password" } else { "looking around the network" }).size(12.0).color(pal::MUTED()));
+                let what = if deriving {
+                    "preparing the password"
+                } else if wide {
+                    "nothing nearby, looking behind other routers"
+                } else {
+                    "looking around the network"
+                };
+                ui.label(RichText::new(what).size(12.0).color(pal::MUTED()));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let usable = peers.iter().filter(|p| lan_sync::can_sync(s.mode, p)).count();
@@ -112,7 +119,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
             let text = if !ready && !deriving {
                 "Set a sync password to start."
             } else {
-                "No other Burrow found yet. Turn sync on there too, with the same password. If it is behind another router, add its address below."
+                "No other Burrow found yet. Turn sync on there too, with the same password. If it still does not show up, add its address below."
             };
             ui.label(RichText::new(text).size(12.5).color(pal::MUTED()));
         }
@@ -155,7 +162,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.add_space(8.0);
         ui.collapsing(RichText::new("Computers behind another router").size(12.5), |ui| {
-            ui.label(RichText::new("Burrow finds computers connected to the same router by itself. A computer behind a second router (one that hands out its own addresses) can still reach your main network: on that computer, add the address of a computer here, or a whole network like 192.168.1.0/24, and it will look there too.").size(12.0).color(pal::MUTED()));
+            ui.label(RichText::new("Burrow finds computers connected to the same router by itself. When it finds none, it also looks behind the routers between this computer and the internet and on common home networks, and adds what it finds here. A computer behind a second router can reach your main network, but not the other way around, so let that computer do the looking. If a computer still does not show up, add its address, or a whole network like 192.168.1.0/24.").size(12.0).color(pal::MUTED()));
             if let Some(ip) = local_ip {
                 ui.label(RichText::new(format!("This computer is {ip}, listening on port {}.", if port == 0 { lan_sync::PORT } else { port })).size(12.0).color(pal::MUTED()));
             }
