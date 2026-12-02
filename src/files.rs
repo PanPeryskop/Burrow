@@ -543,6 +543,8 @@ pub struct FilesTab {
     watches: Vec<crate::remote_edit::Watch>,
     watch_at: Option<Instant>,
     editor_label: String,
+    pub start_path: Option<String>,
+    pub uploads: Vec<PathBuf>,
 }
 
 impl FilesTab {
@@ -566,6 +568,8 @@ impl FilesTab {
             watches: vec![],
             watch_at: None,
             editor_label: "VS Code".into(),
+            start_path: None,
+            uploads: vec![],
         }
     }
 
@@ -687,6 +691,7 @@ impl FilesTab {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Connected(i, r) => {
+                    let start = self.start_path.take();
                     let p = &mut self.panes[i];
                     let mut load = None;
                     if let Some(rs) = p.remote.as_mut() {
@@ -695,8 +700,14 @@ impl FilesTab {
                             Ok((conn, home)) => {
                                 rs.log.push(format!("{} Connected, home is {home}", crate::model::now()));
                                 rs.conn = Some(conn);
-                                p.path = home.clone();
-                                load = Some(home);
+                                let dir = match start.as_deref() {
+                                    Some("~") => home.clone(),
+                                    Some(s) if s.starts_with("~/") => ssh::join_remote(&home, &s[2..]),
+                                    Some(s) if s.starts_with('/') => s.to_string(),
+                                    _ => home.clone(),
+                                };
+                                p.path = dir.clone();
+                                load = Some(dir);
                             }
                             Err(e) => {
                                 rs.log.push(format!("{} {e}", crate::model::now()));
@@ -706,7 +717,11 @@ impl FilesTab {
                         }
                     }
                     if let Some(h) = load {
-                        self.load(i, h);
+                        self.load(i, h.clone());
+                        let up = std::mem::take(&mut self.uploads);
+                        if !up.is_empty() {
+                            self.start_transfer_paths(up, i, h);
+                        }
                     }
                 }
                 Msg::Listed(i, path, r) => {
