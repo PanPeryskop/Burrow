@@ -17,6 +17,8 @@ const MAGIC: &str = "burrow-sync-1";
 const SALT: &[u8] = b"burrow-lan-sync-v1";
 const MAX_FRAME: u32 = 32 * 1024 * 1024;
 const LOCAL_SETTINGS: [&str; 5] = ["sync", "last_seen_version", "external_editor", "agent", "agent_chat"];
+const LOCAL_HOST_FIELDS: [&str; 2] = ["agent_access", "agent_read_only"];
+const MAX_PROBES: usize = 16;
 pub const COLLECTIONS: [&str; 7] = ["hosts", "keys", "snippets", "forwards", "apps", "known_hosts", "settings"];
 
 pub type Items = BTreeMap<String, BTreeMap<String, Value>>;
@@ -91,7 +93,14 @@ fn rebuild<T: Clone + DeserializeOwned>(cur: &[T], id: impl Fn(&T) -> String, ne
 }
 
 pub fn apply_items(v: &mut Vault, items: &Items) {
+    let agents: HashMap<String, (bool, bool)> = v.hosts.iter().map(|h| (h.id.clone(), (h.agent_access, h.agent_read_only))).collect();
     v.hosts = rebuild(&v.hosts, |x| x.id.clone(), items.get("hosts"));
+    for h in &mut v.hosts {
+        if let Some(&(access, read_only)) = agents.get(&h.id) {
+            h.agent_access = access;
+            h.agent_read_only = read_only;
+        }
+    }
     v.keys = rebuild(&v.keys, |x| x.id.clone(), items.get("keys"));
     v.snippets = rebuild(&v.snippets, |x| x.id.clone(), items.get("snippets"));
     v.forwards = rebuild(&v.forwards, |x| x.id.clone(), items.get("forwards"));
@@ -113,8 +122,18 @@ pub fn apply_items(v: &mut Vault, items: &Items) {
     }
 }
 
-fn hash_value(v: &Value) -> String {
-    hex(&sha2::Sha256::digest(serde_json::to_vec(v).unwrap_or_default())[..16])
+fn hash_value(c: &str, v: &Value) -> String {
+    let bytes = match (c, v) {
+        ("hosts", Value::Object(m)) => {
+            let mut m = m.clone();
+            for f in LOCAL_HOST_FIELDS {
+                m.remove(f);
+            }
+            serde_json::to_vec(&m)
+        }
+        _ => serde_json::to_vec(v),
+    };
+    hex(&sha2::Sha256::digest(bytes.unwrap_or_default())[..16])
 }
 
 pub fn digest(items: &Items) -> String {
@@ -122,7 +141,7 @@ pub fn digest(items: &Items) -> String {
 }
 
 pub fn hashes(items: &Items) -> Hashes {
-    items.iter().map(|(c, m)| (c.clone(), m.iter().map(|(id, v)| (id.clone(), hash_value(v))).collect())).collect()
+    items.iter().map(|(c, m)| (c.clone(), m.iter().map(|(id, v)| (id.clone(), hash_value(c, v))).collect())).collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -178,7 +197,7 @@ pub fn merge(local: &Items, remote: &Items, base: Option<&Hashes>, remote_newer:
             let before = b.and_then(|b| b.get(id));
             match (l.get(id), r.get(id)) {
                 (Some(lv), Some(rv)) => {
-                    let (lh, rh) = (hash_value(lv), hash_value(rv));
+                    let (lh, rh) = (hash_value(c, lv), hash_value(c, rv));
                     if lh == rh || before == Some(&rh) {
                         merged.insert(id.clone(), lv.clone());
                     } else if before == Some(&lh) {
@@ -194,14 +213,14 @@ pub fn merge(local: &Items, remote: &Items, base: Option<&Hashes>, remote_newer:
                     }
                 }
                 (Some(lv), None) => {
-                    if c != "settings" && before.is_some() && before == Some(&hash_value(lv)) {
+                    if c != "settings" && before.is_some() && before == Some(&hash_value(c, lv)) {
                         sum.removed += 1;
                     } else {
                         merged.insert(id.clone(), lv.clone());
                     }
                 }
                 (None, Some(rv)) => {
-                    if before.is_some() && before == Some(&hash_value(rv)) {
+                    if before.is_some() && before == Some(&hash_value(c, rv)) {
                         continue;
                     }
                     if before.is_none() && identity(c, rv).is_some_and(|k| l.values().any(|lv| identity(c, lv).as_ref() == Some(&k))) {
@@ -323,14 +342,16 @@ pub enum Served {
 }
 
 pub async fn serve_one(mut s: TcpStream, me: Me, snapshot: Option<SyncData>) -> Result<Served> {
-    let hello: Hello = serde_json::from_slice(&read_frame(&mut s, 4096).await?)?;
+    let first = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut s, 4096)).await.map_err(|_| anyhow!("no hello"))??;
+    let hello: Hello = serde_json::from_slice(&first)?;
     if hello.hello != MAGIC {
         bail!("not a Burrow");
     }
     let sn = nonce16();
     let w = Welcome { sn: sn.clone(), cn: hello.cn, id: me.id.clone(), name: me.name.clone(), mode: me.mode };
     write_frame(&mut s, &seal(&me.key, b"welcome", &serde_json::to_vec(&w)?)?).await?;
-    let req: Request = serde_json::from_slice(&unseal(&me.key, b"request", &read_frame(&mut s, MAX_FRAME).await?)?)?;
+    let frame = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut s, MAX_FRAME)).await.map_err(|_| anyhow!("no request"))??;
+    let req: Request = serde_json::from_slice(&unseal(&me.key, b"request", &frame)?)?;
     if req.sn != sn {
         bail!("replayed request");
     }
@@ -701,7 +722,11 @@ impl Hub {
                     },
                 };
                 let Ok(b) = serde_json::from_slice::<Beacon>(&buf[..n]) else { continue };
-                if b.b != MAGIC || b.port == 0 {
+                let nearby = match from.ip() {
+                    IpAddr::V4(ip) => private(ip) || ip.is_loopback(),
+                    IpAddr::V6(_) => false,
+                };
+                if b.b != MAGIC || b.port == 0 || !nearby {
                     continue;
                 }
                 let addr = SocketAddr::new(from.ip(), b.port);
@@ -716,7 +741,8 @@ impl Hub {
                         p.scanned = false;
                         continue;
                     }
-                    if g.refused.get(&b.id).is_some_and(|(_, at, _)| at.elapsed() < Duration::from_secs(60)) || !g.probing.insert(b.id.clone()) {
+                    g.refused.retain(|_, (_, at, _)| at.elapsed() < Duration::from_secs(60));
+                    if g.refused.contains_key(&b.id) || g.probing.len() >= MAX_PROBES || !g.probing.insert(b.id.clone()) {
                         continue;
                     }
                     mine
@@ -1071,6 +1097,27 @@ mod tests {
         assert_eq!(a.settings.font_size, 20.0);
         assert!(!a.settings.agent.allow_exec);
         assert_eq!(a.settings.agent_chat.custom_command, "safe");
+    }
+
+    #[test]
+    fn agent_access_to_hosts_stays_local() {
+        let mut a = Vault::default();
+        a.hosts.push(Host { id: "h".into(), label: "db".into(), address: "10.0.0.1".into(), agent_access: false, ..Default::default() });
+        let mut b = a.clone();
+        b.hosts[0].agent_access = true;
+        b.hosts[0].agent_read_only = false;
+        b.hosts.push(Host { id: "n".into(), label: "new".into(), address: "10.0.0.2".into(), agent_access: false, ..Default::default() });
+        let (m, s) = merge(&items_of(&a), &items_of(&b), None, true);
+        assert_eq!(s, Summary { added: 1, ..Default::default() });
+        apply_items(&mut a, &m);
+        assert!(!a.hosts[0].agent_access);
+        assert!(!a.hosts[1].agent_access);
+        b.hosts[0].label = "database".into();
+        let (m2, s2) = merge(&items_of(&a), &items_of(&b), Some(&hashes(&items_of(&a))), true);
+        assert_eq!(s2.updated, 1);
+        apply_items(&mut a, &m2);
+        assert_eq!(a.hosts[0].label, "database");
+        assert!(!a.hosts[0].agent_access);
     }
 
     #[test]
