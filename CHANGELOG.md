@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1
+
+### Fixes
+- The Windows installer works on computers without the Microsoft Visual C++ runtime. Burrow no longer needs it.
+
 ## 0.7.0
 
 ### Security check
