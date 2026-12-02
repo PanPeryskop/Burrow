@@ -44,6 +44,7 @@ pub struct ForwardDraft {
 pub struct Pending {
     pub fwd: PortForward,
     pub open: bool,
+    pub path: String,
     pub since: Instant,
     pub started: bool,
 }
@@ -73,7 +74,7 @@ fn port_free(p: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()
 }
 
-fn local_port_for(remote: u16) -> u16 {
+pub fn local_port_for(remote: u16) -> u16 {
     let start = if remote < 1024 { 8000 + remote } else { remote };
     (0..50u16).filter_map(|i| start.checked_add(i)).find(|p| port_free(*p)).unwrap_or(start)
 }
@@ -746,11 +747,11 @@ fn start_rule(app: &mut App, d: ForwardDraft) {
     }
     app.save();
     app.shared.stop_forward(&fwd.id);
-    app.pages.services.pending = Some(Pending { fwd, open: d.open, since: Instant::now(), started: false });
+    app.pages.services.pending = Some(Pending { fwd, open: d.open, path: String::new(), since: Instant::now(), started: false });
 }
 
 fn poll_pending(app: &mut App, ctx: &egui::Context) {
-    let Some((fwd, open, since, started)) = app.pages.services.pending.as_ref().map(|p| (p.fwd.clone(), p.open, p.since, p.started)) else { return };
+    let Some((fwd, open, since, started, path)) = app.pages.services.pending.as_ref().map(|p| (p.fwd.clone(), p.open, p.since, p.started, p.path.clone())) else { return };
     ctx.request_repaint_after(Duration::from_millis(200));
     if since.elapsed() > Duration::from_secs(45) {
         app.pages.services.pending = None;
@@ -774,7 +775,7 @@ fn poll_pending(app: &mut App, ctx: &egui::Context) {
             app.pages.services.pending = None;
             app.toast(format!("{} is on localhost:{}", fwd.name, fwd.bind_port), true);
             if open {
-                ctx.open_url(egui::OpenUrl::new_tab(format!("http://localhost:{}", fwd.bind_port)));
+                ctx.open_url(egui::OpenUrl::new_tab(format!("http://localhost:{}{path}", fwd.bind_port)));
             }
         }
         Some((false, st, _)) => {

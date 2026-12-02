@@ -220,7 +220,7 @@ fn host_of(app: &App, a: &AppDef) -> Option<Host> {
     app.vault.host_by_id(&a.host_id).cloned()
 }
 
-fn start_deploy(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle) {
+pub fn start_deploy(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle) {
     let Some(host) = host_of(app, a) else {
         app.toast("This app's server was deleted. Edit the app and pick one.", false);
         return;
@@ -498,8 +498,11 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.label(RichText::new("Load, memory and disk of every saved server, refreshed every 15 seconds while this page is open.").color(pal::MUTED()));
     ui.add_space(10.0);
+    crate::alerts::card(app, ui);
+    ui.add_space(10.0);
     let stats = app.pages.monitor.stats.lock().unwrap().clone();
     let hosts = app.vault.hosts.clone();
+    let mut open_disk: Option<Host> = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let w = ui.available_width();
         let cols = ((w + 12.0) / 380.0).floor().max(1.0);
@@ -530,7 +533,16 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
                                 bar(ui, "CPU", load / cpus.max(1) as f32, format!("{load:.2} / {cpus} cores"));
                                 bar(ui, "Memory", mem.1 as f32 / mem.0.max(1) as f32, format!("{} / {}", h_(mem.1), h_(mem.0)));
                                 bar(ui, "Disk", disk.1 as f32 / disk.0.max(1) as f32, format!("{} / {}", h_(disk.1), h_(disk.0)));
-                                ui.label(RichText::new(format!("Up {} days {} h", uptime / 86400, (uptime % 86400) / 3600)).size(12.0).color(pal::MUTED()));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("Up {} days {} h", uptime / 86400, (uptime % 86400) / 3600)).size(12.0).color(pal::MUTED()));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let full = disk.1 as f32 / disk.0.max(1) as f32 > 0.8;
+                                        let text = RichText::new(format!("{}  What fills the disk", egui_phosphor::regular::HARD_DRIVES)).size(12.0);
+                                        if ui.add(egui::Button::new(if full { text.color(pal::WARN()) } else { text }).frame(false)).clicked() {
+                                            open_disk = Some(h.clone());
+                                        }
+                                    });
+                                });
                             }
                         }
                     });
@@ -543,6 +555,9 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(16.0);
         certs_card(app, ui);
     });
+    if let Some(h) = open_disk {
+        crate::disk::open(app, &h);
+    }
 }
 
 fn certs_card(app: &mut App, ui: &mut egui::Ui) {
