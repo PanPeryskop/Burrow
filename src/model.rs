@@ -43,6 +43,7 @@ pub struct Host {
     pub last_connected: String,
     pub connect_count: u32,
     pub production: bool,
+    pub mac: String,
 }
 
 impl Default for Host {
@@ -69,6 +70,7 @@ impl Default for Host {
             last_connected: String::new(),
             connect_count: 0,
             production: false,
+            mac: String::new(),
         }
     }
 }
@@ -176,6 +178,65 @@ pub struct Snippet {
     pub command: String,
     pub description: String,
     pub tags: Vec<String>,
+    pub stop_on_error: bool,
+}
+
+pub fn snippet_params(cmd: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    let mut rest = cmd;
+    while let Some(i) = rest.find("{{") {
+        let after = &rest[i + 2..];
+        let Some(j) = after.find("}}") else { break };
+        let inner = &after[..j];
+        let (name, default) = match inner.split_once(':') {
+            Some((n, d)) => (n.trim(), d.trim()),
+            None => (inner.trim(), ""),
+        };
+        let template = inner.starts_with('-') || inner.ends_with('-') || matches!(name, "end" | "else" | "break" | "continue");
+        let ok = !template && name.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') && name.len() <= 40 && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == ' ');
+        if ok && !out.iter().any(|(n, _)| n == name) {
+            out.push((name.to_string(), default.to_string()));
+        }
+        rest = &after[j + 2..];
+    }
+    out
+}
+
+pub fn fill_snippet(cmd: &str, values: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut rest = cmd;
+    while let Some(i) = rest.find("{{") {
+        let after = &rest[i + 2..];
+        let Some(j) = after.find("}}") else { break };
+        let inner = &after[..j];
+        let name = inner.split_once(':').map(|(n, _)| n).unwrap_or(inner).trim();
+        out.push_str(&rest[..i]);
+        match values.iter().find(|(n, _)| n == name) {
+            Some((_, v)) => out.push_str(v),
+            None => out.push_str(&rest[i..i + 2 + j + 2]),
+        }
+        rest = &after[j + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+impl Snippet {
+    pub fn for_terminal(&self, cmd: &str) -> String {
+        if self.stop_on_error && cmd.trim().contains('\n') {
+            format!("(\nset -e\n{}\n)", cmd.trim_end())
+        } else {
+            cmd.to_string()
+        }
+    }
+
+    pub fn for_exec(&self, cmd: &str) -> String {
+        if self.stop_on_error {
+            format!("set -e\n{cmd}")
+        } else {
+            cmd.to_string()
+        }
+    }
 }
 
 impl Default for Snippet {
@@ -186,6 +247,7 @@ impl Default for Snippet {
             command: String::new(),
             description: String::new(),
             tags: vec![],
+            stop_on_error: false,
         }
     }
 }
@@ -422,6 +484,32 @@ pub struct Settings {
     pub external_editor: String,
     pub watched_domains: Vec<String>,
     pub sync: SyncSettings,
+    pub remember_commands: bool,
+    pub offer_forwards: bool,
+    pub alerts: AlertSettings,
+    pub backup_dir: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AlertSettings {
+    pub enabled: bool,
+    pub every_mins: u32,
+    pub disk_percent: u32,
+    pub down: bool,
+    pub disk: bool,
+    pub services: bool,
+    pub certs: bool,
+    pub apps: bool,
+    pub keep_running: bool,
+    pub skip_hosts: Vec<String>,
+    pub ignore: Vec<String>,
+}
+
+impl Default for AlertSettings {
+    fn default() -> Self {
+        AlertSettings { enabled: false, every_mins: 5, disk_percent: 90, down: true, disk: true, services: true, certs: true, apps: true, keep_running: true, skip_hosts: vec![], ignore: vec![] }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -496,6 +584,10 @@ impl Default for Settings {
             external_editor: String::new(),
             watched_domains: vec![],
             sync: SyncSettings::default(),
+            remember_commands: true,
+            offer_forwards: true,
+            alerts: AlertSettings::default(),
+            backup_dir: String::new(),
         }
     }
 }
@@ -511,8 +603,49 @@ pub struct Vault {
     pub history: Vec<HistoryEntry>,
     pub apps: Vec<AppDef>,
     pub settings: Settings,
+    pub backups: Vec<BackupJob>,
     #[serde(skip)]
     pub broken: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum BackupKind {
+    #[default]
+    Postgres,
+    Mysql,
+    Folder,
+}
+
+impl BackupKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            BackupKind::Postgres => "PostgreSQL database",
+            BackupKind::Mysql => "MySQL or MariaDB database",
+            BackupKind::Folder => "Folder",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BackupJob {
+    pub id: String,
+    pub name: String,
+    pub host_id: String,
+    pub kind: BackupKind,
+    pub target: String,
+    pub container: String,
+    pub every_hours: u32,
+    pub keep: u32,
+    pub last_at: String,
+    pub last_ok: bool,
+    pub last_note: String,
+}
+
+impl Default for BackupJob {
+    fn default() -> Self {
+        BackupJob { id: new_id(), name: String::new(), host_id: String::new(), kind: BackupKind::Postgres, target: String::new(), container: String::new(), every_hours: 24, keep: 7, last_at: String::new(), last_ok: false, last_note: String::new() }
+    }
 }
 
 /// Worked out once: this used to call `create_dir_all` every time, and it runs
@@ -1084,6 +1217,7 @@ pub fn merge3(base: &Vault, ours: Vault, theirs: Vault) -> Vault {
         forwards: merge_list(&base.forwards, ours.forwards, theirs.forwards, |x| x.id.clone()),
         known_hosts: merge_list(&base.known_hosts, ours.known_hosts, theirs.known_hosts, |x| (x.host.to_lowercase(), x.port, x.fingerprint.clone())),
         apps: merge_list(&base.apps, ours.apps, theirs.apps, |x| x.id.clone()),
+        backups: merge_list(&base.backups, ours.backups, theirs.backups, |x| x.id.clone()),
         settings: if ours.settings == base.settings { theirs.settings } else { ours.settings },
         history,
         broken: false,
@@ -1174,6 +1308,21 @@ mod tests {
 
     fn host(id: &str, label: &str) -> Host {
         Host { id: id.into(), label: label.into(), address: format!("{id}.example.com"), ..Default::default() }
+    }
+
+    #[test]
+    fn snippets_take_values() {
+        let cmd = "cd {{folder:/srv/app}} && git checkout {{branch}} && echo {{branch}} {{ not a param! }}";
+        assert_eq!(snippet_params(cmd), [("folder".to_string(), "/srv/app".to_string()), ("branch".to_string(), String::new())]);
+        let filled = fill_snippet(cmd, &[("folder".into(), "/var/www".into()), ("branch".into(), "main".into())]);
+        assert_eq!(filled, "cd /var/www && git checkout main && echo main {{ not a param! }}");
+        let docker = "docker inspect -f '{{range .Networks}}{{.IPAddress}}{{end}}' {{- if x -}} {{else}} {{name}}";
+        assert_eq!(snippet_params(docker), [("name".to_string(), String::new())]);
+        assert_eq!(fill_snippet(docker, &[("name".into(), "web".into())]), "docker inspect -f '{{range .Networks}}{{.IPAddress}}{{end}}' {{- if x -}} {{else}} web");
+        let s = Snippet { stop_on_error: true, ..Default::default() };
+        assert_eq!(s.for_exec("a\nb"), "set -e\na\nb");
+        assert_eq!(s.for_terminal("a\nb"), "(\nset -e\na\nb\n)");
+        assert_eq!(s.for_terminal("a"), "a");
     }
 
     #[test]
