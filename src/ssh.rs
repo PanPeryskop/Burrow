@@ -452,6 +452,7 @@ pub struct TermSession {
     pub started: String,
     pub local: Option<crate::local::LocalSpec>,
     pub tmux: Option<String>,
+    pub observer: Mutex<crate::term::Observer>,
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -469,6 +470,21 @@ impl TermSession {
     }
     pub fn screen_text(&self) -> String {
         self.parser.lock().unwrap().screen().contents()
+    }
+    pub fn cwd(&self) -> Option<String> {
+        let (osc, fresh) = {
+            let o = self.observer.lock().unwrap();
+            (o.cwd.clone(), o.since_osc <= 1)
+        };
+        if let (Some(c), true) = (&osc, fresh) {
+            return Some(c.clone());
+        }
+        let p = self.parser.lock().unwrap();
+        let screen = p.screen();
+        let (_, cols) = screen.size();
+        let (row, _) = screen.cursor_position();
+        let lines: Vec<String> = screen.rows(0, cols).take(row as usize + 1).collect();
+        lines.iter().rev().find_map(|l| crate::term::prompt_cwd(l)).or(osc)
     }
     /// Screen text including up to `extra` lines of scrollback above it.
     pub fn text_with_scrollback(&self, extra: usize) -> String {
@@ -527,6 +543,7 @@ pub fn spawn_session(
         started: now(),
         local: None,
         tmux: tmux.clone(),
+        observer: Default::default(),
     });
     let s = sess.clone();
     rt.spawn(async move {
@@ -588,6 +605,7 @@ pub fn spawn_session(
                                 p.process(&data);
                                 crate::term::replies(&data, p.screen())
                             };
+                            s.observer.lock().unwrap().feed(&data);
                             if !reply.is_empty() {
                                 ch.data(&reply[..]).await?;
                             }

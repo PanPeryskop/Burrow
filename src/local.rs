@@ -193,6 +193,7 @@ pub fn spawn(spec: LocalSpec, exe: String, scrollback: usize, repaint: impl Fn()
         started: model::now(),
         local: Some(spec.clone()),
         tmux: None,
+        observer: Default::default(),
     });
     let s = sess.clone();
     let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(repaint);

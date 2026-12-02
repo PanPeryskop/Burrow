@@ -187,6 +187,21 @@ pub struct TermView {
     pub typed: String,
     pub enter_at: Option<std::time::Instant>,
     pub after_enter: Vec<u8>,
+    pub find: Find,
+    pub menu_link: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Find {
+    pub open: bool,
+    pub query: String,
+    pub focus: bool,
+    pub hits: Vec<(usize, u16, u16)>,
+    pub at: usize,
+    pub max: usize,
+    searched: Option<(String, u64)>,
+    searched_at: Option<std::time::Instant>,
+    jump: bool,
 }
 
 impl TermView {
@@ -206,6 +221,10 @@ pub struct TermResult {
     pub paste_to_confirm: Option<String>,
     pub held: Option<Held>,
     pub explain: Option<String>,
+    pub ran: Option<String>,
+    pub open_link: Option<String>,
+    pub open_files: bool,
+    pub download: Option<String>,
 }
 
 pub struct Held {
@@ -375,6 +394,324 @@ pub fn replies(data: &[u8], screen: &vt100::Screen) -> Vec<u8> {
     out
 }
 
+fn row_chars(screen: &vt100::Screen, r: u16, cols: u16) -> Vec<char> {
+    (0..cols)
+        .map(|c| match screen.cell(r, c) {
+            Some(cell) if cell.is_wide_continuation() => '\0',
+            Some(cell) => cell.contents().chars().next().unwrap_or(' '),
+            None => ' ',
+        })
+        .collect()
+}
+
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+pub fn matches_in(line: &[char], q: &[char]) -> Vec<u16> {
+    if q.is_empty() || q.len() > line.len() {
+        return vec![];
+    }
+    let mut out = vec![];
+    let mut i = 0;
+    while i + q.len() <= line.len() {
+        if line[i..i + q.len()].iter().zip(q).all(|(a, b)| fold(*a) == fold(*b)) {
+            out.push(i as u16);
+            i += q.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn search(p: &mut vt100::Parser, q: &str) -> (Vec<(usize, u16, u16)>, usize) {
+    let (rows, cols) = p.screen().size();
+    let keep = p.screen().scrollback();
+    p.set_scrollback(usize::MAX);
+    let max = p.screen().scrollback();
+    let q: Vec<char> = q.chars().collect();
+    let mut hits = vec![];
+    let mut next = 0usize;
+    let mut off = max;
+    loop {
+        p.set_scrollback(off);
+        for r in 0..rows {
+            let abs = max - off + r as usize;
+            if abs != next {
+                continue;
+            }
+            next += 1;
+            for c in matches_in(&row_chars(p.screen(), r, cols), &q) {
+                if hits.len() < 5000 {
+                    hits.push((abs, c, q.len() as u16));
+                }
+            }
+        }
+        if off == 0 {
+            break;
+        }
+        off = off.saturating_sub(rows as usize);
+    }
+    p.set_scrollback(keep);
+    (hits, max)
+}
+
+pub fn find_link(chars: &[char], pos: usize) -> Option<String> {
+    let stop = |c: char| c.is_whitespace() || matches!(c, '\0' | '"' | '\'' | '<' | '>' | '`' | '|' | '{' | '}' | '^');
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..chars.len().min(i + 8)].iter().collect();
+        let scheme = if rest.starts_with("https://") {
+            8
+        } else if rest.starts_with("http://") {
+            7
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut e = i + scheme;
+        while e < chars.len() && !stop(chars[e]) {
+            e += 1;
+        }
+        while e > i + scheme && matches!(chars[e - 1], '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']') {
+            e -= 1;
+        }
+        if e > i + scheme && pos >= i && pos < e {
+            return Some(chars[i..e].iter().collect());
+        }
+        i = e.max(i + 1);
+    }
+    None
+}
+
+fn short(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}...", s.chars().take(n).collect::<String>())
+    }
+}
+
+pub fn looks_like_file(t: &str) -> bool {
+    !t.is_empty() && t.len() <= 255 && !t.chars().any(|c| c.is_whitespace() || c.is_control()) && !t.ends_with('/') && t != "." && t != ".."
+}
+
+pub fn local_url(url: &str) -> Option<(u16, String)> {
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let (host, port) = hostport.rsplit_once(':')?;
+    if !matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0" | "[::]" | "[::1]") {
+        return None;
+    }
+    let port: u16 = port.parse().ok()?;
+    (port > 0).then(|| (port, path.to_string()))
+}
+
+fn link_at(screen: &vt100::Screen, r: u16, c: u16, rows: u16, cols: u16) -> Option<String> {
+    let mut start = r;
+    while start > 0 && screen.row_wrapped(start - 1) {
+        start -= 1;
+    }
+    let mut end = r;
+    while end + 1 < rows && screen.row_wrapped(end) {
+        end += 1;
+    }
+    let mut chars = vec![];
+    for row in start..=end {
+        chars.extend(row_chars(screen, row, cols));
+    }
+    find_link(&chars, (r - start) as usize * cols as usize + c as usize)
+}
+
+pub fn listen_ports(line: &str) -> Vec<u16> {
+    let l = line.to_lowercase();
+    let mut out: Vec<u16> = vec![];
+    let mut add = |p: u16| {
+        if p > 0 && p != 22 && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    let chars: Vec<char> = l.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(link) = find_link(&chars, i) {
+            if let Some((p, _)) = local_url(&link) {
+                add(p);
+            }
+            i += link.chars().count().max(1);
+        } else {
+            i += 1;
+        }
+    }
+    let said = ["listen", "running on", "running at", "started on", "started at", "serving on", "serving at", "server on", "available on"].iter().any(|k| l.contains(k));
+    if said {
+        let digits_after = |s: &str| -> Option<u16> {
+            let d: String = s.chars().skip_while(|c| *c == ' ' || *c == ':' || *c == '=').take_while(|c| c.is_ascii_digit()).collect();
+            if d.is_empty() || d.len() > 5 {
+                return None;
+            }
+            d.parse().ok()
+        };
+        for (i, _) in l.match_indices("port") {
+            if let Some(p) = digits_after(&l[i + 4..]) {
+                add(p);
+            }
+        }
+        for (i, _) in l.match_indices(':') {
+            let before = l[..i].chars().last();
+            if before.is_some_and(|c| c.is_ascii_digit() || c == ' ' || c == ']' || c == '*' || c.is_ascii_alphabetic()) {
+                let after: String = l[i + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                let next = l[i + 1 + after.len()..].chars().next();
+                if (2..=5).contains(&after.len()) && next.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '.') {
+                    if let Ok(p) = after.parse() {
+                        add(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn prompt_cwd(line: &str) -> Option<String> {
+    let t = line.trim_end();
+    let at = t.find('@')?;
+    let rest = &t[at..];
+    let path_ok = |p: &str| (p.starts_with('/') || p.starts_with('~')) && !p.contains("  ");
+    if let Some(colon) = rest.find(':') {
+        let after = &rest[colon + 1..];
+        if let Some(end) = after.find(['$', '#', '%']) {
+            let p = after[..end].trim();
+            if path_ok(p) {
+                return Some(p.to_string());
+            }
+        }
+    }
+    if let (Some(sp), Some(close)) = (rest.find(' '), rest.find(']')) {
+        if sp < close {
+            let p = rest[sp + 1..close].trim();
+            if path_ok(p) {
+                return Some(p.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = std::str::from_utf8(&b[i + 1..i + 3]).map_err(|_| ()).and_then(|h| u8::from_str_radix(h, 16).map_err(|_| ())) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[derive(Default)]
+pub struct Observer {
+    state: u8,
+    line: Vec<u8>,
+    osc: Vec<u8>,
+    pub cwd: Option<String>,
+    pub since_osc: u32,
+    pub ports: Vec<u16>,
+    seen: Vec<u16>,
+}
+
+impl Observer {
+    pub fn feed(&mut self, data: &[u8]) {
+        for &b in data {
+            match self.state {
+                1 => {
+                    self.state = match b {
+                        b'[' => 2,
+                        b']' => {
+                            self.osc.clear();
+                            3
+                        }
+                        _ => 0,
+                    }
+                }
+                2 => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.state = 0;
+                    }
+                }
+                3 => match b {
+                    0x07 => {
+                        self.osc_done();
+                        self.state = 0;
+                    }
+                    0x1b => self.state = 4,
+                    _ => {
+                        if self.osc.len() < 4096 {
+                            self.osc.push(b);
+                        }
+                    }
+                },
+                4 => {
+                    if b == b'\\' {
+                        self.osc_done();
+                    }
+                    self.state = 0;
+                }
+                _ => match b {
+                    0x1b => self.state = 1,
+                    b'\n' => {
+                        self.since_osc = self.since_osc.saturating_add(1);
+                        self.line_done();
+                    }
+                    b'\r' => self.line_done(),
+                    _ => {
+                        if self.line.len() < 2000 {
+                            self.line.push(b);
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    fn osc_done(&mut self) {
+        let text = String::from_utf8_lossy(&self.osc).to_string();
+        if let Some(url) = text.strip_prefix("7;") {
+            if let Some(rest) = url.strip_prefix("file://") {
+                if let Some(i) = rest.find('/') {
+                    self.cwd = Some(percent_decode(&rest[i..]));
+                    self.since_osc = 0;
+                }
+            }
+        }
+    }
+
+    fn line_done(&mut self) {
+        if self.line.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.line).to_string();
+        self.line.clear();
+        for p in listen_ports(&text) {
+            if !self.seen.contains(&p) {
+                self.seen.push(p);
+                self.ports.push(p);
+            }
+        }
+    }
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     sess: &TermSession,
@@ -384,7 +721,7 @@ pub fn show(
     opts: TermOpts,
 ) -> TermResult {
     let TermOpts { copy_on_select, confirm_paste, guard, ai, frozen, .. } = opts;
-    let mut out = TermResult { input: vec![], copied: None, paste_to_confirm: None, held: None, explain: None };
+    let mut out = TermResult { input: vec![], copied: None, paste_to_confirm: None, held: None, explain: None, ran: None, open_link: None, open_files: false, download: None };
     let rect = ui.available_rect_before_wrap();
     let id = ui.id().with(("term", sess.id));
     let resp = ui.interact(rect, id, Sense::click_and_drag());
@@ -406,6 +743,10 @@ pub fn show(
         view.focus_next = false;
     }
     let focused = resp.has_focus();
+    if (focused || resp.hovered()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::F)) {
+        view.find.open = true;
+        view.find.focus = true;
+    }
     if focused {
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
@@ -430,6 +771,33 @@ pub fn show(
     if parser.screen().size() != (rows, cols) {
         parser.set_size(rows, cols);
         let _ = sess.tx.send(crate::ssh::TermCmd::Resize(cols, rows));
+    }
+
+    if view.find.open {
+        let bytes = sess.output_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let f = &mut view.find;
+        let query_changed = f.searched.as_ref().map(|s| &s.0) != Some(&f.query);
+        let stale = f.searched.as_ref() != Some(&(f.query.clone(), bytes));
+        if stale && (query_changed || f.searched_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(300))) {
+            let (hits, max) = if f.query.is_empty() { (vec![], 0) } else { search(&mut parser, &f.query) };
+            if query_changed {
+                f.at = hits.len().saturating_sub(1);
+                f.jump = true;
+            }
+            f.at = f.at.min(hits.len().saturating_sub(1));
+            f.hits = hits;
+            f.max = max;
+            f.searched = Some((f.query.clone(), bytes));
+            f.searched_at = Some(std::time::Instant::now());
+        } else if stale {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        if f.jump {
+            f.jump = false;
+            if let Some(&(abs, _, _)) = f.hits.get(f.at) {
+                view.scroll = (f.max as i64 - abs as i64 + rows as i64 / 2).clamp(0, f.max as i64) as usize;
+            }
+        }
     }
 
     // ----- mouse: selection and scrolling -----
@@ -580,6 +948,36 @@ pub fn show(
         flush(&mut run, run_start, run_color, run_underline);
     }
 
+    if view.find.open && !view.find.hits.is_empty() {
+        let top = view.find.max.saturating_sub(view.scroll);
+        for (k, &(abs, c, len)) in view.find.hits.iter().enumerate() {
+            if abs < top || abs >= top + rows as usize {
+                continue;
+            }
+            let r = (abs - top) as f32;
+            let hit = Rect::from_min_size(Pos2::new(inner.left() + c as f32 * cell_w, inner.top() + r * cell_h), Vec2::new(cell_w * len as f32, cell_h));
+            if k == view.find.at {
+                painter.rect_filled(hit, 2.0, Color32::from_rgba_unmultiplied(255, 170, 0, 110));
+                painter.rect_stroke(hit, 2.0, (1.5, Color32::from_rgb(255, 170, 0)), egui::StrokeKind::Outside);
+            } else {
+                painter.rect_filled(hit, 2.0, Color32::from_rgba_unmultiplied(255, 210, 0, 60));
+            }
+        }
+    }
+
+    let ctrl = ui.input(|i| i.modifiers.command);
+    let pointer_cell = resp.hover_pos().filter(|p| inner.contains(*p)).map(&to_cell);
+    let pointer_link = if ctrl || resp.secondary_clicked() { pointer_cell.and_then(|(r, c)| link_at(screen, r, c, rows, cols)) } else { None };
+    if resp.secondary_clicked() {
+        view.menu_link = pointer_link.clone();
+    }
+    if ctrl && pointer_link.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            out.open_link = pointer_link.clone();
+        }
+    }
+
     // cursor
     if view.scroll == 0 && !screen.hide_cursor() {
         let (cr, cc) = screen.cursor_position();
@@ -617,7 +1015,7 @@ pub fn show(
     }
     if view.scroll > 0 {
         let label = format!("{} lines back. Scroll down or type to return", view.scroll);
-        let p = Pos2::new(rect.right() - 12.0, rect.top() + 8.0);
+        let p = Pos2::new(rect.right() - 12.0, rect.top() + if view.find.open { 46.0 } else { 8.0 });
         let g = painter.layout_no_wrap(label, FontId::proportional(12.0), Color32::WHITE);
         let r = egui::Align2::RIGHT_TOP.anchor_size(p, g.size()).expand(6.0);
         painter.rect_filled(r, 6.0, Color32::from_black_alpha(170));
@@ -628,8 +1026,10 @@ pub fn show(
     let app_cursor = screen.application_cursor();
     let bracketed = screen.bracketed_paste();
     parser.set_scrollback(0);
-    let guard = guard && !parser.screen().alternate_screen();
-    let typed_line = if guard { input_line(parser.screen()) } else { String::new() };
+    let alt = parser.screen().alternate_screen();
+    let guard = guard && !alt;
+    let cur_line = if alt { String::new() } else { input_line(parser.screen()) };
+    let typed_line = if guard { cur_line.clone() } else { String::new() };
     drop(parser);
 
     if copy_on_select && resp.drag_stopped() {
@@ -662,6 +1062,30 @@ pub fn show(
             out.input.extend_from_slice(b"clear\r");
             ui.close_menu();
         }
+        if ui.button("Find   Ctrl+Shift+F").clicked() {
+            view.find.open = true;
+            view.find.focus = true;
+            ui.close_menu();
+        }
+        if let Some(link) = view.menu_link.clone() {
+            if ui.button(format!("Open {}", short(&link, 48))).clicked() {
+                out.open_link = Some(link);
+                ui.close_menu();
+            }
+        }
+        if sess.local.is_none() {
+            ui.separator();
+            if ui.button(format!("{}  Open files here", egui_phosphor::regular::FOLDER_OPEN)).clicked() {
+                out.open_files = true;
+                ui.close_menu();
+            }
+            if let Some(name) = selected_text.as_deref().map(str::trim).filter(|t| looks_like_file(t)) {
+                if ui.button(format!("{}  Download {}", egui_phosphor::regular::DOWNLOAD_SIMPLE, short(name, 40))).clicked() {
+                    out.download = Some(name.to_string());
+                    ui.close_menu();
+                }
+            }
+        }
         if ai {
             ui.separator();
             let what = if selected_text.is_some() { "selection" } else { "screen" };
@@ -680,6 +1104,7 @@ pub fn show(
             let mut send = b"\r".to_vec();
             send.append(&mut view.after_enter);
             let typed = std::mem::take(&mut view.typed);
+            out.ran = Some(typed_line.clone());
             let command = crate::danger::strip_prompt(&typed_line);
             let on_screen = if guard { crate::danger::check(&command) } else { vec![] };
             let mut reasons = on_screen.clone();
@@ -727,6 +1152,7 @@ pub fn show(
                         }
                         if view.enter_at.is_none() {
                             view.typed.clear();
+                            out.ran = Some(cur_line.clone());
                         }
                     }
                     if view.enter_at.is_none() {
@@ -754,7 +1180,7 @@ pub fn show(
                 }
                 egui::Event::Cut => buf.push(0x18),
                 egui::Event::Paste(s) => {
-                    let s = s.replace("\x1b[200~", "").replace("\x1b[201~", "").replace("\r\n", "\r").replace('\n', "\r");
+                    let mut s = s.replace("\x1b[200~", "").replace("\x1b[201~", "").replace("\r\n", "\r").replace('\n', "\r");
                     let reasons = if guard { crate::danger::check(&s.replace('\r', "\n")) } else { vec![] };
                     if !reasons.is_empty() {
                         let mut send = vec![];
@@ -769,8 +1195,17 @@ pub fn show(
                     } else if !bracketed && confirm_paste && s.trim_end_matches('\r').contains('\r') {
                         out.paste_to_confirm = Some(s);
                     } else {
-                        if !s.contains('\r') && view.enter_at.is_none() {
-                            view.typed.push_str(&s);
+                        let one = s.trim_end_matches('\r').to_string();
+                        let one_line = !one.is_empty() && !one.contains('\r');
+                        if bracketed && one_line {
+                            s = one.clone();
+                        }
+                        if one_line && view.enter_at.is_none() {
+                            view.typed.push_str(&one);
+                        }
+                        if !bracketed && one_line && s.ends_with('\r') && view.enter_at.is_none() {
+                            out.ran = Some(format!("{cur_line}{one}"));
+                            view.typed.clear();
                         }
                         if bracketed {
                             buf.extend_from_slice(b"\x1b[200~");
@@ -799,5 +1234,110 @@ pub fn show(
         view.sel_start = None;
         view.sel_end = None;
     }
+    if view.find.open {
+        find_bar(ui, rect, view);
+    }
     out
+}
+
+fn find_bar(ui: &mut egui::Ui, rect: Rect, view: &mut TermView) {
+    let w = 380.0f32.min(rect.width() - 16.0);
+    let bar = Rect::from_min_size(Pos2::new(rect.right() - w - 8.0, rect.top() + 6.0), Vec2::new(w, 34.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.painter().rect_filled(bar, 7.0, child.visuals().window_fill);
+    child.painter().rect_stroke(bar, 7.0, child.visuals().window_stroke, egui::StrokeKind::Inside);
+    child.add_space(8.0);
+    let f = &mut view.find;
+    let te = child.add(egui::TextEdit::singleline(&mut f.query).hint_text("Find in this terminal").desired_width(w - 190.0));
+    if f.focus {
+        te.request_focus();
+        f.focus = false;
+    }
+    let mut step = 0i32;
+    let mut close = false;
+    if te.lost_focus() {
+        let (enter, shift, esc) = child.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift, i.key_pressed(Key::Escape)));
+        if esc {
+            close = true;
+        } else if enter {
+            step = if shift { 1 } else { -1 };
+            te.request_focus();
+        }
+    }
+    let n = f.hits.len();
+    let label = if f.query.is_empty() {
+        String::new()
+    } else if n == 0 {
+        "no matches".to_string()
+    } else {
+        format!("{}/{}{}", f.at + 1, n, if n >= 5000 { "+" } else { "" })
+    };
+    child.add_sized([62.0, 20.0], egui::Label::new(egui::RichText::new(label).size(12.0).color(child.visuals().weak_text_color())));
+    if child.add_enabled(n > 0, egui::Button::new(egui_phosphor::regular::CARET_UP).frame(false)).on_hover_text("Older match (Enter)").clicked() {
+        step = -1;
+    }
+    if child.add_enabled(n > 0, egui::Button::new(egui_phosphor::regular::CARET_DOWN).frame(false)).on_hover_text("Newer match (Shift+Enter)").clicked() {
+        step = 1;
+    }
+    if child.add(egui::Button::new(egui_phosphor::regular::X).frame(false)).on_hover_text("Close (Esc)").clicked() {
+        close = true;
+    }
+    if step != 0 && n > 0 {
+        f.at = (f.at as i32 + step).rem_euclid(n as i32) as usize;
+        f.jump = true;
+        ui.ctx().request_repaint();
+    }
+    if close {
+        view.find = Find::default();
+        view.focus_next = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chars(s: &str) -> Vec<char> {
+        s.chars().collect()
+    }
+
+    #[test]
+    fn finds_links_and_local_ports() {
+        let line = chars("  Local:   http://localhost:5173/app.");
+        assert_eq!(find_link(&line, 15).as_deref(), Some("http://localhost:5173/app"));
+        assert_eq!(find_link(&line, 3), None);
+        assert_eq!(local_url("http://localhost:5173/app"), Some((5173, "/app".into())));
+        assert_eq!(local_url("https://0.0.0.0:8000"), Some((8000, String::new())));
+        assert_eq!(local_url("https://example.com:8000/x"), None);
+        assert_eq!(matches_in(&chars("Error error ERROR"), &chars("error")), [0, 6, 12]);
+    }
+
+    #[test]
+    fn spots_servers_starting() {
+        assert_eq!(listen_ports("  \u{279C}  Local:   http://localhost:5173/"), [5173]);
+        assert_eq!(listen_ports("Server listening on port 3000"), [3000]);
+        assert_eq!(listen_ports("INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)"), [8000]);
+        assert_eq!(listen_ports("Listening on :8080"), [8080]);
+        assert_eq!(listen_ports("listening on 0.0.0.0:9000"), [9000]);
+        assert!(listen_ports("Connected to db at 10:30:15").is_empty());
+        assert!(listen_ports("ssh listening on port 22").is_empty());
+        assert!(listen_ports("Downloaded 3000 files").is_empty());
+    }
+
+    #[test]
+    fn reads_the_folder_from_prompts_and_osc7() {
+        assert_eq!(prompt_cwd("deploy@web:~/app$ ls").as_deref(), Some("~/app"));
+        assert_eq!(prompt_cwd("root@db:/var/log# ").as_deref(), Some("/var/log"));
+        assert_eq!(prompt_cwd("[admin@box /etc/nginx]$ ").as_deref(), Some("/etc/nginx"));
+        assert_eq!(prompt_cwd("hello world"), None);
+        let mut o = Observer::default();
+        o.feed(b"\x1b]7;file://web/srv/my%20app\x07\x1b[32mServer listening on \x1b[1mport 4000\x1b[0m\r\n");
+        assert_eq!(o.cwd.as_deref(), Some("/srv/my app"));
+        assert_eq!(o.ports, [4000]);
+        o.feed(b"Server listening on port 4000\r\n");
+        assert_eq!(o.ports, [4000]);
+        assert_eq!(o.since_osc, 2);
+        o.feed(b"\x1b]7;file://web/etc\x07root@web:/etc# ");
+        assert_eq!((o.cwd.as_deref(), o.since_osc), (Some("/etc"), 0));
+    }
 }
