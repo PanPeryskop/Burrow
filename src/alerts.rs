@@ -1,0 +1,370 @@
+use crate::model::{AlertSettings, Host, Vault};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Problem {
+    pub key: String,
+    pub text: String,
+}
+
+#[derive(Default)]
+pub struct Status {
+    pub checking: bool,
+    pub last: Option<String>,
+    pub problems: Vec<Problem>,
+}
+
+#[derive(Clone)]
+pub struct Watcher {
+    pub vault: Arc<Mutex<Option<Vault>>>,
+    pub status: Arc<Mutex<Status>>,
+    pub kick: Arc<tokio::sync::Notify>,
+}
+
+const STATUS_CMD: &str = r#"df -P -k 2>/dev/null | awk 'NR>1 && $1 !~ /^(tmpfs|devtmpfs|overlay|udev|none|shm)$/ && $1 !~ /^\/dev\/loop/ && $6 !~ /^\/(snap|boot\/efi)/ {gsub("%","",$5); print "disk|"$6"|"$5}'
+systemctl --failed --no-legend --plain 2>/dev/null | awk '{print "failed|"$1}'
+docker ps -a --format 'docker|{{.Names}}|{{.Status}}' 2>/dev/null
+command -v pm2 >/dev/null 2>&1 && echo "pm2|$(pm2 jlist 2>/dev/null | tr -d '\n')"
+true"#;
+
+pub fn parse_status(host: &Host, out: &str, a: &AlertSettings) -> Vec<Problem> {
+    let name = host.display_name();
+    let id = &host.id;
+    let mut v = vec![];
+    for line in out.lines() {
+        let parts: Vec<&str> = line.splitn(3, '|').collect();
+        match parts.as_slice() {
+            ["disk", mount, pct] if a.disk => {
+                if let Ok(p) = pct.trim().parse::<u32>() {
+                    if p >= a.disk_percent {
+                        v.push(Problem { key: format!("disk:{id}:{mount}"), text: format!("{name}: disk {mount} is {p}% full") });
+                    }
+                }
+            }
+            ["failed", unit] if a.services => {
+                v.push(Problem { key: format!("failed:{id}:{unit}"), text: format!("{name}: {unit} failed") });
+            }
+            ["docker", cname, status] if a.services => {
+                let code = status.strip_prefix("Exited (").and_then(|r| r.split(')').next()).and_then(|c| c.parse::<i32>().ok());
+                if status.starts_with("Restarting") {
+                    v.push(Problem { key: format!("docker:{id}:{cname}"), text: format!("{name}: container {cname} keeps restarting") });
+                } else if code.is_some_and(|c| ![0, 130, 137, 143].contains(&c)) {
+                    v.push(Problem { key: format!("docker:{id}:{cname}"), text: format!("{name}: container {cname} stopped with an error") });
+                }
+            }
+            ["pm2", json] if a.services => {
+                if let Ok(list) = crate::services::parse_pm2(json) {
+                    for s in list.into_iter().filter(|s| s.failed) {
+                        v.push(Problem { key: format!("pm2:{id}:{}", s.name), text: format!("{name}: pm2 app {} is {}", s.name, s.status) });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    v
+}
+
+async fn check_host(host: Host, vault: Vault, a: AlertSettings) -> Vec<Problem> {
+    let r = tokio::time::timeout(Duration::from_secs(45), crate::job::sh(&host, &vault, STATUS_CMD, 30)).await;
+    match r {
+        Ok(Ok(out)) => parse_status(&host, &out.stdout, &a),
+        Ok(Err(e)) if a.down => vec![Problem { key: format!("down:{}", host.id), text: format!("{} does not answer: {}", host.display_name(), first_line(&e.to_string())) }],
+        Err(_) if a.down => vec![Problem { key: format!("down:{}", host.id), text: format!("{} does not answer", host.display_name()) }],
+        _ => vec![],
+    }
+}
+
+fn first_line(s: &str) -> String {
+    s.lines().next().unwrap_or("").chars().take(120).collect()
+}
+
+fn check_site(domain: String) -> Option<Problem> {
+    let url = format!("https://{domain}/");
+    match ureq::get(&url).timeout(Duration::from_secs(12)).call() {
+        Ok(_) => None,
+        Err(ureq::Error::Status(code, _)) if code < 500 => None,
+        Err(ureq::Error::Status(code, _)) => Some(Problem { key: format!("app:{domain}"), text: format!("{domain} answers with error {code}") }),
+        Err(e) => Some(Problem { key: format!("app:{domain}"), text: format!("{domain} does not open: {}", first_line(&e.to_string())) }),
+    }
+}
+
+fn check_cert(domain: String) -> Option<Problem> {
+    let (expires, problem) = crate::certs::check(&domain).ok()?;
+    let days = (expires - chrono::Utc::now()).num_days();
+    if let Some(p) = problem {
+        return Some(Problem { key: format!("cert:{domain}"), text: format!("Certificate of {domain}: {p}") });
+    }
+    (days < crate::certs::WARN_DAYS).then(|| Problem {
+        key: format!("cert:{domain}"),
+        text: if days < 0 { format!("Certificate of {domain} has expired") } else { format!("Certificate of {domain} expires in {days} days") },
+    })
+}
+
+pub async fn check_all(v: &Vault, certs: bool) -> Vec<Problem> {
+    let a = v.settings.alerts.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut tasks = tokio::task::JoinSet::new();
+    for h in v.hosts.iter().filter(|h| !a.skip_hosts.contains(&h.id)).cloned() {
+        let (gate, vault, a) = (gate.clone(), v.clone(), a.clone());
+        tasks.spawn(async move {
+            let _p = gate.acquire().await.ok();
+            check_host(h, vault, a).await
+        });
+    }
+    if a.apps {
+        let mut seen = vec![];
+        for app in &v.apps {
+            let d = app.domain.trim().to_lowercase();
+            if !d.is_empty() && !seen.contains(&d) && !a.skip_hosts.contains(&app.host_id) {
+                seen.push(d.clone());
+                tasks.spawn(async move { tokio::task::spawn_blocking(move || check_site(d)).await.ok().flatten().into_iter().collect() });
+            }
+        }
+    }
+    if certs && a.certs {
+        for d in crate::certs::domains(v) {
+            tasks.spawn(async move { tokio::task::spawn_blocking(move || check_cert(d)).await.ok().flatten().into_iter().collect() });
+        }
+    }
+    let mut out = vec![];
+    while let Some(r) = tasks.join_next().await {
+        out.extend(r.unwrap_or_default());
+    }
+    out.retain(|p| !a.ignore.contains(&p.key));
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
+fn seen_path() -> std::path::PathBuf {
+    crate::model::data_dir().join("alerts.json")
+}
+
+pub fn news(before: &[Problem], now: &[Problem]) -> (Vec<Problem>, Vec<Problem>) {
+    let fresh = now.iter().filter(|p| !before.iter().any(|b| b.key == p.key)).cloned().collect();
+    let back = before.iter().filter(|b| b.key.starts_with("down:") && !now.iter().any(|p| p.key == b.key)).cloned().collect();
+    (fresh, back)
+}
+
+pub fn start(rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Watcher {
+    let w = Watcher { vault: Default::default(), status: Default::default(), kick: Default::default() };
+    let (w2, ctx) = (w.clone(), ctx.clone());
+    rt.spawn(async move {
+        let mut last: Option<Instant> = None;
+        let mut certs_at: Option<Instant> = None;
+        let mut cert_problems: Vec<Problem> = vec![];
+        let mut down_before: Vec<String> = vec![];
+        loop {
+            let kicked = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => false,
+                _ = w2.kick.notified() => true,
+            };
+            let Some(v) = w2.vault.lock().unwrap().clone() else { continue };
+            let a = v.settings.alerts.clone();
+            if !a.enabled {
+                continue;
+            }
+            let every = Duration::from_secs(a.every_mins.clamp(1, 1440) as u64 * 60);
+            if !kicked && last.is_some_and(|t| t.elapsed() < every) {
+                continue;
+            }
+            last = Some(Instant::now());
+            w2.status.lock().unwrap().checking = true;
+            ctx.request_repaint();
+            let certs = certs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(12 * 3600));
+            let mut now = check_all(&v, certs).await;
+            if certs {
+                certs_at = Some(Instant::now());
+                cert_problems = now.iter().filter(|p| p.key.starts_with("cert:")).cloned().collect();
+            } else {
+                now.extend(cert_problems.iter().cloned());
+            }
+            let down_now: Vec<String> = now.iter().filter(|p| p.key.starts_with("down:")).map(|p| p.key.clone()).collect();
+            if !kicked {
+                now.retain(|p| !p.key.starts_with("down:") || down_before.contains(&p.key));
+            }
+            down_before = down_now;
+            let before: Vec<Problem> = std::fs::read_to_string(seen_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let (fresh, back) = news(&before, &now);
+            match fresh.len() {
+                0 => {}
+                1 => notify("Burrow: something needs attention", &fresh[0].text),
+                n => notify(&format!("Burrow: {n} things need attention"), &fresh.iter().take(4).map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n")),
+            }
+            for b in back {
+                notify("Burrow: back online", &b.text.split(" does not answer").next().map(|n| format!("{n} answers again")).unwrap_or_default());
+            }
+            if let Ok(j) = serde_json::to_string(&now) {
+                let _ = std::fs::write(seen_path(), j);
+            }
+            {
+                let mut s = w2.status.lock().unwrap();
+                s.checking = false;
+                s.problems = now;
+                s.last = Some(chrono::Local::now().format("%H:%M").to_string());
+            }
+            ctx.request_repaint();
+        }
+    });
+    w
+}
+
+pub fn notify(title: &str, body: &str) {
+    let (title, body) = (title.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let script = r#"$ErrorActionPreference='Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
+$t = [Security.SecurityElement]::Escape($env:BURROW_TITLE)
+$b = [Security.SecurityElement]::Escape($env:BURROW_BODY)
+$x = New-Object Windows.Data.Xml.Dom.XmlDocument
+$x.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>")
+$n = [Windows.UI.Notifications.ToastNotification]::new($x)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($n)"#;
+            use base64::Engine;
+            let wide: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(wide);
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
+                .env("BURROW_TITLE", &title)
+                .env("BURROW_BODY", &body)
+                .creation_flags(0x0800_0000)
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", &title, &body])
+                .status();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("notify-send").args(["-a", "Burrow", &title, &body]).status();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turns_status_into_problems() {
+        let host = Host { id: "h".into(), label: "web".into(), ..Default::default() };
+        let a = AlertSettings::default();
+        let out = "disk|/|93\ndisk|/data|40\nfailed|nginx.service\ndocker|db|Exited (1) 2 hours ago\ndocker|old|Exited (0) 3 days ago\ndocker|cache|Restarting (1) 5 seconds ago\npm2|[]\n";
+        let p = parse_status(&host, out, &a);
+        let texts: Vec<&str> = p.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(texts, ["web: disk / is 93% full", "web: nginx.service failed", "web: container db stopped with an error", "web: container cache keeps restarting"]);
+        let quiet = AlertSettings { disk: false, services: false, ..Default::default() };
+        assert!(parse_status(&host, out, &quiet).is_empty());
+    }
+
+    #[test]
+    fn tells_new_problems_and_recoveries() {
+        let p = |k: &str| Problem { key: k.into(), text: format!("{k} does not answer") };
+        let (fresh, back) = news(&[p("down:a"), p("disk:b:/")], &[p("disk:b:/"), p("failed:c:x")]);
+        assert_eq!(fresh, [p("failed:c:x")]);
+        assert_eq!(back, [p("down:a")]);
+    }
+}
+
+pub fn card(app: &mut crate::app::App, ui: &mut egui::Ui) {
+    use crate::ui::{self as kit, pal};
+    use egui::RichText;
+    let (checking, last, problems) = {
+        let s = app.alerts.status.lock().unwrap();
+        (s.checking, s.last.clone(), s.problems.clone())
+    };
+    let mut changed = false;
+    let mut check_now = false;
+    kit::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let a = &mut app.vault.settings.alerts;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut a.enabled, RichText::new("Watch my servers in the background").strong()).changed();
+            if a.enabled {
+                if checking {
+                    ui.spinner();
+                    ui.label(RichText::new("checking").size(12.0).color(pal::MUTED()));
+                } else if let Some(t) = &last {
+                    ui.label(RichText::new(format!("last check {t}")).size(12.0).color(pal::MUTED()));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!checking, egui::Button::new("Check now")).clicked() {
+                        check_now = true;
+                    }
+                });
+            }
+        });
+        ui.label(RichText::new("While Burrow runs, it checks your servers and tells you with a system notification when one stops answering, a disk fills up, a service or container fails, a site shows errors or a certificate is about to expire.").size(12.0).color(pal::MUTED()));
+        if !a.enabled {
+            return;
+        }
+        if problems.is_empty() && last.is_some() {
+            ui.label(RichText::new(format!("{}  All good", egui_phosphor::regular::CHECK_CIRCLE)).color(pal::OK()));
+        }
+        let shown: Vec<&Problem> = problems.iter().filter(|p| !a.ignore.contains(&p.key)).collect();
+        for p in shown {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}  {}", egui_phosphor::regular::WARNING, p.text)).color(pal::WARN()));
+                if ui.small_button("Ignore").on_hover_text("Don't warn about this again").clicked() {
+                    a.ignore.push(p.key.clone());
+                    changed = true;
+                }
+            });
+        }
+        ui.collapsing(RichText::new("Options").size(12.5), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Check every");
+                changed |= ui.add(egui::DragValue::new(&mut a.every_mins).range(1..=240).suffix(" min")).changed();
+                ui.add_space(12.0);
+                ui.label("Warn when a disk is");
+                changed |= ui.add(egui::DragValue::new(&mut a.disk_percent).range(50..=99).suffix("% full")).changed();
+            });
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui.checkbox(&mut a.down, "Server stops answering").changed();
+                changed |= ui.checkbox(&mut a.disk, "Disk filling up").changed();
+                changed |= ui.checkbox(&mut a.services, "Failed services and containers").changed();
+                changed |= ui.checkbox(&mut a.apps, "Sites of your apps").changed();
+                changed |= ui.checkbox(&mut a.certs, "Certificates").changed();
+            });
+            changed |= ui.checkbox(&mut a.keep_running, "Closing the window keeps Burrow running in the taskbar").changed();
+            if !a.ignore.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} ignored", a.ignore.len())).size(12.5).color(pal::MUTED()));
+                    if ui.small_button("Warn about them again").clicked() {
+                        a.ignore.clear();
+                        changed = true;
+                    }
+                });
+            }
+            ui.label(RichText::new("Servers to watch").size(12.5).color(pal::MUTED()));
+            ui.horizontal_wrapped(|ui| {
+                for h in &app.vault.hosts {
+                    let mut on = !a.skip_hosts.contains(&h.id);
+                    if ui.checkbox(&mut on, h.display_name()).changed() {
+                        changed = true;
+                        if on {
+                            a.skip_hosts.retain(|x| x != &h.id);
+                        } else {
+                            a.skip_hosts.push(h.id.clone());
+                        }
+                    }
+                }
+            });
+        });
+    });
+    if changed {
+        app.save();
+    }
+    if check_now || (changed && app.vault.settings.alerts.enabled && last.is_none() && !checking) {
+        *app.alerts.vault.lock().unwrap() = Some(app.vault.clone());
+        app.alerts.kick.notify_one();
+    }
+}
