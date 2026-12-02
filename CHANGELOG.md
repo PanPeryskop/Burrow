@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.2
+
+### Fixes
+- If Burrow cannot start or stops because of an error, it now shows a window saying why and saves the details to `crash.log` in its data folder.
+
 ## 0.7.1
 
 ### Fixes
