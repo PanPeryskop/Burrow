@@ -1,18 +1,26 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent_page;
+mod alerts;
 mod ai;
 mod app;
 mod apps_page;
+mod backup;
 mod bundle;
 mod bundle_page;
 mod certs;
 mod changes_page;
+mod cron;
+mod cmd_history;
 mod danger;
+mod dbopen;
+mod diagnose;
 mod deploy;
+mod disk;
 mod files;
 mod fleet;
 mod integrations;
+mod job;
 mod inventory;
 mod inventory_page;
 mod lan_sync;
@@ -20,10 +28,12 @@ mod lan_sync_page;
 mod local;
 mod mcp;
 mod model;
+mod notes;
 mod pages;
 mod remote_edit;
 mod persist;
 mod secure;
+mod security;
 mod services;
 mod services_page;
 mod shared;
@@ -33,6 +43,7 @@ mod transfer;
 mod ui;
 mod undo;
 mod update;
+mod wol;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

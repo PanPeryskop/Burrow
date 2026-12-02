@@ -25,6 +25,8 @@ pub enum Page {
     Monitor,
     Services,
     Inventory,
+    Backups,
+    Security,
     Settings,
 }
 
@@ -36,11 +38,25 @@ pub enum Tab {
     Term { sess: u64, view: TermView, was_connected: bool, split: Option<(u64, TermView)> },
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum SnipThen {
+    Paste,
+    Run,
+    Hosts,
+}
+
+pub struct SnippetAsk {
+    pub snippet: model::Snippet,
+    pub values: Vec<(String, String)>,
+    pub then: SnipThen,
+}
+
 pub struct HostEditor {
     pub host: Host,
     pub is_new: bool,
     pub show_pw: bool,
     pub tags: String,
+    pub mac_job: crate::job::Job<String>,
 }
 
 pub struct HeldCmd {
@@ -98,12 +114,25 @@ pub struct App {
     pub ai: crate::ai::AiState,
     pub notes: crate::update::Notes,
     look: Option<(usize, [u8; 3], u32)>,
+    pub commands: crate::cmd_history::History,
+    pub port_offers: Vec<(u64, u16, Instant)>,
+    pub snippet_ask: Option<SnippetAsk>,
+    pub disk: Option<crate::disk::DiskView>,
+    pub cron: Option<crate::cron::CronView>,
+    pub dbview: Option<crate::dbopen::DbView>,
+    pub diag: std::collections::HashMap<u64, crate::job::Job<Vec<crate::diagnose::Tip>>>,
+    pub alerts: crate::alerts::Watcher,
+    alerts_fed: Option<Instant>,
+    hidden_note: bool,
+    close_held: bool,
+    quitting: bool,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, rt: tokio::runtime::Handle) -> App {
         kit::apply_style(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
+        crate::job::set_events(tx.clone());
         let vault = Vault::load();
         if !model::vault_path().exists() {
             let _ = vault.save();
@@ -123,6 +152,7 @@ impl App {
         if vault.settings.check_updates {
             updater.check(&cc.egui_ctx);
         }
+        let rt2 = shared.rt.clone();
         crate::shared::start_bridge(shared.clone());
         crate::undo::prune_old(&shared.rt);
         std::thread::spawn(crate::remote_edit::prune_temp);
@@ -178,6 +208,18 @@ impl App {
             ai: Default::default(),
             notes,
             look: None,
+            commands: crate::cmd_history::History::load(),
+            port_offers: vec![],
+            snippet_ask: None,
+            disk: None,
+            cron: None,
+            dbview: None,
+            diag: Default::default(),
+            alerts: crate::alerts::start(&rt2, &cc.egui_ctx),
+            alerts_fed: None,
+            hidden_note: false,
+            close_held: false,
+            quitting: false,
         };
         if let Some(f) = crate::bundle::OPEN_FILE.get() {
             crate::bundle_page::start_import(&mut app, std::path::PathBuf::from(f));
@@ -323,6 +365,7 @@ impl App {
             Ok(()) => self.base = self.vault.clone(),
             Err(e) => self.toast(format!("Could not save: {e}"), false),
         }
+        self.alerts_fed = None;
         self.last_mtime = model::vault_mtime();
         self.shared.scrollback.store(self.vault.settings.scrollback, std::sync::atomic::Ordering::Relaxed);
     }
@@ -351,14 +394,165 @@ impl App {
         self.side_panel = true;
     }
 
+    pub fn use_snippet(&mut self, sn: &model::Snippet, then: SnipThen) {
+        let params = model::snippet_params(&sn.command);
+        if params.is_empty() {
+            self.finish_snippet(sn, &sn.command, then);
+        } else {
+            self.snippet_ask = Some(SnippetAsk { snippet: sn.clone(), values: params, then });
+        }
+    }
+
+    fn finish_snippet(&mut self, sn: &model::Snippet, cmd: &str, then: SnipThen) {
+        match then {
+            SnipThen::Paste => self.send_to_terminal(&sn.for_terminal(cmd), false),
+            SnipThen::Run => self.send_to_terminal(&sn.for_terminal(cmd), true),
+            SnipThen::Hosts => crate::pages::run_on_chosen(self, &sn.for_exec(cmd)),
+        }
+    }
+
+    fn snippet_ask_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut ask) = self.snippet_ask.take() else { return };
+        let mut done = None;
+        let mut keep = true;
+        egui::Window::new(format!("{}  {}", egui_phosphor::regular::CODE, ask.snippet.name))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, -60.0])
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Fill in the values for this snippet.").color(pal::MUTED()));
+                ui.add_space(6.0);
+                let mut first = true;
+                egui::Grid::new("snippet-values").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    for (name, value) in ask.values.iter_mut() {
+                        ui.label(name.as_str());
+                        let r = ui.add(kit::field(value).desired_width(280.0));
+                        if first && !ui.ctx().memory(|m| m.focused().is_some()) {
+                            r.request_focus();
+                        }
+                        first = false;
+                        ui.end_row();
+                    }
+                });
+                let preview = model::fill_snippet(&ask.snippet.command, &ask.values);
+                ui.add_space(6.0);
+                ui.label(RichText::new(preview.lines().take(6).collect::<Vec<_>>().join("\n")).monospace().size(12.0).color(pal::MUTED()));
+                ui.add_space(8.0);
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    let label = match ask.then {
+                        SnipThen::Paste => "Paste",
+                        SnipThen::Run => "Run",
+                        SnipThen::Hosts => "Run on servers",
+                    };
+                    if ui.add(kit::primary_button(label)).clicked() || enter {
+                        done = Some(preview.clone());
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        keep = false;
+                    }
+                });
+            });
+        if let Some(cmd) = done {
+            let (sn, then) = (ask.snippet.clone(), ask.then);
+            self.finish_snippet(&sn, &cmd, then);
+            return;
+        }
+        if keep {
+            self.snippet_ask = Some(ask);
+        }
+    }
+
     pub fn open_sftp(&mut self, host: Option<&Host>) {
+        self.open_sftp_at(host, None, vec![]);
+    }
+
+    pub fn open_sftp_at(&mut self, host: Option<&Host>, path: Option<String>, uploads: Vec<std::path::PathBuf>) {
         let mut t = FilesTab::new(&self.shared.ctx, &self.shared.rt, self.next_files_id);
         self.next_files_id += 1;
         if let Some(h) = host {
+            t.start_path = path;
+            t.uploads = uploads;
             t.connect(1, h.clone(), &self.vault, &self.shared.events);
         }
         self.tabs.push(Tab::Files(Box::new(t)));
         self.active = self.tabs.len() - 1;
+    }
+
+    fn saved_host(&self, s: &crate::ssh::TermSession) -> Host {
+        self.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone())
+    }
+
+    pub fn open_link(&mut self, s: &crate::ssh::TermSession, url: &str) {
+        match term::local_url(url).filter(|_| s.local.is_none()) {
+            Some((port, path)) => {
+                let host = self.saved_host(s);
+                self.forward_port(&host, port, &path);
+            }
+            None => self.shared.ctx.open_url(egui::OpenUrl::new_tab(url)),
+        }
+    }
+
+    pub fn forward_port(&mut self, host: &Host, port: u16, path: &str) {
+        let running = self.shared.forwards.lock().unwrap().iter().find(|f| f.forward.host_id == host.id && f.forward.dest_port == port && f.running.load(std::sync::atomic::Ordering::Relaxed)).map(|f| f.forward.bind_port);
+        if let Some(local) = running {
+            self.shared.ctx.open_url(egui::OpenUrl::new_tab(format!("http://localhost:{local}{path}")));
+            return;
+        }
+        if self.vault.host_by_id(&host.id).is_none() {
+            self.toast("Save this server first to open its ports here", false);
+            return;
+        }
+        let fwd = model::PortForward {
+            name: format!("{} port {port}", host.display_name()),
+            host_id: host.id.clone(),
+            bind_port: crate::services_page::local_port_for(port),
+            dest_host: "127.0.0.1".into(),
+            dest_port: port,
+            ..Default::default()
+        };
+        self.pages.services.pending = Some(crate::services_page::Pending { fwd, open: true, path: path.to_string(), since: Instant::now(), started: false });
+    }
+
+    pub fn open_files_here(&mut self, s: &crate::ssh::TermSession, uploads: Vec<std::path::PathBuf>) {
+        let host = self.saved_host(s);
+        let cwd = s.cwd();
+        if !uploads.is_empty() {
+            self.toast(format!("Uploading to {}", cwd.clone().unwrap_or_else(|| "your home folder".into())), true);
+        }
+        self.open_sftp_at(Some(&host), cwd, uploads);
+    }
+
+    pub fn download_from(&mut self, s: &crate::ssh::TermSession, name: &str) {
+        let host = self.saved_host(s);
+        let remote = remote_path(s.cwd().as_deref(), name);
+        let Some(file) = local_name(name) else {
+            self.toast(format!("{name} is not a file name Burrow can save"), false);
+            return;
+        };
+        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
+        let mut local = dir.join(&file);
+        let mut n = 1;
+        while local.exists() {
+            local = dir.join(format!("{n} {file}"));
+            n += 1;
+        }
+        let (vault, events, ctx) = (self.vault.clone(), self.shared.events.clone(), self.shared.ctx.clone());
+        self.toast(format!("Downloading {file}"), true);
+        self.shared.rt.spawn(async move {
+            let r = async {
+                let (conn, _) = crate::ssh::open_sftp(&host, &vault).await?;
+                crate::ssh::download(&conn.sftp, &remote, &local, &Default::default()).await
+            }
+            .await;
+            let text = match r {
+                Ok(()) => format!("Saved {}", local.display()),
+                Err(e) => format!("Could not download {file}: {e}"),
+            };
+            let _ = events.send(AppEvent::Toast(text));
+            ctx.request_repaint();
+        });
     }
 
     fn close_tab(&mut self, i: usize) {
@@ -366,6 +560,7 @@ impl App {
             return;
         }
         if let Tab::Term { sess, split, .. } = &self.tabs[i] {
+            self.diag.remove(sess);
             self.shared.close_session(*sess);
             if let Some(agent) = self.side_agents.remove(sess) {
                 self.shared.close_session(agent);
@@ -452,6 +647,12 @@ impl App {
 
     fn housekeeping(&mut self, ctx: &egui::Context) {
         crate::lan_sync::tick(self);
+        self.commands.tick();
+        crate::backup::tick(self);
+        if self.alerts_fed.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
+            self.alerts_fed = Some(Instant::now());
+            *self.alerts.vault.lock().unwrap() = Some(self.vault.clone());
+        }
         self.watch_certs(ctx);
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
@@ -638,6 +839,7 @@ impl App {
                             ui.label(RichText::new(format!("Updating {percent}%")).size(12.5).color(pal::ACCENT()));
                         }
                         State::Installing => {
+                            self.quitting = true;
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         _ => {}
@@ -729,6 +931,18 @@ impl App {
             }
         }
         let was_connected = matches!(&self.tabs[idx], Tab::Term { was_connected: true, .. });
+        if s.local.is_none() {
+            let ports = std::mem::take(&mut s.observer.lock().unwrap().ports);
+            if self.vault.settings.offer_forwards {
+                for p in ports {
+                    if !self.port_offers.iter().any(|o| o.0 == s.id && o.1 == p) {
+                        self.port_offers.push((s.id, p, Instant::now()));
+                    }
+                }
+            }
+        }
+        let shared = self.shared.clone();
+        self.port_offers.retain(|o| o.2.elapsed() < Duration::from_secs(120) && shared.session(o.0).is_some());
 
         if self.side_panel {
             egui::SidePanel::right(egui::Id::new("term-side"))
@@ -759,6 +973,40 @@ impl App {
                 .map(|t| (chrono::Local::now().naive_local() - t).num_milliseconds() as f32 / 1000.0)
                 .unwrap_or(1.0);
             kit::connect_card(&mut child, &s.host, state == SessState::Connecting, err.as_deref(), elapsed, &mut show_log, &log, &mut out);
+            let act = match err.as_deref() {
+                Some(e) if state != SessState::Connecting => self.diagnosis(&mut child, &s, e),
+                _ => {
+                    self.diag.remove(&s.id);
+                    None
+                }
+            };
+            if let Some(a) = act {
+                let host = self.saved_host(&s);
+                match a {
+                    crate::diagnose::Act::Edit => out.edit = true,
+                    crate::diagnose::Act::Wake => crate::wol::wake_ui(self, &host),
+                    crate::diagnose::Act::ForgetKnown => {
+                        let addr = host.address.trim().to_lowercase();
+                        self.vault.known_hosts.retain(|k| !(k.host.to_lowercase() == addr && k.port == host.port));
+                        self.save();
+                        out.retry = true;
+                    }
+                    crate::diagnose::Act::UsePort(p) => match self.vault.hosts.iter_mut().find(|h| h.id == host.id) {
+                        Some(h) => {
+                            h.port = p;
+                            self.save();
+                            out.retry = true;
+                        }
+                        None => {
+                            let mut h = host.clone();
+                            h.port = p;
+                            self.close_tab(idx);
+                            self.connect(&h);
+                            return;
+                        }
+                    },
+                }
+            }
             self.pages.show_conn_log = show_log;
             if state == SessState::Connecting {
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
@@ -795,6 +1043,33 @@ impl App {
             if reconnect || enter {
                 self.reconnect(idx);
                 return;
+            }
+        }
+        if let Some(&(_, port, _)) = self.port_offers.iter().find(|o| o.0 == s.id).filter(|_| state == SessState::Connected) {
+            let (mut open, mut dismiss) = (false, false);
+            egui::Area::new(egui::Id::new(("port-offer", s.id)))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::RIGHT_TOP)
+                .fixed_pos(term_rect.right_top() + Vec2::new(-14.0, 10.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new().fill(pal::CARD()).stroke((1.0, pal::ACCENT())).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{}  Something on this server listens on port {port}.", egui_phosphor::regular::PLUGS)).color(pal::TEXT()));
+                            if ui.add(kit::primary_button("Open on this computer")).on_hover_text("Forward it through SSH and open it in your browser").clicked() {
+                                open = true;
+                            }
+                            if ui.button(egui_phosphor::regular::X).on_hover_text("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            if open || dismiss {
+                self.port_offers.retain(|o| !(o.0 == s.id && o.1 == port));
+            }
+            if open {
+                let host = self.saved_host(&s);
+                self.forward_port(&host, port, "");
             }
         }
         let theme_idx = self.vault.settings.term_theme.min(self.themes.len() - 1);
@@ -850,6 +1125,18 @@ impl App {
             if let Some(text) = out.explain {
                 self.ask_ai(target.id, crate::ai::Ask::Explain(text));
             }
+            if let Some(line) = out.ran.filter(|_| target.local.is_none() && self.vault.settings.remember_commands) {
+                self.commands.record(&target.host.id, &line);
+            }
+            if let Some(link) = out.open_link {
+                self.open_link(&target, &link);
+            }
+            if out.open_files {
+                self.open_files_here(&target, vec![]);
+            }
+            if let Some(name) = out.download {
+                self.download_from(&target, &name);
+            }
         }
         // files dropped on a terminal: offer to upload through SFTP
         let dropped: Vec<std::path::PathBuf> = ui.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
@@ -857,9 +1144,7 @@ impl App {
             let paths: Vec<String> = dropped.iter().map(|p| shell_words::quote(&p.to_string_lossy()).into_owned()).collect();
             s.send(format!("{} ", paths.join(" ")));
         } else if !dropped.is_empty() {
-            let host = s.host.clone();
-            self.open_sftp(Some(&host));
-            self.toast("Opened the file browser. Drop the files on the server side to upload.", true);
+            self.open_files_here(&s, dropped);
         }
     }
 
@@ -886,9 +1171,48 @@ impl App {
         }
     }
 
+    fn diagnosis(&mut self, ui: &mut egui::Ui, s: &crate::ssh::TermSession, err: &str) -> Option<crate::diagnose::Act> {
+        let host = self.saved_host(s);
+        let quick = crate::diagnose::from_error(err, &host);
+        let job = self.diag.entry(s.id).or_default().clone();
+        if quick.is_none() && job.result().is_none() && !job.running() {
+            job.start(&self.shared.rt, &self.shared.ctx, async move { Ok(crate::diagnose::probe(host).await) });
+        }
+        let tips = match quick {
+            Some(t) => t,
+            None => match job.result() {
+                Some(Ok(t)) => t,
+                _ => vec![],
+            },
+        };
+        let mut act = None;
+        ui.add_space(10.0);
+        kit::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(format!("{}  What may be wrong", egui_phosphor::regular::STETHOSCOPE)).strong().color(pal::TEXT()));
+            if job.running() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Checking the address, the port and SSH...").size(12.0).color(pal::MUTED()));
+                });
+            }
+            for t in tips {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&t.text).size(12.5).color(pal::TEXT()));
+                if let Some((label, a)) = t.act {
+                    if ui.button(label).clicked() {
+                        act = Some(a);
+                    }
+                }
+            }
+        });
+        act
+    }
+
     pub fn reconnect(&mut self, idx: usize) {
         let Tab::Term { sess, .. } = &self.tabs[idx] else { return };
         let old = *sess;
+        self.diag.remove(&old);
         let Some(s) = self.shared.session(old) else { return };
         self.shared.close_session(old);
         let agent = self.side_agents.remove(&old);
@@ -910,7 +1234,7 @@ impl App {
             self.active = 0;
             self.page = Page::Hosts;
             let tags = h.tags.join(", ");
-            self.editor = Some(HostEditor { host: h, is_new: false, show_pw: false, tags });
+            self.editor = Some(HostEditor { host: h, is_new: false, show_pw: false, tags, mac_job: Default::default() });
         }
     }
 
@@ -922,8 +1246,12 @@ impl App {
             Connect(Host),
             Sftp(Host),
             Snippet(String),
+            Saved(model::Snippet),
             Action(&'static str, Page),
             Quick(Host),
+            Tool(Host, u8),
+            Tunnel(model::PortForward, bool),
+            Deploy(model::AppDef),
         }
         let mut items: Vec<(String, String, Item)> = vec![];
         if let Some(h) = Host::parse_quick(&q) {
@@ -935,8 +1263,48 @@ impl App {
             items.push((format!("\u{E3D0} {}", h.display_name()), h.target(), Item::Connect(h.clone())));
             items.push((format!("\u{E24A} Files on {}", h.display_name()), "SFTP".into(), Item::Sftp(h.clone())));
         }
+        let ql = q.trim().to_lowercase();
+        if ql.len() >= 2 {
+            use egui_phosphor::regular as ic;
+            for h in &self.vault.hosts {
+                let host_hit = h.matches(&q);
+                let tools = [
+                    (ic::HARD_DRIVES, "Disk usage on", "what fills the disk", 1u8, "disk usage space clean"),
+                    (ic::CALENDAR_DOTS, "Scheduled tasks on", "cron", 2, "scheduled tasks cron jobs"),
+                    (ic::DATABASE, "Databases on", "psql, mysql, tunnel", 3, "databases psql mysql postgres"),
+                    (ic::POWER, "Wake up", "Wake-on-LAN", 4, "wake up wake-on-lan wol"),
+                ];
+                for (icon, label, sub, n, words) in tools {
+                    if n == 4 && crate::wol::parse_mac(&h.mac).is_none() {
+                        continue;
+                    }
+                    if host_hit || words.contains(&ql) || ql.split_whitespace().all(|w| words.contains(w) || label.to_lowercase().contains(w) || h.display_name().to_lowercase().contains(w)) {
+                        items.push((format!("{icon}  {label} {}", h.display_name()), sub.into(), Item::Tool(h.clone(), n)));
+                    }
+                }
+            }
+        }
+        if !ql.is_empty() {
+            for f in &self.vault.forwards {
+                if f.name.to_lowercase().contains(&ql) || "tunnel".contains(&ql) || ql.contains("tunnel") {
+                    let on = self.shared.forward_running(&f.id);
+                    let title = format!("{}  {} tunnel {}", egui_phosphor::regular::PLUGS_CONNECTED, if on { "Stop" } else { "Start" }, f.name);
+                    items.push((title, format!("localhost:{}", f.bind_port), Item::Tunnel(f.clone(), !on)));
+                }
+            }
+            for a in &self.vault.apps {
+                if a.name.to_lowercase().contains(&ql) || ql.contains("deploy") {
+                    items.push((format!("{}  Deploy {}", egui_phosphor::regular::ROCKET_LAUNCH, a.name), "app".into(), Item::Deploy(a.clone())));
+                }
+            }
+        }
         for s in self.vault.snippets.iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q.to_lowercase())) {
-            items.push((format!("\u{E860}  {}", s.name), "paste snippet into terminal".into(), Item::Snippet(s.command.clone())));
+            items.push((format!("\u{E860}  {}", s.name), "paste snippet into terminal".into(), Item::Saved(s.clone())));
+        }
+        if let Some(s) = self.active_session().filter(|s| s.local.is_none() && q.trim().len() >= 2) {
+            for e in self.commands.find(Some(&s.host.id), q.trim()).into_iter().take(8) {
+                items.push((format!("{}  {}", egui_phosphor::regular::CLOCK_COUNTER_CLOCKWISE, e.command), "from history".into(), Item::Snippet(e.command.clone())));
+            }
         }
         for (name, page) in [
             ("New host", Page::Hosts),
@@ -949,6 +1317,8 @@ impl App {
             ("Monitor", Page::Monitor),
             ("Services (pm2, Docker, systemd)", Page::Services),
             ("Server state (what changed)", Page::Inventory),
+            ("Backups (databases and folders)", Page::Backups),
+            ("Security check and updates", Page::Security),
             ("AI agents (MCP)", Page::Agents),
             ("Agent changes (undo)", Page::Changes),
             ("Agent chat (Claude Code, Codex)", Page::AgentChat),
@@ -1042,6 +1412,25 @@ impl App {
                     Item::Quick(h) => self.connect(&h),
                     Item::Sftp(h) => self.open_sftp(Some(&h)),
                     Item::Snippet(cmd) => self.send_to_terminal(&cmd, false),
+                    Item::Saved(sn) => self.use_snippet(&sn, SnipThen::Paste),
+                    Item::Tool(h, 1) => crate::disk::open(self, &h),
+                    Item::Tool(h, 2) => crate::cron::open(self, &h),
+                    Item::Tool(h, 3) => crate::dbopen::open(self, &h),
+                    Item::Tool(h, _) => crate::wol::wake_ui(self, &h),
+                    Item::Tunnel(f, true) => match self.shared.start_forward(f.clone(), self.vault.clone(), false) {
+                        Ok(()) => self.toast(format!("{} is on localhost:{}", f.name, f.bind_port), true),
+                        Err(e) => self.toast(e.to_string(), false),
+                    },
+                    Item::Tunnel(f, false) => {
+                        self.shared.stop_forward(&f.id);
+                        self.toast(format!("Stopped {}", f.name), true);
+                    }
+                    Item::Deploy(a) => {
+                        let rt = self.shared.rt.clone();
+                        crate::apps_page::start_deploy(self, &a, &rt);
+                        self.active = 0;
+                        self.page = Page::Apps;
+                    }
                     Item::Action(name, page) => {
                         self.active = 0;
                         self.page = page;
@@ -1063,7 +1452,7 @@ impl App {
         self.page = Page::Hosts;
         let palette = [[88, 140, 255], [240, 120, 90], [120, 200, 140], [170, 130, 240], [90, 200, 220], [230, 110, 170], [240, 170, 90]];
         let color = palette[self.vault.hosts.len() % palette.len()];
-        self.editor = Some(HostEditor { host: Host { color, ..Default::default() }, is_new: true, show_pw: false, tags: String::new() });
+        self.editor = Some(HostEditor { host: Host { color, ..Default::default() }, is_new: true, show_pw: false, tags: String::new(), mac_job: Default::default() });
     }
 
     fn paste_confirm_ui(&mut self, ctx: &egui::Context) {
@@ -1394,6 +1783,30 @@ impl App {
     }
 }
 
+pub fn local_name(name: &str) -> Option<String> {
+    let f = name.trim().rsplit(['/', '\\']).next()?.trim();
+    let bad = f.is_empty() || f == "." || f == ".." || f.contains(':') || f.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'));
+    (!bad).then(|| f.to_string())
+}
+
+pub fn remote_path(cwd: Option<&str>, name: &str) -> String {
+    let p = if name.starts_with('/') || name.starts_with('~') {
+        name.to_string()
+    } else {
+        match cwd {
+            Some(c) => format!("{}/{}", c.trim_end_matches('/'), name),
+            None => name.to_string(),
+        }
+    };
+    if p == "~" {
+        ".".into()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        rest.to_string()
+    } else {
+        p
+    }
+}
+
 fn agent_log_len() -> u64 {
     std::fs::metadata(model::agent_log_path()).map(|m| m.len()).unwrap_or(0)
 }
@@ -1420,6 +1833,21 @@ impl eframe::App for App {
         }
         self.housekeeping(ctx);
         self.shortcuts(ctx);
+        let a = &self.vault.settings.alerts;
+        let minimized = ctx.input(|i| i.viewport().minimized);
+        let hold = match minimized {
+            Some(m) => !m,
+            None => !self.close_held,
+        };
+        if a.enabled && a.keep_running && !self.quitting && hold && ctx.input(|i| i.viewport().close_requested()) {
+            self.close_held = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if !self.hidden_note {
+                self.hidden_note = true;
+                crate::alerts::notify("Burrow keeps watching your servers", "It stays in the taskbar and tells you when something needs attention. Close it from the taskbar to quit.");
+            }
+        }
 
         egui::TopBottomPanel::top("tabs")
             .exact_height(46.0)
@@ -1484,6 +1912,10 @@ impl eframe::App for App {
         }
 
         self.palette_ui(ctx);
+        self.snippet_ask_ui(ctx);
+        crate::disk::window(self, ctx);
+        crate::cron::window(self, ctx);
+        crate::dbopen::window(self, ctx);
         self.paste_confirm_ui(ctx);
         self.held_ui(ctx);
         self.kept_ui(ctx);
@@ -1502,6 +1934,22 @@ impl eframe::App for App {
         if self.dirty {
             self.save_now();
         }
+        self.commands.save();
         crate::shared::remove_bridge_file();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_downloads_in_the_folder() {
+        assert_eq!(local_name("logs/app.log").as_deref(), Some("app.log"));
+        assert_eq!(local_name(r"..\..\AppData\x.exe").as_deref(), Some("x.exe"));
+        assert_eq!(local_name("a/.."), None);
+        assert_eq!(local_name("C:evil"), None);
+        assert_eq!(local_name("dir/"), None);
+        assert_eq!(remote_path(Some("/srv/app/"), "logs/a.log"), "/srv/app/logs/a.log");
     }
 }
