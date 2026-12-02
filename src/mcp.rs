@@ -93,7 +93,7 @@ fn defs() -> Vec<ToolDef> {
         ToolDef { name: "test_connection", desc: "Check that a host is reachable and the login works.", props: json!({"host": s(HOST)}), required: &["host"], need: Read },
         ToolDef { name: "run_command", desc: "Run a shell command on a server and return stdout, stderr and exit code. Non-interactive (no TTY); use app_run_in_terminal for interactive programs.", props: json!({"host": s(HOST), "command": s("Shell command line"), "cwd": s("Folder to run in"), "timeout_secs": n("Give up after this many seconds (default 120)"), "stdin": s("Text to feed to the command's input")}), required: &["host", "command"], need: Exec },
         ToolDef { name: "run_command_on_many", desc: "Run the same command on several servers in parallel.", props: json!({"hosts": arr("Host labels/addresses/ids"), "group": s("Or: every host in this group"), "command": s("Shell command line"), "timeout_secs": n("Per host, default 120")}), required: &["command"], need: Exec },
-        ToolDef { name: "run_snippet", desc: "Run a saved snippet on one or more servers.", props: json!({"snippet": s("Snippet name or id"), "hosts": arr("Host labels/addresses/ids")}), required: &["snippet", "hosts"], need: Exec },
+        ToolDef { name: "run_snippet", desc: "Run a saved snippet on one or more servers. Snippets can have values written as {{name}} or {{name:default}}; pass them in params.", props: json!({"snippet": s("Snippet name or id"), "hosts": arr("Host labels/addresses/ids"), "params": {"type": "object", "description": "Values for the snippet's {{name}} placeholders", "additionalProperties": {"type": "string"}}}), required: &["snippet", "hosts"], need: Exec },
         ToolDef { name: "server_state", desc: "Snapshot of a server (OS, open ports, running services, cron jobs and timers, users, disks, certificates, containers, pm2, package count) and what changed since the previous scan. Reuses the last scan unless refresh=true or it is older than an hour. Read this before exploring a server you don't know.", props: json!({"host": s(HOST), "refresh": b("Scan again now (takes a few seconds)")}), required: &["host"], need: Read },
         ToolDef { name: "list_services", desc: "What runs on a server under pm2, Docker and systemd: name, status, CPU, memory, restarts. Failed ones are marked.", props: json!({"host": s(HOST), "kinds": arr("Any of pm2, docker, systemd (default all)")}), required: &["host"], need: Read },
         ToolDef { name: "service_logs", desc: "Recent log lines of a pm2 process, Docker container or systemd service.", props: json!({"host": s(HOST), "kind": s("pm2, docker or systemd"), "name": s("Process, container or service name from list_services"), "lines": n("How many lines (default 100)")}), required: &["host", "kind", "name"], need: Read },
@@ -394,12 +394,28 @@ fn commands_in(name: &str, a: &Value) -> Vec<String> {
         "app_send_input" => v.extend(a["text"].as_str().map(String::from)),
         "run_snippet" => {
             if let Some(sn) = a["snippet"].as_str().and_then(|r| Vault::load().find_snippet(r).cloned()) {
-                v.push(sn.command);
+                v.push(snippet_command(&sn, a).unwrap_or(sn.command));
             }
         }
         _ => {}
     }
     v
+}
+
+fn snippet_command(sn: &crate::model::Snippet, a: &Value) -> Result<String> {
+    let mut values = vec![];
+    let mut missing = vec![];
+    for (name, default) in crate::model::snippet_params(&sn.command) {
+        match a["params"][&name].as_str() {
+            Some(v) => values.push((name, v.to_string())),
+            None if !default.is_empty() => values.push((name, default)),
+            None => missing.push(name),
+        }
+    }
+    if !missing.is_empty() {
+        bail!("This snippet needs values for: {}. Pass them in params.", missing.join(", "));
+    }
+    Ok(sn.for_exec(&crate::model::fill_snippet(&sn.command, &values)))
 }
 
 fn danger_reasons(name: &str, a: &Value) -> Vec<&'static str> {
@@ -1176,7 +1192,7 @@ impl Mcp {
             "run_command_on_many" | "run_snippet" => {
                 let (cmd, refs) = if name == "run_snippet" {
                     let sn = v.find_snippet(arg(a, "snippet")?).cloned().ok_or_else(|| anyhow!("No such snippet"))?;
-                    (sn.command, str_list(a, "hosts"))
+                    (snippet_command(&sn, a)?, str_list(a, "hosts"))
                 } else {
                     let mut refs = str_list(a, "hosts");
                     if let Some(g) = opt(a, "group") {
