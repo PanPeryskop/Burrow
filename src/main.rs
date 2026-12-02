@@ -10,6 +10,7 @@ mod bundle;
 mod bundle_page;
 mod certs;
 mod changes_page;
+mod crash;
 mod cron;
 mod cmd_history;
 mod danger;
@@ -83,6 +84,15 @@ fn main() {
         let _ = bundle::OPEN_FILE.set(f.clone());
     }
 
+    crash::install();
+    match std::panic::catch_unwind(start) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => crash::no_window(&e),
+        Err(_) => crash::crashed(),
+    }
+}
+
+fn start() -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("runtime");
     let handle = rt.handle().clone();
 
@@ -95,8 +105,7 @@ fn main() {
         vp = vp.with_icon(std::sync::Arc::new(icon));
     }
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
-    if let Err(e) = eframe::run_native("Burrow", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, handle))))) {
-        eprintln!("{e}");
-    }
+    let r = eframe::run_native("Burrow", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, handle)))));
     drop(rt);
+    r.map_err(|e| e.to_string())
 }
