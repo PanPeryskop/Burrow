@@ -10,11 +10,14 @@ pub struct BundleState {
     pub pw: String,
     pub pw2: String,
     pub import: Option<Import>,
+    pub some_hosts: bool,
+    pub hosts: HashSet<String>,
+    pub no_passwords: bool,
 }
 
 impl Default for BundleState {
     fn default() -> Self {
-        BundleState { parts: Part::ALL.into_iter().collect(), pw: String::new(), pw2: String::new(), import: None }
+        BundleState { parts: Part::ALL.into_iter().collect(), pw: String::new(), pw2: String::new(), import: None, some_hosts: false, hosts: HashSet::new(), no_passwords: false }
     }
 }
 
@@ -39,6 +42,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         kit::heading(ui, "Move to another computer");
         ui.label(RichText::new("Everything Burrow knows in one .burrow file, compressed and locked with a password. Open it on the other computer (or double-click it) to bring it all over. Keep a copy in OneDrive or Dropbox as a backup.").size(12.0).color(pal::MUTED()));
         ui.add_space(8.0);
+        let hosts: Vec<(String, String)> = app.vault.hosts.iter().map(|h| (h.id.clone(), h.display_name())).collect();
         let st = &mut app.pages.bundle;
         ui.label(RichText::new("What to include").size(12.5).color(pal::MUTED()));
         egui::Grid::new("bundle-parts").num_columns(2).spacing([28.0, 4.0]).show(ui, |ui| {
@@ -65,6 +69,25 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
                 st.parts.clear();
             }
         });
+        ui.add_space(6.0);
+        ui.checkbox(&mut st.some_hosts, "Only some servers").on_hover_text("Hand a few servers to a colleague: only their keys, tunnels, apps and history go along");
+        if st.some_hosts {
+            egui::ScrollArea::vertical().id_salt("bundle-hosts").max_height(140.0).show(ui, |ui| {
+                for (id, name) in &hosts {
+                    let mut on = st.hosts.contains(id);
+                    if ui.checkbox(&mut on, name).changed() {
+                        if on {
+                            st.hosts.insert(id.clone());
+                        } else {
+                            st.hosts.remove(id);
+                        }
+                    }
+                }
+            });
+        }
+        if st.parts.contains(&Part::Hosts) {
+            ui.checkbox(&mut st.no_passwords, "Leave out server passwords");
+        }
         ui.add_space(8.0);
         egui::Grid::new("bundle-pw").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
             ui.label("Password");
@@ -83,7 +106,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.label(RichText::new("There is no way to open the file without this password, so keep it somewhere safe.").size(11.5).color(pal::MUTED()));
         ui.add_space(8.0);
-        let ready = long && same && !st.parts.is_empty();
+        let ready = long && same && !st.parts.is_empty() && !(st.some_hosts && st.hosts.is_empty());
         let mut export = false;
         let mut import = false;
         ui.horizontal(|ui| {
@@ -96,7 +119,13 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         });
         if export {
             let parts = app.pages.bundle.parts.clone();
-            let contents = bundle::collect(&app.vault, &parts);
+            let mut contents = bundle::collect(&app.vault, &parts);
+            if app.pages.bundle.some_hosts {
+                bundle::keep_hosts(&mut contents, &app.vault, &app.pages.bundle.hosts);
+            }
+            if app.pages.bundle.no_passwords {
+                bundle::strip_passwords(&mut contents);
+            }
             match bundle::seal(&contents, &app.pages.bundle.pw) {
                 Ok(bytes) => {
                     if let Some(p) = rfd::FileDialog::new().set_file_name(bundle::default_name()).add_filter("Burrow data", &[bundle::EXT]).save_file() {

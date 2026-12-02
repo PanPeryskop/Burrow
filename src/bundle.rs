@@ -171,6 +171,47 @@ pub fn collect(v: &Vault, parts: &HashSet<Part>) -> Contents {
     c
 }
 
+pub fn keep_hosts(c: &mut Contents, v: &Vault, chosen: &HashSet<String>) {
+    let mut ids = chosen.clone();
+    loop {
+        let extra: Vec<String> = v.hosts.iter().filter(|h| ids.contains(&h.id) && !h.jump_host.is_empty() && !ids.contains(&h.jump_host)).map(|h| h.jump_host.clone()).collect();
+        if extra.is_empty() {
+            break;
+        }
+        ids.extend(extra);
+    }
+    let kept: Vec<&Host> = v.hosts.iter().filter(|h| ids.contains(&h.id)).collect();
+    let keys: HashSet<&str> = kept.iter().map(|h| h.key_id.as_str()).collect();
+    let addrs: HashSet<String> = kept.iter().map(|h| h.address.trim().to_lowercase()).collect();
+    if let Some(x) = c.hosts.as_mut() {
+        x.retain(|h| ids.contains(&h.id));
+    }
+    if let Some(x) = c.keys.as_mut() {
+        x.retain(|k| keys.contains(k.id.as_str()));
+    }
+    if let Some(x) = c.forwards.as_mut() {
+        x.retain(|f| ids.contains(&f.host_id));
+    }
+    if let Some(x) = c.apps.as_mut() {
+        x.retain(|a| ids.contains(&a.host_id));
+    }
+    if let Some(x) = c.history.as_mut() {
+        x.retain(|e| ids.contains(&e.host_id));
+    }
+    if let Some(x) = c.scans.as_mut() {
+        x.retain(|id, _| ids.contains(id));
+    }
+    if let Some(x) = c.known_hosts.as_mut() {
+        x.retain(|k| addrs.contains(&k.host.to_lowercase()));
+    }
+}
+
+pub fn strip_passwords(c: &mut Contents) {
+    for h in c.hosts.iter_mut().flatten() {
+        h.password.clear();
+    }
+}
+
 pub fn seal(c: &Contents, password: &str) -> Result<Vec<u8>> {
     use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};
     use rand::RngCore;
@@ -412,6 +453,30 @@ mod tests {
             snippets: vec![Snippet { id: "s1".into(), name: "uptime".into(), command: "uptime".into(), ..Default::default() }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn exports_only_chosen_servers() {
+        let v = Vault {
+            hosts: vec![
+                Host { id: "a".into(), address: "A.example".into(), key_id: "k1".into(), jump_host: "j".into(), password: "pw".into(), ..Default::default() },
+                Host { id: "j".into(), address: "jump.example".into(), key_id: "k2".into(), ..Default::default() },
+                Host { id: "b".into(), address: "b.example".into(), key_id: "k3".into(), ..Default::default() },
+            ],
+            keys: ["k1", "k2", "k3"].iter().map(|id| SshKey { id: id.to_string(), ..Default::default() }).collect(),
+            forwards: vec![PortForward { host_id: "a".into(), ..Default::default() }, PortForward { host_id: "b".into(), ..Default::default() }],
+            known_hosts: vec![KnownHost { host: "a.example".into(), port: 22, ..Default::default() }, KnownHost { host: "b.example".into(), port: 22, ..Default::default() }],
+            ..Default::default()
+        };
+        let mut c = collect(&v, &Part::ALL.into_iter().collect());
+        keep_hosts(&mut c, &v, &["a".to_string()].into_iter().collect());
+        strip_passwords(&mut c);
+        let ids: Vec<&str> = c.hosts.as_ref().unwrap().iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, ["a", "j"]);
+        assert_eq!(c.keys.as_ref().unwrap().iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), ["k1", "k2"]);
+        assert_eq!(c.forwards.as_ref().unwrap().len(), 1);
+        assert_eq!(c.known_hosts.as_ref().unwrap().len(), 1);
+        assert!(c.hosts.unwrap().iter().all(|h| h.password.is_empty()));
     }
 
     #[test]
