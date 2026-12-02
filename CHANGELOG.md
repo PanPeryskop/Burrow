@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.2
+## 0.6.3
 
 ### Sync between your computers
 - Turn on sync in Settings on two or more computers with the same sync password, and they find each other on your network by themselves.
@@ -53,6 +53,7 @@
 ### Fixes
 - Safety fixes for app server folders, AI model names, very long command output, scripts opened from a server, update checks and adding Burrow to Claude Code.
 - Sync keeps which servers agents may use on each computer, and ignores look-alike sync messages from outside your network.
+- When sync finds no computer nearby, it looks behind your other routers by itself, so a computer behind a second router no longer needs an address typed in.
 - Importing a `.burrow` file warns you first if it would turn on sync or change the agent chat command.
 
 ## 0.4.2
