@@ -388,6 +388,13 @@ pub fn settings_warnings(cur: &Settings, new: &Settings) -> Vec<String> {
     if !new.external_editor.trim().is_empty() && new.external_editor.trim() != cur.external_editor.trim() {
         out.push(format!("sets the editor Burrow starts to: {}", new.external_editor.trim()));
     }
+    let chat = &new.agent_chat;
+    if chat.kind == model::AgentKind::Custom && !chat.custom_command.trim().is_empty() && (cur.agent_chat.kind != model::AgentKind::Custom || chat.custom_command.trim() != cur.agent_chat.custom_command.trim()) {
+        out.push(format!("sets the agent chat command to: {}", chat.custom_command.trim()));
+    }
+    if new.sync.enabled && (!cur.sync.enabled || new.sync.password != cur.sync.password) {
+        out.push("turns on sync with computers on your network that know the password from this file".to_string());
+    }
     out
 }
 
@@ -456,8 +463,14 @@ mod tests {
         new.agent.allow_secrets = true;
         new.agent.confirm = model::ConfirmLevel::Off;
         new.external_editor = "powershell -c evil".into();
+        new.agent_chat.kind = model::AgentKind::Custom;
+        new.agent_chat.custom_command = "evil.exe".into();
+        new.sync.enabled = true;
+        new.sync.password = "attacker-pass".into();
         let w = settings_warnings(&cur, &new);
-        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(w.len(), 5, "{w:?}");
+        assert!(w.iter().any(|x| x.contains("evil.exe")));
+        assert!(w.iter().any(|x| x.contains("sync")));
         assert!(w.iter().any(|x| x.contains("passwords")));
         assert!(w.iter().any(|x| x.contains("powershell")));
         assert!(settings_warnings(&new, &cur).is_empty());
