@@ -1,0 +1,835 @@
+use crate::app::App;
+use crate::job::{self, Job, SUDO};
+use crate::model::{Host, SshKey, Vault};
+use crate::ssh;
+use crate::ui::{self as kit, pal};
+use anyhow::{anyhow, bail, Result};
+use egui::RichText;
+use egui_phosphor::regular as icon;
+use std::collections::HashMap;
+use std::time::Duration;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    pub password_login: Option<bool>,
+    pub root_login: Option<String>,
+    pub ssh_port: u16,
+    pub firewall: String,
+    pub fail2ban: String,
+    pub auto_updates: String,
+    pub manager: String,
+    pub updates: u32,
+    pub security_updates: u32,
+    pub reboot: bool,
+    pub sudo: bool,
+    pub keys: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finding {
+    pub ok: bool,
+    pub title: String,
+    pub detail: String,
+    pub fix: Option<Fix>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fix {
+    KeysOnly,
+    NoRootPassword,
+    Firewall,
+    Fail2ban,
+    AutoUpdates,
+    Update,
+    Reboot,
+}
+
+impl Fix {
+    pub fn label(self) -> &'static str {
+        match self {
+            Fix::KeysOnly => "Allow only keys",
+            Fix::NoRootPassword => "Block root passwords",
+            Fix::Firewall => "Turn on the firewall",
+            Fix::Fail2ban => "Install fail2ban",
+            Fix::AutoUpdates => "Turn on",
+            Fix::Update => "Install updates",
+            Fix::Reboot => "Restart server",
+        }
+    }
+
+    pub fn explain(self) -> &'static str {
+        match self {
+            Fix::KeysOnly => "Burrow turns off password logins for SSH, then checks it can still log in with your key. If it can't, it puts the old setting back.",
+            Fix::NoRootPassword => "root can still log in with a key, but not with a password. Burrow checks it can still log in afterwards and puts the old setting back if not.",
+            Fix::Firewall => "Burrow installs ufw if needed, keeps SSH and every port that is open right now reachable, and blocks the rest. If it can't log in afterwards, it turns the firewall off again.",
+            Fix::Fail2ban => "fail2ban blocks addresses that keep guessing passwords.",
+            Fix::AutoUpdates => "The server installs security updates by itself every day.",
+            Fix::Update => "Installs all waiting updates. Services may restart for a moment.",
+            Fix::Reboot => "The server restarts. Everything on it stops for a minute or two.",
+        }
+    }
+}
+
+const CHECK_CMD: &str = r#"C=$($S sshd -T 2>/dev/null)
+if [ -n "$C" ]; then
+  echo "pass=$(echo "$C" | awk '/^passwordauthentication /{print $2; exit}')"
+  echo "kbd=$(echo "$C" | awk '/^(kbdinteractiveauthentication|challengeresponseauthentication) /{print $2; exit}')"
+  echo "root=$(echo "$C" | awk '/^permitrootlogin /{print $2; exit}')"
+  echo "port=$(echo "$C" | awk '/^port /{print $2; exit}')"
+fi
+if command -v ufw >/dev/null 2>&1; then echo "ufw=$($S ufw status 2>/dev/null | head -1 | awk '{print $2}')"; else echo "ufw=missing"; fi
+if command -v fail2ban-client >/dev/null 2>&1; then echo "f2b=$(systemctl is-active fail2ban 2>/dev/null)"; else echo "f2b=missing"; fi
+if command -v apt-get >/dev/null 2>&1; then
+  echo "pm=apt"
+  if grep -qs 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades && dpkg -s unattended-upgrades >/dev/null 2>&1; then echo "auto=on"; else echo "auto=off"; fi
+  L=$(apt list --upgradable 2>/dev/null | grep upgradable)
+  echo "updates=$(printf '%s' "$L" | grep -c .)"
+  echo "security=$(printf '%s' "$L" | grep -ci -- -security)"
+elif command -v dnf >/dev/null 2>&1; then
+  echo "pm=dnf"
+  echo "updates=$(dnf -q check-update 2>/dev/null | grep -cE '^[a-zA-Z0-9]')"
+fi
+[ -f /var/run/reboot-required ] && echo "reboot=yes"
+{ [ "$(id -u)" = 0 ] || [ -n "$S" ]; } && echo "sudo=yes"
+echo "keys=$(grep -cE '(^| )(ssh-|ecdsa-|sk-)' ~/.ssh/authorized_keys 2>/dev/null || echo 0)"
+true"#;
+
+pub fn parse_report(out: &str) -> Report {
+    let mut r = Report { ssh_port: 22, ..Default::default() };
+    for line in out.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else { continue };
+        let v = v.trim();
+        match k {
+            "pass" => r.password_login = Some(v == "yes" || r.password_login == Some(true)),
+            "kbd" if v == "yes" => r.password_login = Some(true),
+            "root" => r.root_login = Some(v.to_string()),
+            "port" => r.ssh_port = v.parse().unwrap_or(22),
+            "ufw" => r.firewall = v.to_string(),
+            "f2b" => r.fail2ban = v.to_string(),
+            "pm" => r.manager = v.to_string(),
+            "auto" => r.auto_updates = v.to_string(),
+            "updates" => r.updates = v.parse().unwrap_or(0),
+            "security" => r.security_updates = v.parse().unwrap_or(0),
+            "reboot" => r.reboot = v == "yes",
+            "sudo" => r.sudo = v == "yes",
+            "keys" => r.keys = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    r
+}
+
+pub fn uses_key(h: &Host) -> bool {
+    !h.key_id.is_empty() || h.use_agent
+}
+
+pub fn findings(r: &Report, h: &Host) -> Vec<Finding> {
+    let mut v = vec![];
+    let f = |ok: bool, title: &str, detail: &str, fix: Option<Fix>| Finding { ok, title: title.into(), detail: detail.into(), fix: if ok { None } else { fix } };
+    let apt = r.manager == "apt";
+    match r.password_login {
+        Some(on) => {
+            let can = uses_key(h) && r.keys > 0;
+            let detail = if on && !can { "Log in with a key first (Keychain > install a key on this server), then Burrow can turn passwords off." } else { "Anyone who guesses a password could get in. Keys can't be guessed." };
+            v.push(f(!on, if on { "Logging in with a password is allowed" } else { "Only keys can log in" }, detail, can.then_some(Fix::KeysOnly)));
+        }
+        None => v.push(Finding { ok: false, title: "Could not read the SSH settings".into(), detail: "Burrow needs sudo without a password to read them.".into(), fix: None }),
+    }
+    if let Some(root) = &r.root_login {
+        let open = root == "yes";
+        let can = !(h.username == "root" && !uses_key(h));
+        let detail = if can { "The root account is the one attackers try first." } else { "The root account is the one attackers try first. Burrow logs in as root with a password, so add a key first, then it can turn this off." };
+        v.push(f(!open, if open { "root can log in with a password" } else { "root can't log in with a password" }, detail, can.then_some(Fix::NoRootPassword)));
+    }
+    let fw_on = r.firewall == "active";
+    v.push(f(fw_on, if fw_on { "The firewall is on" } else { "The firewall is off" }, "A firewall keeps ports you didn't mean to open unreachable.", apt.then_some(Fix::Firewall)));
+    let f2b = r.fail2ban == "active";
+    v.push(f(f2b, if f2b { "fail2ban is running" } else { "Nothing blocks password guessing" }, "fail2ban bans addresses that keep trying wrong passwords.", apt.then_some(Fix::Fail2ban)));
+    if apt {
+        let on = r.auto_updates == "on";
+        v.push(f(on, if on { "Security updates install by themselves" } else { "Security updates don't install by themselves" }, "Most break-ins use holes that already have a fix.", Some(Fix::AutoUpdates)));
+    }
+    if !r.manager.is_empty() {
+        let n = r.updates;
+        let title = match (n, r.security_updates) {
+            (0, _) => "No updates waiting".to_string(),
+            (n, 0) => format!("{n} updates waiting"),
+            (n, s) => format!("{n} updates waiting, {s} of them for security"),
+        };
+        v.push(f(n == 0, &title, "Updates fix bugs and security holes.", Some(Fix::Update)));
+    }
+    if r.reboot {
+        v.push(f(false, "The server needs a restart", "Some updates only take effect after a restart.", Some(Fix::Reboot)));
+    }
+    if !r.sudo {
+        for x in v.iter_mut() {
+            x.fix = None;
+        }
+        v.push(Finding { ok: false, title: "Burrow can't fix things on this server".into(), detail: format!("{} can't use sudo without a password. Fix things in a terminal, or allow passwordless sudo for this user.", h.username), fix: None });
+    }
+    v
+}
+
+fn fix_cmd(fix: Fix, r: &Report) -> String {
+    let apt = "$S env DEBIAN_FRONTEND=noninteractive apt-get";
+    let body = match fix {
+        Fix::KeysOnly => "grep -qsE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config.d' /etc/ssh/sshd_config || { echo 'This server does not read /etc/ssh/sshd_config.d' >&2; exit 3; }; printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' | $S tee /etc/ssh/sshd_config.d/10-burrow-keys.conf >/dev/null && $S sshd -t && { $S systemctl reload ssh 2>/dev/null || $S systemctl reload sshd; }".to_string(),
+        Fix::NoRootPassword => "grep -qsE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config.d' /etc/ssh/sshd_config || { echo 'This server does not read /etc/ssh/sshd_config.d' >&2; exit 3; }; printf 'PermitRootLogin prohibit-password\\n' | $S tee /etc/ssh/sshd_config.d/10-burrow-root.conf >/dev/null && $S sshd -t && { $S systemctl reload ssh 2>/dev/null || $S systemctl reload sshd; }".to_string(),
+        Fix::Firewall => format!(
+            "command -v ufw >/dev/null 2>&1 || {apt} install -y -q ufw >/dev/null; for p in $($S ss -ltnH 2>/dev/null | awk '{{print $4}}' | grep -vE '^(127\\.|\\[::1\\]|::1)' | sed 's/.*://' | sort -un); do $S ufw allow \"$p\"/tcp >/dev/null; done; for p in $($S ss -lunH 2>/dev/null | awk '{{print $4}}' | grep -vE '^(127\\.|\\[::1\\]|::1)' | sed 's/.*://' | sort -un); do $S ufw allow \"$p\"/udp >/dev/null; done; $S ufw allow {}/tcp >/dev/null && $S ufw --force enable",
+            r.ssh_port
+        ),
+        Fix::Fail2ban => format!("{apt} install -y -q fail2ban && $S systemctl enable --now fail2ban"),
+        Fix::AutoUpdates => format!("{apt} install -y -q unattended-upgrades && printf 'APT::Periodic::Update-Package-Lists \"1\";\\nAPT::Periodic::Unattended-Upgrade \"1\";\\n' | $S tee /etc/apt/apt.conf.d/20auto-upgrades >/dev/null"),
+        Fix::Update => update_cmd(&r.manager),
+        Fix::Reboot => "$S systemctl reboot || $S reboot".to_string(),
+    };
+    format!("{SUDO}{body}")
+}
+
+pub fn update_cmd(manager: &str) -> String {
+    if manager == "dnf" {
+        "$S dnf -y upgrade".into()
+    } else {
+        "$S env DEBIAN_FRONTEND=noninteractive apt-get update -q >/dev/null && $S env DEBIAN_FRONTEND=noninteractive apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade".into()
+    }
+}
+
+fn undo_cmd(fix: Fix) -> Option<&'static str> {
+    match fix {
+        Fix::KeysOnly => Some("$S rm -f /etc/ssh/sshd_config.d/10-burrow-keys.conf; $S systemctl reload ssh 2>/dev/null || $S systemctl reload sshd"),
+        Fix::NoRootPassword => Some("$S rm -f /etc/ssh/sshd_config.d/10-burrow-root.conf; $S systemctl reload ssh 2>/dev/null || $S systemctl reload sshd"),
+        Fix::Firewall => Some("$S ufw --force disable"),
+        _ => None,
+    }
+}
+
+pub fn upgraded(out: &str) -> Option<u32> {
+    for line in out.lines() {
+        if let Some(i) = line.find(" upgraded,") {
+            return line[..i].trim().rsplit(' ').next()?.parse().ok();
+        }
+        if line.trim() == "Nothing to do." || line.contains("Nothing to do.") {
+            return Some(0);
+        }
+    }
+    None
+}
+
+pub async fn check(host: Host, vault: Vault) -> Result<Report> {
+    let out = job::sh(&host, &vault, &format!("{SUDO}{CHECK_CMD}"), 60).await?;
+    Ok(parse_report(&out.stdout))
+}
+
+pub async fn apply(host: Host, vault: Vault, fix: Fix, r: Report) -> Result<String> {
+    let c = job::connect(&host, &vault).await?;
+    let out = match ssh::exec(&c.handle, &fix_cmd(fix, &r), Duration::from_secs(1800), None).await {
+        Err(_) if fix == Fix::Reboot => return Ok("The server is restarting.".into()),
+        r => r?,
+    };
+    if out.exit_code != Some(0) && fix != Fix::Reboot {
+        let e = if out.stderr.trim().is_empty() { out.stdout.trim().to_string() } else { out.stderr.trim().to_string() };
+        bail!("{}", e.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
+    }
+    if let Some(undo) = undo_cmd(fix) {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if let Err(e) = tokio::time::timeout(Duration::from_secs(25), ssh::connect(&host, &vault)).await.map_err(|_| anyhow!("timed out")).and_then(|r| r) {
+            let _ = ssh::exec(&c.handle, &format!("{SUDO}{undo}"), Duration::from_secs(60), None).await;
+            bail!("Burrow could not log in again after the change ({e}), so it put the old setting back.");
+        }
+    }
+    Ok(match fix {
+        Fix::Update => match upgraded(&out.stdout) {
+            Some(0) => "Everything was already up to date.".into(),
+            Some(n) => format!("Installed {n} updates."),
+            None => "Updates installed.".into(),
+        },
+        Fix::Reboot => "The server is restarting.".into(),
+        _ => "Done.".into(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuthKey {
+    pub line: String,
+    pub blob: String,
+    pub kind: String,
+    pub comment: String,
+    pub fingerprint: String,
+}
+
+pub fn parse_authorized(text: &str) -> Vec<AuthKey> {
+    let mut v = vec![];
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = t.split_whitespace().collect();
+        let Some(i) = words.iter().position(|w| w.starts_with("ssh-") || w.starts_with("ecdsa-") || w.starts_with("sk-")) else { continue };
+        let Some(blob) = words.get(i + 1) else { continue };
+        let key_text = format!("{} {}", words[i], blob);
+        let fingerprint = russh::keys::PublicKey::from_openssh(&key_text).map(|k| k.fingerprint(russh::keys::HashAlg::Sha256).to_string()).unwrap_or_default();
+        v.push(AuthKey { line: t.to_string(), blob: blob.to_string(), kind: words[i].to_string(), comment: words[i + 2..].join(" "), fingerprint });
+    }
+    v
+}
+
+pub fn key_blob(public_key: &str) -> Option<String> {
+    let words: Vec<&str> = public_key.split_whitespace().collect();
+    let i = words.iter().position(|w| w.starts_with("ssh-") || w.starts_with("ecdsa-") || w.starts_with("sk-"))?;
+    words.get(i + 1).map(|s| s.to_string())
+}
+
+fn safe_blob(b: &str) -> bool {
+    !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+}
+
+pub fn remove_key_cmd(blob: &str) -> Result<String> {
+    if !safe_blob(blob) {
+        bail!("That key looks odd, so Burrow won't touch it");
+    }
+    Ok(format!("cp ~/.ssh/authorized_keys ~/.ssh/authorized_keys.burrow-bak && {{ grep -vF '{blob}' ~/.ssh/authorized_keys.burrow-bak > ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; }}"))
+}
+
+pub async fn read_keys(host: Host, vault: Vault) -> Result<Vec<AuthKey>> {
+    let out = job::sh(&host, &vault, "cat ~/.ssh/authorized_keys 2>/dev/null; true", 30).await?;
+    Ok(parse_authorized(&out.stdout))
+}
+
+#[derive(Clone, Debug)]
+pub struct Rotated {
+    pub host_id: String,
+    pub result: std::result::Result<(), String>,
+}
+
+pub async fn rotate(hosts: Vec<Host>, vault: Vault, old: SshKey, new: SshKey) -> Result<Vec<Rotated>> {
+    let old_blob = key_blob(&old.public_key).ok_or_else(|| anyhow!("The old key has no public part"))?;
+    let mut cur = vault.clone();
+    cur.keys.push(new.clone());
+    let mut out = vec![];
+    for h in hosts {
+        let r: Result<()> = async {
+            let c = job::connect(&h, &cur).await?;
+            let r = ssh::install_public_key(&c.handle, &new.public_key).await?;
+            if r.exit_code != Some(0) {
+                bail!("Could not add the new key: {}", r.stderr.trim());
+            }
+            let mut h2 = h.clone();
+            h2.key_id = new.id.clone();
+            let c2 = tokio::time::timeout(Duration::from_secs(25), ssh::connect(&h2, &cur)).await.map_err(|_| anyhow!("The new key did not work in time"))??;
+            let r = ssh::exec(&c2.handle, &remove_key_cmd(&old_blob)?, Duration::from_secs(20), None).await?;
+            if r.exit_code != Some(0) {
+                bail!("The new key works, but the old one could not be removed: {}", r.stderr.trim());
+            }
+            Ok(())
+        }
+        .await;
+        if r.is_ok() {
+            if let Some(x) = cur.hosts.iter_mut().find(|x| x.id == h.id) {
+                x.key_id = new.id.clone();
+            }
+        }
+        out.push(Rotated { host_id: h.id.clone(), result: r.map_err(|e| e.to_string()) });
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+pub struct SecurityState {
+    pub reports: HashMap<String, Job<Report>>,
+    pub fixing: HashMap<String, (Fix, Job<String>)>,
+    pub confirm: Option<(String, Fix)>,
+    pub keys: HashMap<String, Job<Vec<AuthKey>>>,
+    pub remove: Option<(String, AuthKey)>,
+    pub removing: Job<String>,
+    pub update_all: Option<Job<Vec<(String, std::result::Result<String, String>)>>>,
+    pub confirm_all: bool,
+    pub rotate: Option<String>,
+    pub rotating: Option<(String, String, Job<Vec<Rotated>>)>,
+    pub applied: bool,
+}
+
+fn host_of(app: &App, id: &str) -> Option<Host> {
+    app.vault.host_by_id(id).cloned()
+}
+
+fn start_check(app: &mut App, id: &str) {
+    let Some(h) = host_of(app, id) else { return };
+    let vault = app.vault.clone();
+    let job = app.pages.security.reports.entry(id.to_string()).or_default().clone();
+    job.start(&app.shared.rt, &app.shared.ctx, check(h, vault));
+}
+
+pub fn page(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Security").size(20.0).color(pal::TEXT()));
+            ui.label(RichText::new("Checks how each server is protected and fixes what's missing in one click. Burrow makes sure it can still log in after every change.").color(pal::MUTED()));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let busy = app.pages.security.update_all.as_ref().is_some_and(|j| j.running());
+            if ui.add_enabled(!busy && !app.vault.hosts.is_empty(), kit::primary_button("Update all servers")).clicked() {
+                app.pages.security.confirm_all = true;
+            }
+            if ui.button(format!("{}  Check all", icon::SHIELD_CHECK)).clicked() {
+                let ids: Vec<String> = app.vault.hosts.iter().map(|h| h.id.clone()).collect();
+                for id in ids {
+                    start_check(app, &id);
+                }
+            }
+        });
+    });
+    ui.add_space(8.0);
+    update_all_ui(app, ui);
+    let hosts = app.vault.hosts.clone();
+    let mut check_ids = vec![];
+    let mut read_keys_for = None;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        keys_card(app, ui);
+        ui.add_space(8.0);
+        for h in &hosts {
+            let job = app.pages.security.reports.get(&h.id).cloned();
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    kit::avatar(ui, &h.initials(), kit::host_color(h), 28.0);
+                    ui.label(RichText::new(h.display_name()).strong().color(pal::TEXT()));
+                    let summary = job.as_ref().and_then(|j| j.result()).and_then(|r| r.ok()).map(|r| findings(&r, h).iter().filter(|f| !f.ok).count());
+                    match summary {
+                        Some(0) => {
+                            ui.label(RichText::new(format!("{}  All good", icon::CHECK_CIRCLE)).color(pal::OK()));
+                        }
+                        Some(n) => {
+                            ui.label(RichText::new(format!("{}  {n} to look at", icon::WARNING)).color(pal::WARN()));
+                        }
+                        None => {}
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let running = job.as_ref().is_some_and(|j| j.running());
+                        if running {
+                            ui.spinner();
+                        } else if ui.button(if job.is_some() { "Check again" } else { "Check" }).clicked() {
+                            check_ids.push(h.id.clone());
+                        }
+                        if ui.button(format!("{}  Who can log in", icon::KEY)).clicked() {
+                            read_keys_for = Some(h.id.clone());
+                        }
+                    });
+                });
+                if let Some(Err(e)) = job.as_ref().and_then(|j| j.result()) {
+                    ui.label(RichText::new(e).size(12.5).color(pal::DANGER()));
+                }
+                if let Some(Ok(r)) = job.as_ref().and_then(|j| j.result()) {
+                    findings_ui(app, ui, h, &r);
+                }
+                authorized_ui(app, ui, h);
+            });
+            ui.add_space(6.0);
+        }
+        if hosts.is_empty() {
+            ui.label(RichText::new("Add a host first.").color(pal::MUTED()));
+        }
+    });
+    for id in check_ids {
+        start_check(app, &id);
+    }
+    if let Some(id) = read_keys_for {
+        if let Some(h) = host_of(app, &id) {
+            let vault = app.vault.clone();
+            let job = app.pages.security.keys.entry(id).or_default().clone();
+            job.start(&app.shared.rt, &app.shared.ctx, read_keys(h, vault));
+        }
+    }
+    dialogs(app, ui.ctx());
+}
+
+fn findings_ui(app: &mut App, ui: &mut egui::Ui, h: &Host, r: &Report) {
+    let fixing = app.pages.security.fixing.get(&h.id).cloned();
+    let busy = fixing.as_ref().is_some_and(|(_, j)| j.running());
+    for f in findings(r, h) {
+        ui.horizontal(|ui| {
+            let (mark, color) = if f.ok { (icon::CHECK_CIRCLE, pal::OK()) } else { (icon::WARNING, pal::WARN()) };
+            ui.label(RichText::new(mark).color(color));
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&f.title).color(pal::TEXT()));
+                if !f.ok {
+                    ui.label(RichText::new(&f.detail).size(11.5).color(pal::MUTED()));
+                }
+            });
+            if let Some(fix) = f.fix {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!busy, egui::Button::new(fix.label())).clicked() {
+                        app.pages.security.confirm = Some((h.id.clone(), fix));
+                    }
+                });
+            }
+        });
+    }
+    if let Some((fix, j)) = fixing {
+        if j.running() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(format!("{}...", fix.label())).color(pal::ACCENT()));
+            });
+        }
+        match j.result() {
+            Some(Ok(m)) => {
+                ui.label(RichText::new(format!("{}: {m}", fix.label())).size(12.5).color(pal::OK()));
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("{}: {e}", fix.label())).size(12.5).color(pal::DANGER()));
+            }
+            None => {}
+        }
+    }
+}
+
+fn authorized_ui(app: &mut App, ui: &mut egui::Ui, h: &Host) {
+    let Some(job) = app.pages.security.keys.get(&h.id).cloned() else { return };
+    ui.add_space(4.0);
+    ui.label(RichText::new("Keys that can log in as this user").strong().size(12.5).color(pal::TEXT()));
+    if job.running() {
+        ui.spinner();
+        return;
+    }
+    match job.result() {
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
+        }
+        Some(Ok(list)) => {
+            if list.is_empty() {
+                ui.label(RichText::new("No keys: only passwords work for this user.").size(12.0).color(pal::MUTED()));
+            }
+            let used = app.vault.keys.iter().find(|k| k.id == h.key_id).and_then(|k| key_blob(&k.public_key));
+            for k in list {
+                let known = app.vault.keys.iter().find(|x| key_blob(&x.public_key).as_deref() == Some(k.blob.as_str()));
+                ui.horizontal(|ui| {
+                    let (text, color) = match known {
+                        Some(x) => (format!("{}  {} (in your Keychain)", icon::KEY, x.name), pal::TEXT()),
+                        None => (format!("{}  Unknown key {}", icon::QUESTION, if k.comment.is_empty() { k.kind.clone() } else { k.comment.clone() }), pal::WARN()),
+                    };
+                    ui.label(RichText::new(text).size(12.5).color(color)).on_hover_text(&k.fingerprint);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if used.as_deref() == Some(k.blob.as_str()) {
+                            ui.label(RichText::new("Burrow logs in with this one").size(11.5).color(pal::MUTED()));
+                        } else if ui.small_button("Remove").clicked() {
+                            app.pages.security.remove = Some((h.id.clone(), k.clone()));
+                        }
+                    });
+                });
+            }
+        }
+        None => {}
+    }
+    match app.pages.security.removing.result() {
+        Some(Ok(m)) => {
+            ui.label(RichText::new(m).size(12.0).color(pal::OK()));
+        }
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
+        }
+        None => {}
+    }
+}
+
+fn keys_card(app: &mut App, ui: &mut egui::Ui) {
+    if app.vault.keys.is_empty() {
+        return;
+    }
+    if let Some((old_id, new_id, job)) = app.pages.security.rotating.clone() {
+        if let Some(Ok(list)) = job.result() {
+            if !app.pages.security.applied {
+                app.pages.security.applied = true;
+                for r in list.iter().filter(|r| r.result.is_ok()) {
+                    if let Some(h) = app.vault.hosts.iter_mut().find(|h| h.id == r.host_id && h.key_id == old_id) {
+                        h.key_id = new_id.clone();
+                    }
+                }
+                app.save();
+            }
+        }
+    }
+    kit::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(format!("{}  Replace a key everywhere", icon::KEY)).strong().color(pal::TEXT()));
+        ui.label(RichText::new("If a key may have leaked or is old, Burrow makes a new one, puts it on every server that uses the old key, checks it works and only then removes the old one.").size(12.0).color(pal::MUTED()));
+        for k in app.vault.keys.clone() {
+            let users = app.vault.hosts.iter().filter(|h| h.key_id == k.id).count();
+            if users == 0 {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}  used by {users} server{}", k.name, if users == 1 { "" } else { "s" })).color(pal::TEXT()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let busy = app.pages.security.rotating.as_ref().is_some_and(|(_, _, j)| j.running());
+                    if ui.add_enabled(!busy, egui::Button::new("Replace")).clicked() {
+                        app.pages.security.rotate = Some(k.id.clone());
+                    }
+                });
+            });
+        }
+        if let Some((_, _, job)) = &app.pages.security.rotating {
+            if job.running() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Replacing the key on each server...");
+                });
+            }
+            match job.result() {
+                Some(Ok(list)) => {
+                    for r in list {
+                        let name = app.vault.host_by_id(&r.host_id).map(|h| h.display_name()).unwrap_or_default();
+                        match r.result {
+                            Ok(()) => ui.label(RichText::new(format!("{}  {name}: new key in use, old key removed", icon::CHECK_CIRCLE)).size(12.5).color(pal::OK())),
+                            Err(e) => ui.label(RichText::new(format!("{}  {name}: {e}", icon::WARNING)).size(12.5).color(pal::DANGER())),
+                        };
+                    }
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).color(pal::DANGER()));
+                }
+                None => {}
+            }
+        }
+    });
+}
+
+fn update_all_ui(app: &mut App, ui: &mut egui::Ui) {
+    let Some(job) = app.pages.security.update_all.clone() else { return };
+    kit::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Updating all servers").strong().color(pal::TEXT()));
+            if job.running() {
+                ui.spinner();
+                ui.label(RichText::new("one at a time, production servers last").size(12.0).color(pal::MUTED()));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !job.running() && ui.small_button(icon::X).clicked() {
+                    app.pages.security.update_all = None;
+                }
+            });
+        });
+        if let Some(r) = job.result() {
+            match r {
+                Ok(list) => {
+                    for (name, res) in list {
+                        match res {
+                            Ok(m) => ui.label(RichText::new(format!("{}  {name}: {m}", icon::CHECK_CIRCLE)).size(12.5).color(pal::OK())),
+                            Err(e) => ui.label(RichText::new(format!("{}  {name}: {e}", icon::WARNING)).size(12.5).color(pal::DANGER())),
+                        };
+                    }
+                }
+                Err(e) => {
+                    ui.label(RichText::new(e).color(pal::DANGER()));
+                }
+            }
+        }
+    });
+    ui.add_space(8.0);
+}
+
+pub async fn update_all(mut hosts: Vec<Host>, vault: Vault) -> Result<Vec<(String, std::result::Result<String, String>)>> {
+    hosts.sort_by_key(|h| h.production);
+    let mut out = vec![];
+    for h in hosts {
+        let r: Result<String> = async {
+            let rep = check(h.clone(), vault.clone()).await?;
+            if !rep.sudo {
+                bail!("needs sudo without a password");
+            }
+            if rep.manager.is_empty() {
+                bail!("Burrow updates only apt and dnf systems");
+            }
+            let msg = apply(h.clone(), vault.clone(), Fix::Update, rep).await?;
+            let after = check(h.clone(), vault.clone()).await.ok();
+            Ok(if after.is_some_and(|a| a.reboot) { format!("{msg} It needs a restart.") } else { msg })
+        }
+        .await;
+        out.push((h.display_name(), r.map_err(|e| e.to_string())));
+    }
+    Ok(out)
+}
+
+fn dialogs(app: &mut App, ctx: &egui::Context) {
+    if let Some((id, fix)) = app.pages.security.confirm.clone() {
+        let Some(h) = host_of(app, &id) else {
+            app.pages.security.confirm = None;
+            return;
+        };
+        let mut answer = None;
+        egui::Window::new(format!("{} on {}", fix.label(), h.display_name())).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.label(fix.explain());
+            if h.production {
+                ui.label(RichText::new("This is a production server.").color(pal::DANGER()));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(kit::primary_button(fix.label())).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if answer == Some(true) {
+            let report = app.pages.security.reports.get(&id).and_then(|j| j.result()).and_then(|r| r.ok()).unwrap_or_default();
+            let job: Job<String> = Job::default();
+            let vault = app.vault.clone();
+            let (h2, v2, check_job) = (h.clone(), vault.clone(), app.pages.security.reports.entry(id.clone()).or_default().clone());
+            let (rt, ctx2) = (app.shared.rt.clone(), app.shared.ctx.clone());
+            job.start(&app.shared.rt, &app.shared.ctx, async move {
+                let r = apply(h2.clone(), v2.clone(), fix, report).await;
+                if fix != Fix::Reboot {
+                    check_job.start(&rt, &ctx2, check(h2, v2));
+                }
+                r
+            });
+            app.pages.security.fixing.insert(id.clone(), (fix, job));
+        }
+        if answer.is_some() {
+            app.pages.security.confirm = None;
+        }
+    }
+    if let Some((id, key)) = app.pages.security.remove.clone() {
+        let mut answer = None;
+        egui::Window::new("Remove key").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.label(format!("Whoever has this key can no longer log in. Burrow keeps a copy of the old list in ~/.ssh/authorized_keys.burrow-bak.\n\n{} {}", key.kind, key.comment));
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Remove").color(egui::Color32::WHITE)).fill(pal::DANGER())).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if answer == Some(true) {
+            if let Some(h) = host_of(app, &id) {
+                let vault = app.vault.clone();
+                let list_job = app.pages.security.keys.entry(id.clone()).or_default().clone();
+                let (rt, ctx2) = (app.shared.rt.clone(), app.shared.ctx.clone());
+                app.pages.security.removing.start(&app.shared.rt, &app.shared.ctx, async move {
+                    job::sh_ok(&h, &vault, &remove_key_cmd(&key.blob)?, 30).await?;
+                    list_job.start(&rt, &ctx2, read_keys(h, vault));
+                    Ok("Key removed.".to_string())
+                });
+            }
+        }
+        if answer.is_some() {
+            app.pages.security.remove = None;
+        }
+    }
+    if app.pages.security.confirm_all {
+        let mut answer = None;
+        egui::Window::new("Update all servers").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            let prod = app.vault.hosts.iter().filter(|h| h.production).count();
+            ui.label(format!("Burrow installs waiting updates on all {} servers, one at a time{}. Services may restart for a moment. Servers that need a restart are only marked, not restarted.", app.vault.hosts.len(), if prod > 0 { format!(", the {prod} production ones last") } else { String::new() }));
+            ui.horizontal(|ui| {
+                if ui.add(kit::primary_button("Update all")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if answer == Some(true) {
+            let job = Job::default();
+            job.start(&app.shared.rt, &app.shared.ctx, update_all(app.vault.hosts.clone(), app.vault.clone()));
+            app.pages.security.update_all = Some(job);
+        }
+        if answer.is_some() {
+            app.pages.security.confirm_all = false;
+        }
+    }
+    if let Some(old_id) = app.pages.security.rotate.clone() {
+        let mut answer = None;
+        let old = app.vault.keys.iter().find(|k| k.id == old_id).cloned();
+        let users: Vec<Host> = app.vault.hosts.iter().filter(|h| h.key_id == old_id).cloned().collect();
+        egui::Window::new("Replace key").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.label(format!("Burrow creates a new key and puts it on {} server{}: {}. Where the new key works, the old one is removed from the server and Burrow switches to the new key. The old key stays in your Keychain until you delete it.", users.len(), if users.len() == 1 { "" } else { "s" }, users.iter().map(|h| h.display_name()).collect::<Vec<_>>().join(", ")));
+            ui.horizontal(|ui| {
+                if ui.add(kit::primary_button("Replace")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if answer == Some(true) {
+            if let Some(old) = old {
+                let kind = old.public_key.split_whitespace().next().unwrap_or("ssh-ed25519");
+                let kind = if kind.contains("rsa") { "rsa" } else if kind.contains("ecdsa") { "ecdsa" } else { "ed25519" };
+                match ssh::generate_key(&format!("{} {}", old.name, chrono::Local::now().format("%Y-%m-%d")), kind) {
+                    Ok(new) => {
+                        app.vault.keys.push(new.clone());
+                        app.save();
+                        let job = Job::default();
+                        let new_id = new.id.clone();
+                        job.start(&app.shared.rt, &app.shared.ctx, rotate(users, app.vault.clone(), old, new));
+                        app.pages.security.applied = false;
+                        app.pages.security.rotating = Some((old_id.clone(), new_id, job));
+                    }
+                    Err(e) => app.toast(e.to_string(), false),
+                }
+            }
+        }
+        if answer.is_some() {
+            app.pages.security.rotate = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_security_report() {
+        let out = "pass=yes\nroot=yes\nport=2222\nufw=inactive\nf2b=missing\npm=apt\nauto=off\nupdates=12\nsecurity=3\nreboot=yes\nsudo=yes\nkeys=1\n";
+        let r = parse_report(out);
+        assert_eq!(r.ssh_port, 2222);
+        let h = Host { username: "deploy".into(), key_id: "k".into(), ..Default::default() };
+        let f = findings(&r, &h);
+        let fixes: Vec<Fix> = f.iter().filter_map(|x| x.fix).collect();
+        assert_eq!(fixes, [Fix::KeysOnly, Fix::NoRootPassword, Fix::Firewall, Fix::Fail2ban, Fix::AutoUpdates, Fix::Update, Fix::Reboot]);
+        assert!(f.iter().any(|x| x.title == "12 updates waiting, 3 of them for security"));
+        let pw = Host { username: "root".into(), ..Default::default() };
+        let f = findings(&r, &pw);
+        assert!(!f.iter().any(|x| x.fix == Some(Fix::KeysOnly) || x.fix == Some(Fix::NoRootPassword)));
+        assert!(fix_cmd(Fix::Firewall, &r).contains("ufw allow 2222/tcp"));
+        assert_eq!(parse_report("pass=no\nkbd=yes\n").password_login, Some(true));
+        assert_eq!(parse_report("kbd=yes\npass=no\n").password_login, Some(true));
+        assert_eq!(parse_report("pass=no\nkbd=no\n").password_login, Some(false));
+        let nosudo = parse_report("pass=no\nufw=active\nf2b=active\npm=apt\nauto=on\nupdates=0\n");
+        assert!(findings(&nosudo, &h).iter().all(|x| x.fix.is_none()));
+    }
+
+    #[test]
+    fn reads_authorized_keys() {
+        let k = ssh::generate_key("me@laptop", "ed25519").unwrap();
+        let text = format!("# comment\n{}\ncommand=\"echo hi\",no-pty {} other key\n", k.public_key, k.public_key.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+        let list = parse_authorized(&text);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].fingerprint, k.fingerprint);
+        assert_eq!(list[1].comment, "other key");
+        assert_eq!(key_blob(&k.public_key).as_deref(), Some(list[0].blob.as_str()));
+        assert!(remove_key_cmd("abc'; rm -rf ~").is_err());
+        assert!(remove_key_cmd(&list[0].blob).unwrap().contains("grep -vF"));
+    }
+
+    #[test]
+    fn counts_upgrades() {
+        assert_eq!(upgraded("Reading...\n7 upgraded, 0 newly installed, 0 to remove and 2 not upgraded.\n"), Some(7));
+        assert_eq!(upgraded("Nothing to do.\nComplete!"), Some(0));
+        assert_eq!(upgraded("whatever"), None);
+    }
+}
