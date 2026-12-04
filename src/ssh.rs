@@ -22,6 +22,8 @@ pub struct SeenKey {
 pub struct ClientHandler {
     expected: Option<Vec<String>>,
     seen: Arc<Mutex<Option<SeenKey>>>,
+    banner: Arc<Mutex<String>>,
+    open_login: bool,
     /// The jump host session this connection is tunnelled through. The handler
     /// lives exactly as long as this session, so the jump connection stays open
     /// while needed and closes with it.
@@ -45,6 +47,62 @@ impl client::Handler for ClientHandler {
             None => true,
         })
     }
+
+    async fn auth_banner(&mut self, banner: &str, _session: &mut client::Session) -> Result<(), Self::Error> {
+        let mut seen = self.banner.lock().unwrap();
+        if let (true, Some(url)) = (self.open_login, tailscale_login_url(banner)) {
+            if !seen.contains(&url) {
+                crate::files::open_with_system(&url);
+            }
+        }
+        if seen.len() < 64 * 1024 {
+            seen.push_str(banner);
+        }
+        Ok(())
+    }
+}
+
+static QUIET_EVERYWHERE: AtomicBool = AtomicBool::new(false);
+
+tokio::task_local! {
+    static QUIET: bool;
+}
+
+pub fn quiet_everywhere() {
+    QUIET_EVERYWHERE.store(true, Ordering::Relaxed);
+}
+
+pub async fn quietly<F: std::future::Future>(f: F) -> F::Output {
+    QUIET.scope(true, f).await
+}
+
+fn quiet() -> bool {
+    QUIET_EVERYWHERE.load(Ordering::Relaxed) || QUIET.try_with(|q| *q).unwrap_or(false)
+}
+
+fn tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v) => v.octets()[0] == 100 && v.octets()[1] & 0xc0 == 64,
+        std::net::IpAddr::V6(v) => v.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+fn tailscale_name(address: &str) -> bool {
+    let a = address.trim().trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    match a.parse::<std::net::IpAddr>() {
+        Ok(ip) => tailscale_ip(ip),
+        Err(_) => a.ends_with(".ts.net"),
+    }
+}
+
+fn tailscale_login_url(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|w| w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .find(|w| {
+            w.starts_with("https://login.tailscale.com/a/")
+                && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_/.:".contains(c))
+        })
+        .map(str::to_string)
 }
 
 pub type SshHandle = Handle<ClientHandler>;
@@ -100,6 +158,19 @@ fn default_key_files() -> Vec<std::path::PathBuf> {
         .map(|f| home.join(".ssh").join(f))
         .filter(|p| p.exists())
         .collect()
+}
+
+async fn try_none(handle: &mut SshHandle, user: &str, banner: &Mutex<String>, tailscale: bool, quiet: bool) -> Result<bool> {
+    let wait = if tailscale && !quiet { 120 } else { 15 };
+    match tokio::time::timeout(Duration::from_secs(wait), handle.authenticate_none(user)).await {
+        Ok(r) => Ok(r?.success()),
+        Err(_) => match tailscale.then(|| tailscale_login_url(&banner.lock().unwrap())).flatten() {
+            Some(url) if quiet => bail!("Tailscale is waiting for you to approve this login: {url} Approve it or connect to this server from Burrow, then try again."),
+            Some(url) => bail!("Tailscale is waiting for you to approve this login. Open {url}, approve it and connect again."),
+            None if wait >= 60 => bail!("The server did not answer the login in {} minutes", wait / 60),
+            None => bail!("The server did not answer the login in {wait} seconds"),
+        },
+    }
 }
 
 async fn try_key(handle: &mut SshHandle, user: &str, key: PrivateKey) -> Result<bool> {
@@ -199,6 +270,9 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
         Some(c.handle)
     };
     let seen = Arc::new(Mutex::new(None));
+    let banner = Arc::new(Mutex::new(String::new()));
+    let quiet = quiet();
+    let tailscale = Arc::new(AtomicBool::new(jump.is_some() && tailscale_name(address)));
     let config = client::Config {
         inactivity_timeout: None,
         keepalive_interval: if host.keepalive_secs > 0 {
@@ -210,7 +284,7 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
         ..Default::default()
     };
     let addr = (address.to_string(), host.port);
-    let (expected2, seen2) = (expected.clone(), seen.clone());
+    let (expected2, seen2, banner2, ts2) = (expected.clone(), seen.clone(), banner.clone(), tailscale.clone());
     let res = tokio::time::timeout(Duration::from_secs(15), async move {
         match jump {
             Some(jump) => {
@@ -218,7 +292,8 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
                 let ch = jump
                     .channel_open_direct_tcpip(addr.0.clone(), addr.1 as u32, "127.0.0.1", 0)
                     .await?;
-                let handler = ClientHandler { expected: expected2, seen: seen2, _jump: Some(jump) };
+                let open_login = !quiet && ts2.load(Ordering::Relaxed);
+                let handler = ClientHandler { expected: expected2, seen: seen2, banner: banner2, open_login, _jump: Some(jump) };
                 client::connect_stream(Arc::new(config), ch.into_stream(), handler).await
             }
             None => {
@@ -227,7 +302,9 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
                 // of ms of typing lag). Interactive SSH needs TCP_NODELAY, as OpenSSH sets.
                 let sock = tokio::net::TcpStream::connect(addr).await.map_err(russh::Error::from)?;
                 let _ = sock.set_nodelay(true);
-                let handler = ClientHandler { expected: expected2, seen: seen2, _jump: None };
+                let ts = sock.peer_addr().is_ok_and(|a| tailscale_ip(a.ip()));
+                ts2.store(ts, Ordering::Relaxed);
+                let handler = ClientHandler { expected: expected2, seen: seen2, banner: banner2, open_login: ts && !quiet, _jump: None };
                 client::connect_stream(Arc::new(config), sock, handler).await
             }
         }
@@ -257,9 +334,9 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
         host.username.trim().to_string()
     };
     let mut tried: Vec<&str> = vec![];
-    let mut ok = false;
+    let mut ok = try_none(&mut handle, &user, &banner, tailscale.load(Ordering::Relaxed), quiet).await?;
 
-    if !host.key_id.is_empty() {
+    if !ok && !host.key_id.is_empty() {
         tried.push("saved key");
         let k = vault
             .keys
@@ -989,6 +1066,35 @@ async fn socks5_handshake(s: &mut tokio::net::TcpStream) -> Result<(String, u16)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tailscale_login_link_is_found_only_when_safe() {
+        let banner = "# Tailscale SSH requires an additional check.\n# To authenticate, visit: https://login.tailscale.com/a/l47292ea2d949c\n";
+        assert_eq!(super::tailscale_login_url(banner).as_deref(), Some("https://login.tailscale.com/a/l47292ea2d949c"));
+        assert_eq!(super::tailscale_login_url("visit https://login.tailscale.com/a/abc123.").as_deref(), Some("https://login.tailscale.com/a/abc123"));
+        assert_eq!(super::tailscale_login_url("visit https://evil.example/a/abc"), None);
+        assert_eq!(super::tailscale_login_url("https://login.tailscale.com/a/x\"&calc"), None);
+        assert_eq!(super::tailscale_login_url("Welcome to Ubuntu"), None);
+    }
+
+    #[test]
+    fn opens_tailscale_links_only_for_tailnet_hosts() {
+        for a in ["100.64.0.1", "100.101.102.103", "100.127.255.254", "fd7a:115c:a1e0::1", "[fd7a:115c:a1e0:ab12::5]", "web.tail1234.ts.net", "WEB.TAIL1234.TS.NET."] {
+            assert!(super::tailscale_name(a), "{a}");
+        }
+        for a in ["100.63.255.255", "100.128.0.1", "10.0.0.5", "192.168.1.10", "evil.example", "ts.net.evil.example", "fd7a:115c:a1e1::1", "myts.net"] {
+            assert!(!super::tailscale_name(a), "{a}");
+        }
+        assert!(super::tailscale_ip("::ffff:100.100.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn background_work_is_quiet() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert!(!super::quiet());
+        assert!(rt.block_on(super::quietly(async { super::quiet() })));
+        assert!(!super::quiet());
+    }
+
     #[test]
     fn operands_never_look_like_options() {
         assert_eq!(super::operand("-rf"), "'./-rf'");
