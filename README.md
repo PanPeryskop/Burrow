@@ -51,7 +51,7 @@ Burrow checks for new versions when it starts and shows an **Update** button whe
 
 ## Getting started
 
-1. Click **New host**, enter the server address, your username and a password or key, and save.
+1. Click **New host**, enter the server address, your username and a password or key, and save. For Tailscale SSH you need neither: your tailnet decides who may log in.
 2. Click the host to open a terminal, or right-click it for files and more.
 3. Use the sidebar for apps, monitoring, keys, tunnels, snippets and settings.
 

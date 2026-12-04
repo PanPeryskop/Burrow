@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.3
+
+### Connecting
+- Burrow logs in to servers that need no password or key, such as Tailscale SSH, where your tailnet decides who may log in. Leave the password and key empty and connect.
+- When Tailscale asks you to approve a login in the browser, Burrow opens the approval page for you and waits up to 2 minutes. If you don't approve in time, the error shows the link.
+- Burrow opens the approval page only for servers in your tailnet and only when you connect yourself. Alerts, scheduled backups and agents never open the browser: they show the link in the error instead.
+
 ## 0.7.2
 
 ### Fixes
