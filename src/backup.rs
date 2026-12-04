@@ -339,7 +339,9 @@ pub fn start(app: &mut App, job: &BackupJob, scheduled: bool) {
     };
     let (running, done, ctx, vault, job) = (st.running.clone(), st.done.clone(), app.shared.ctx.clone(), app.vault.clone(), job.clone());
     app.shared.rt.spawn(async move {
-        let r = tokio::time::timeout(Duration::from_secs(6 * 3600), run(job.clone(), host, vault)).await.unwrap_or_else(|_| Err(anyhow!("Took longer than 6 hours")));
+        let work = run(job.clone(), host, vault);
+        let work = async move { if scheduled { crate::ssh::quietly(work).await } else { work.await } };
+        let r = tokio::time::timeout(Duration::from_secs(6 * 3600), work).await.unwrap_or_else(|_| Err(anyhow!("Took longer than 6 hours")));
         let (ok, note) = match r {
             Ok(n) => (true, n),
             Err(e) => (false, e.to_string()),

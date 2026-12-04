@@ -165,6 +165,7 @@ fn tools_json() -> Value {
 }
 
 pub fn serve() {
+    crate::ssh::quiet_everywhere();
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need: Need::Read, rec: crate::undo::Recorder::new() };
     let helper = std::env::var_os("BURROW_AI_HELPER").is_some();

@@ -68,7 +68,7 @@ pub fn parse_status(host: &Host, out: &str, a: &AlertSettings) -> Vec<Problem> {
 }
 
 async fn check_host(host: Host, vault: Vault, a: AlertSettings) -> Vec<Problem> {
-    let r = tokio::time::timeout(Duration::from_secs(45), crate::job::sh(&host, &vault, STATUS_CMD, 30)).await;
+    let r = tokio::time::timeout(Duration::from_secs(45), crate::ssh::quietly(crate::job::sh(&host, &vault, STATUS_CMD, 30))).await;
     match r {
         Ok(Ok(out)) => parse_status(&host, &out.stdout, &a),
         Ok(Err(e)) if a.down => vec![Problem { key: format!("down:{}", host.id), text: format!("{} does not answer: {}", host.display_name(), first_line(&e.to_string())) }],
