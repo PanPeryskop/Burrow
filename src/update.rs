@@ -4,7 +4,8 @@
 //! (`/P /R`); the installer closes this window, upgrades in place and starts the
 //! new version. macOS and Linux: open the release page to download.
 
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 pub const REPO: &str = "PanPeryskop/burrow";
 
@@ -134,13 +135,20 @@ fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(30)).user_agent(concat!("Burrow/", env!("CARGO_PKG_VERSION"))).build()
 }
 
+fn download_agent() -> ureq::Agent {
+    let wait = std::time::Duration::from_secs(30);
+    ureq::AgentBuilder::new().timeout_connect(wait).timeout_read(wait).timeout_write(wait).user_agent(concat!("Burrow/", env!("CARGO_PKG_VERSION"))).build()
+}
+
+const MAX_INSTALLER: u64 = 300 * 1024 * 1024;
+
 impl Updater {
     pub fn get(&self) -> State {
-        self.state.lock().unwrap().clone()
+        self.state.lock().clone()
     }
 
     fn set(&self, s: State, ctx: &egui::Context) {
-        *self.state.lock().unwrap() = s;
+        *self.state.lock() = s;
         ctx.request_repaint();
     }
 
@@ -187,7 +195,7 @@ impl Updater {
                     anyhow::bail!("the signed checksum is for a different file than this release");
                 }
                 let expected = parse_checksum(&sums).ok_or_else(|| anyhow::anyhow!("the release has no valid checksum"))?;
-                let resp = agent().get(&url).call()?;
+                let resp = download_agent().get(&url).call()?;
                 let total: u64 = resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0);
                 let path = std::env::temp_dir().join(format!("burrow-{version}-setup.exe"));
                 let mut file = std::fs::File::create(&path)?;
@@ -203,8 +211,11 @@ impl Updater {
                     hasher.update(&buf[..n]);
                     file.write_all(&buf[..n])?;
                     done += n as u64;
-                    if total > 0 {
-                        me.set(State::Downloading { version: version.clone(), percent: (done * 100 / total) as u8 }, &ctx);
+                    if done > MAX_INSTALLER {
+                        anyhow::bail!("the download is larger than expected");
+                    }
+                    if let Some(percent) = (done * 100).checked_div(total) {
+                        me.set(State::Downloading { version: version.clone(), percent: percent as u8 }, &ctx);
                     }
                 }
                 drop(file);
@@ -280,7 +291,7 @@ pub fn pick_releases(list: &serde_json::Value, since: &str, upto: &str) -> Vec<R
 impl Notes {
     pub fn fetch(&self, ctx: &egui::Context, since: &str) {
         {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock();
             *s = NotesState { open: true, loading: true, releases: vec![], error: None };
         }
         let (state, ctx, since) = (self.state.clone(), ctx.clone(), since.to_string());
@@ -289,7 +300,7 @@ impl Notes {
                 let v: serde_json::Value = agent().get(&format!("https://api.github.com/repos/{REPO}/releases?per_page=30")).call()?.into_json()?;
                 Ok(pick_releases(&v, &since, env!("CARGO_PKG_VERSION")))
             })();
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock();
             s.loading = false;
             match res {
                 Ok(r) if !r.is_empty() => s.releases = r,

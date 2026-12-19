@@ -1,5 +1,3 @@
-//! The main window: tab bar, vault, terminal tabs, SFTP tabs, toasts, palette.
-
 use crate::files::{FilesCx, FilesTab};
 use crate::model::{self, Host, Vault};
 use crate::shared::{Shared, UiRequest};
@@ -38,6 +36,26 @@ pub enum Tab {
     Term { sess: u64, view: TermView, was_connected: bool, split: Option<(u64, TermView)> },
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TabKey {
+    Term(u64),
+    Files(u64),
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct SavedWindow {
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+pub fn saved_window() -> Option<SavedWindow> {
+    let text = std::fs::read_to_string(model::data_dir().join("window.json")).ok()?;
+    let w: SavedWindow = serde_json::from_str(&text).ok()?;
+    let sane = |v: f32, min: f32| v.is_finite() && (min..=16000.0).contains(&v);
+    (sane(w.width, 820.0) && sane(w.height, 520.0)).then_some(w)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum SnipThen {
     Paste,
@@ -57,6 +75,18 @@ pub struct HostEditor {
     pub show_pw: bool,
     pub tags: String,
     pub mac_job: crate::job::Job<String>,
+    pub before: Host,
+}
+
+impl HostEditor {
+    pub fn new(host: Host, is_new: bool) -> HostEditor {
+        let tags = host.tags.join(", ");
+        HostEditor { before: host.clone(), host, is_new, show_pw: false, tags, mac_job: Default::default() }
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.host != self.before || self.tags != self.before.tags.join(", ")
+    }
 }
 
 pub struct HeldCmd {
@@ -64,13 +94,27 @@ pub struct HeldCmd {
     pub send: Vec<u8>,
     pub command: String,
     pub reasons: Vec<&'static str>,
-    pub host: String,
+    pub hosts: Vec<(String, bool)>,
 }
 
+#[derive(Clone)]
 pub struct Toast {
+    pub id: u64,
     pub text: String,
     pub ok: bool,
     pub at: Instant,
+    pub time: String,
+}
+
+impl Toast {
+    fn new(text: impl Into<String>, ok: bool) -> Toast {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Toast { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), text: text.into(), ok, at: Instant::now(), time: chrono::Local::now().format("%H:%M").to_string() }
+    }
+
+    fn lasts(&self) -> Duration {
+        Duration::from_secs(if self.ok { 5 } else { 20 })
+    }
 }
 
 pub struct App {
@@ -93,6 +137,12 @@ pub struct App {
     pub list_view: bool,
     pub editor: Option<HostEditor>,
     pub toasts: Vec<Toast>,
+    recent: Vec<Toast>,
+    unseen_errors: bool,
+    pub confirm: Option<crate::confirm::Ask>,
+    window: Option<SavedWindow>,
+    window_checked: bool,
+    scrolled_tab: usize,
     palette: Option<(String, usize)>,
     pub side_panel: bool,
     pub side_tab: u8,
@@ -102,13 +152,13 @@ pub struct App {
     pub pages: crate::pages::PageState,
     drag_icon: Vec<u8>,
     pub updater: crate::update::Updater,
-    approval_seen: Option<u64>,
+    approval_seen: Option<(u64, Instant)>,
     paste_confirm: Option<(u64, String, bool)>,
     pub side_agents: std::collections::HashMap<u64, u64>,
     pub side_views: std::collections::HashMap<u64, TermView>,
     pub held: Option<HeldCmd>,
-    pub kept: std::sync::Arc<std::sync::Mutex<crate::persist::Manager>>,
-    pub certs: std::sync::Arc<std::sync::Mutex<crate::certs::Watch>>,
+    pub kept: std::sync::Arc<parking_lot::Mutex<crate::persist::Manager>>,
+    pub certs: std::sync::Arc<parking_lot::Mutex<crate::certs::Watch>>,
     started: Instant,
     pub sync: crate::lan_sync::Hub,
     pub ai: crate::ai::AiState,
@@ -126,13 +176,15 @@ pub struct App {
     hidden_note: bool,
     close_held: bool,
     quitting: bool,
+    asked: crate::ask::Input,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, rt: tokio::runtime::Handle) -> App {
-        kit::apply_style(&cc.egui_ctx);
+    pub fn new(ctx: &egui::Context, rt: tokio::runtime::Handle) -> App {
+        kit::apply_style(ctx);
         let (tx, rx) = mpsc::channel();
         crate::job::set_events(tx.clone());
+        crate::ask::start(ctx);
         let vault = Vault::load();
         if !model::vault_path().exists() {
             let _ = vault.save();
@@ -142,7 +194,7 @@ impl App {
             sessions: Default::default(),
             forwards: Default::default(),
             events: tx,
-            ctx: cc.egui_ctx.clone(),
+            ctx: ctx.clone(),
             requests: Default::default(),
             scrollback: std::sync::atomic::AtomicUsize::new(vault.settings.scrollback),
             bridge_port: Default::default(),
@@ -150,7 +202,7 @@ impl App {
         });
         let updater = crate::update::Updater::default();
         if vault.settings.check_updates {
-            updater.check(&cc.egui_ctx);
+            updater.check(ctx);
         }
         let rt2 = shared.rt.clone();
         crate::shared::start_bridge(shared.clone());
@@ -159,14 +211,14 @@ impl App {
         let notes = crate::update::Notes::default();
         let last_seen = vault.settings.last_seen_version.clone();
         if vault.settings.check_updates && !last_seen.is_empty() && crate::update::newer(env!("CARGO_PKG_VERSION"), &last_seen) {
-            notes.fetch(&cc.egui_ctx, &last_seen);
+            notes.fetch(ctx, &last_seen);
         }
         for f in vault.forwards.iter().filter(|f| f.auto_start) {
             let _ = shared.start_forward(f.clone(), vault.clone(), false);
         }
         let mut toasts = vec![];
         if vault.broken {
-            toasts.push(Toast { text: "Your vault file could not be read. Burrow will not change it until it is fixed or restored (see vault.damaged.json in the data folder).".into(), ok: false, at: Instant::now() });
+            toasts.push(Toast::new("Your vault file could not be read. Burrow will not change it until it is fixed or restored (see vault.damaged.json in the data folder).", false));
         }
         let mut app = App {
             shared,
@@ -183,7 +235,13 @@ impl App {
             group_filter: String::new(),
             list_view: false,
             editor: None,
+            recent: toasts.clone(),
             toasts,
+            unseen_errors: false,
+            confirm: None,
+            window: None,
+            window_checked: false,
+            scrolled_tab: 0,
             palette: None,
             side_panel: false,
             side_tab: 0,
@@ -215,11 +273,12 @@ impl App {
             cron: None,
             dbview: None,
             diag: Default::default(),
-            alerts: crate::alerts::start(&rt2, &cc.egui_ctx),
+            alerts: crate::alerts::start(&rt2, ctx),
             alerts_fed: None,
             hidden_note: false,
             close_held: false,
             quitting: false,
+            asked: Default::default(),
         };
         if let Some(f) = crate::bundle::OPEN_FILE.get() {
             crate::bundle_page::start_import(&mut app, std::path::PathBuf::from(f));
@@ -233,7 +292,7 @@ impl App {
 
     fn notes_ui(&mut self, ctx: &egui::Context) {
         let (open, loading, releases, error) = {
-            let s = self.notes.state.lock().unwrap();
+            let s = self.notes.state.lock();
             (s.open, s.loading, s.releases.clone(), s.error.clone())
         };
         if !open {
@@ -306,7 +365,7 @@ impl App {
                 });
             });
         if close {
-            self.notes.state.lock().unwrap().open = false;
+            self.notes.state.lock().open = false;
         }
     }
 
@@ -340,7 +399,101 @@ impl App {
     }
 
     pub fn toast(&mut self, text: impl Into<String>, ok: bool) {
-        self.toasts.push(Toast { text: text.into(), ok, at: Instant::now() });
+        let t = Toast::new(text, ok);
+        if t.text.trim().is_empty() {
+            return;
+        }
+        self.unseen_errors |= !ok;
+        self.recent.insert(0, t.clone());
+        self.recent.truncate(40);
+        self.toasts.retain(|x| x.text != t.text);
+        self.toasts.push(t);
+    }
+
+    pub fn tab_index(&self, key: TabKey) -> Option<usize> {
+        self.tabs.iter().position(|t| match (t, key) {
+            (Tab::Term { sess, .. }, TabKey::Term(id)) => *sess == id,
+            (Tab::Files(f), TabKey::Files(id)) => f.id == id,
+            _ => false,
+        })
+    }
+
+    fn broadcast_targets(&self) -> Vec<Arc<crate::ssh::TermSession>> {
+        self.shared.sessions.lock().iter().filter(|o| o.state() == SessState::Connected && o.local.is_none()).cloned().collect()
+    }
+
+    pub fn set_broadcast(&mut self, on: bool) {
+        if !on {
+            self.broadcast = false;
+            return;
+        }
+        let items: Vec<(String, bool)> = self.broadcast_targets().iter().map(|s| (s.host.display_name(), self.is_production(s))).collect();
+        if items.len() < 2 {
+            self.toast("Open terminals to at least two servers first", false);
+            return;
+        }
+        let text = format!("Everything you type in one terminal goes to all {} at the same time:", items.len());
+        self.confirm = Some(crate::confirm::Ask::new("Type into all open terminals?", text, "Turn on", crate::confirm::Act::Broadcast).items(items));
+    }
+
+    fn request_close(&mut self, i: usize) {
+        let (key, text, can_skip) = match self.tabs.get(i) {
+            Some(Tab::Files(f)) => match f.unfinished() {
+                Some(t) => (TabKey::Files(f.id), t, false),
+                None => return self.close_tab(i),
+            },
+            Some(Tab::Term { sess, .. }) => match self.shared.session(*sess).filter(|s| s.state() == SessState::Connected && s.tmux.is_none()) {
+                Some(s) if self.vault.settings.confirm_close => {
+                    let text = if s.local.is_some() { "The agent in this tab stops.".to_string() } else { format!("The terminal on {} ends, with anything still running in it.", s.host.display_name()) };
+                    (TabKey::Term(*sess), text, true)
+                }
+                _ => return self.close_tab(i),
+            },
+            _ => return,
+        };
+        let mut ask = crate::confirm::Ask::new("Close this tab?", text, "Close tab", crate::confirm::Act::CloseTab(key));
+        ask.dont_ask = can_skip.then_some(false);
+        self.confirm = Some(ask);
+    }
+
+    fn unfinished(&self) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = self.tabs.iter().filter_map(|t| if let Tab::Files(f) = t { f.unfinished() } else { None }).map(|t| (t, false)).collect();
+        if self.vault.settings.confirm_close {
+            out.extend(self.shared.sessions.lock().iter().filter(|s| s.state() == SessState::Connected && s.tmux.is_none()).map(|s| (format!("Terminal: {}", s.host.display_name()), self.is_production(s))));
+        }
+        out.extend(crate::apps_page::busy(self).into_iter().map(|t| (t, false)));
+        let backups = self.pages.backups.running.lock().len();
+        if backups > 0 {
+            out.push((format!("{backups} backup(s) are still running"), false));
+        }
+        if self.editor.as_ref().is_some_and(|e| e.dirty()) {
+            out.push(("Server settings that are not saved".into(), false));
+        }
+        out
+    }
+
+    pub fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn fit_window(&mut self, ctx: &egui::Context) {
+        let (monitor, inner, maximized, minimized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.monitor_size, v.inner_rect.map(|r| r.size()), v.maximized.unwrap_or(false), v.minimized.unwrap_or(false))
+        });
+        let Some(inner) = inner.filter(|s| s.x > 200.0 && s.y > 200.0 && !minimized) else { return };
+        if !self.window_checked {
+            let Some(m) = monitor.filter(|m| m.x > 100.0) else { return };
+            self.window_checked = true;
+            let first = saved_window().is_none();
+            if !maximized && ((first && m.x < 1500.0) || inner.x > m.x * 0.97 || inner.y > m.y * 0.94) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                return;
+            }
+        }
+        let size = if maximized { self.window.map_or((1280.0, 800.0), |w| (w.width, w.height)) } else { (inner.x, inner.y) };
+        self.window = Some(SavedWindow { width: size.0, height: size.1, maximized });
     }
 
     pub fn save(&mut self) {
@@ -353,6 +506,7 @@ impl App {
 
     pub fn save_now(&mut self) {
         self.dirty = false;
+        let _lock = model::lock_vault();
         let m = model::vault_mtime();
         if m.is_some() && m != self.last_mtime {
             let disk = Vault::load();
@@ -383,13 +537,13 @@ impl App {
 
     pub fn open_terminal(&mut self, host: &Host, initial: Option<String>, tmux: Option<String>) {
         let s = self.shared.open_session(host.clone(), self.vault.clone(), false, initial, tmux);
-        self.tabs.push(Tab::Term { sess: s.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false, split: None });
+        self.tabs.push(Tab::Term { sess: s.id, view: TermView::focused(), was_connected: false, split: None });
         self.active = self.tabs.len() - 1;
     }
 
     pub fn open_agent(&mut self, spec: crate::local::LocalSpec) {
-        let s = self.shared.open_local(spec);
-        self.tabs.push(Tab::Term { sess: s.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false, split: None });
+        let s = self.shared.open_local(spec, None);
+        self.tabs.push(Tab::Term { sess: s.id, view: TermView::focused(), was_connected: false, split: None });
         self.active = self.tabs.len() - 1;
         self.side_panel = true;
     }
@@ -495,7 +649,7 @@ impl App {
     }
 
     pub fn forward_port(&mut self, host: &Host, port: u16, path: &str) {
-        let running = self.shared.forwards.lock().unwrap().iter().find(|f| f.forward.host_id == host.id && f.forward.dest_port == port && f.running.load(std::sync::atomic::Ordering::Relaxed)).map(|f| f.forward.bind_port);
+        let running = self.shared.forwards.lock().iter().find(|f| f.forward.host_id == host.id && f.forward.dest_port == port && f.running.load(std::sync::atomic::Ordering::Relaxed)).map(|f| f.forward.bind_port);
         if let Some(local) = running {
             self.shared.ctx.open_url(egui::OpenUrl::new_tab(format!("http://localhost:{local}{path}")));
             return;
@@ -546,16 +700,16 @@ impl App {
                 crate::ssh::download(&conn.sftp, &remote, &local, &Default::default()).await
             }
             .await;
-            let text = match r {
-                Ok(()) => format!("Saved {}", local.display()),
-                Err(e) => format!("Could not download {file}: {e}"),
+            let (text, ok) = match r {
+                Ok(()) => (format!("Saved {}", local.display()), true),
+                Err(e) => (format!("Could not download {file}: {e}"), false),
             };
-            let _ = events.send(AppEvent::Toast(text));
+            let _ = events.send(AppEvent::Toast(text, ok));
             ctx.request_repaint();
         });
     }
 
-    fn close_tab(&mut self, i: usize) {
+    pub fn close_tab(&mut self, i: usize) {
         if i == 0 || i >= self.tabs.len() {
             return;
         }
@@ -590,7 +744,7 @@ impl App {
                 if !reasons.is_empty() {
                     let mut send = text.replace("\r\n", "\r").replace('\n', "\r").into_bytes();
                     send.push(b'\r');
-                    self.held = Some(HeldCmd { targets: vec![s.id], send, command: text.trim().to_string(), reasons, host: s.host.display_name() });
+                    self.held = Some(HeldCmd { targets: vec![s.id], send, command: text.trim().to_string(), reasons, hosts: vec![(s.host.display_name(), self.is_production(&s))] });
                     return;
                 }
             }
@@ -610,11 +764,11 @@ impl App {
 
     fn watch_certs(&mut self, ctx: &egui::Context) {
         let (checking, at, warn) = {
-            let w = self.certs.lock().unwrap();
+            let w = self.certs.lock();
             (w.checking, w.at, if w.warned || w.checking { vec![] } else { w.results.iter().filter(|r| r.needs_attention()).cloned().collect::<Vec<_>>() })
         };
         if !warn.is_empty() {
-            self.certs.lock().unwrap().warned = true;
+            self.certs.lock().warned = true;
             let list: Vec<String> = warn
                 .iter()
                 .map(|r| match (r.days_left(), &r.error) {
@@ -634,7 +788,7 @@ impl App {
         if due && !checking {
             let domains = crate::certs::domains(&self.vault);
             if domains.is_empty() {
-                self.certs.lock().unwrap().at = Some(Instant::now());
+                self.certs.lock().at = Some(Instant::now());
             } else {
                 crate::certs::run(&self.certs, ctx, domains);
             }
@@ -651,7 +805,7 @@ impl App {
         crate::backup::tick(self);
         if self.alerts_fed.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
             self.alerts_fed = Some(Instant::now());
-            *self.alerts.vault.lock().unwrap() = Some(self.vault.clone());
+            *self.alerts.vault.lock() = Some(self.vault.clone());
         }
         self.watch_certs(ctx);
         while let Ok(ev) = self.events_rx.try_recv() {
@@ -665,10 +819,10 @@ impl App {
                     self.vault.record_history(&host, kind, by_agent);
                     self.dirty = true;
                 }
-                AppEvent::Toast(t) => self.toast(t, true),
+                AppEvent::Toast(t, ok) => self.toast(t, ok),
             }
         }
-        let reqs: Vec<UiRequest> = std::mem::take(&mut *self.shared.requests.lock().unwrap());
+        let reqs: Vec<UiRequest> = std::mem::take(&mut *self.shared.requests.lock());
         for r in reqs {
             match r {
                 UiRequest::FocusSession(id) => {
@@ -685,6 +839,18 @@ impl App {
             }
         }
         self.sync_tabs();
+        if self.broadcast && self.broadcast_targets().len() < 2 {
+            self.broadcast = false;
+            self.toast("Typing into all terminals is off: only one is left", true);
+        }
+        if let Some(f) = self.pages.fwd_restart.take() {
+            if self.shared.forward_running(&f.id) {
+                self.pages.fwd_restart = Some(f);
+                ctx.request_repaint_after(Duration::from_millis(150));
+            } else if let Err(e) = self.shared.start_forward(f, self.vault.clone(), false) {
+                self.toast(e.to_string(), false);
+            }
+        }
         if self.dirty {
             self.save_now();
         }
@@ -707,12 +873,12 @@ impl App {
             }
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(5));
+        self.toasts.retain(|t| t.at.elapsed() < t.lasts());
     }
 
     /// Terminals opened by agents get their own tab automatically.
     fn sync_tabs(&mut self) {
-        let ids: Vec<u64> = self.shared.sessions.lock().unwrap().iter().map(|s| s.id).collect();
+        let ids: Vec<u64> = self.shared.sessions.lock().iter().map(|s| s.id).collect();
         let side: std::collections::HashSet<u64> = self.side_agents.values().copied().collect();
         for id in ids.iter().filter(|id| !side.contains(id)) {
             let shown = self.tabs.iter().any(|t| matches!(t, Tab::Term { sess, split, .. } if sess == id || split.as_ref().map(|x| x.0) == Some(*id)));
@@ -749,83 +915,10 @@ impl App {
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let mut close = None;
         let mut new_menu = false;
-        ui.horizontal_centered(|ui| {
+        let tight = ui.ctx().screen_rect().width() < 1150.0 || self.tabs.len() > 6;
+        let icon_home = egui_phosphor::regular::HOUSE;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.add_space(6.0);
-            for i in 0..self.tabs.len() {
-                let mut prod = false;
-                let (label, color, closable, connecting) = match &self.tabs[i] {
-                    Tab::Vault => ("\u{E2A0}  Vaults".to_string(), None, false, false),
-                    Tab::Files(f) => (format!("\u{E24A}  {}", f.title()), f.host_color(), true, false),
-                    Tab::Term { sess, .. } => match self.shared.session(*sess) {
-                        Some(s) => {
-                            let st = s.state();
-                            let dot = match st {
-                                SessState::Connected => "",
-                                SessState::Connecting => "",
-                                SessState::Closed(_) => "\u{E4E0} ",
-                            };
-                            let agent = if s.by_agent { "\u{EB5A} " } else if s.tmux.is_some() { "\u{221E} " } else { "" };
-                            prod = self.is_production(&s);
-                            (format!("{agent}{dot}{}", s.host.display_name()), Some(s.host.color), true, st == SessState::Connecting)
-                        }
-                        None => ("closed".into(), None, true, false),
-                    },
-                };
-                let selected = self.active == i;
-                let width = if matches!(self.tabs[i], Tab::Vault) { 110.0 } else { 190.0 };
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
-                let fill = if connecting {
-                    pal::OK().gamma_multiply(0.25)
-                } else if selected {
-                    pal::CARD_HOVER()
-                } else if resp.hovered() {
-                    pal::CARD()
-                } else {
-                    pal::PANEL2()
-                };
-                ui.painter().rect_filled(rect, 7.0, fill);
-                if prod {
-                    ui.painter().rect_stroke(rect, 7.0, (1.0, pal::DANGER().gamma_multiply(if selected { 0.9 } else { 0.5 })), egui::StrokeKind::Inside);
-                    let bar = Rect::from_min_max(Pos2::new(rect.left() + 8.0, rect.bottom() - 3.0), Pos2::new(rect.right() - 8.0, rect.bottom() - 1.0));
-                    ui.painter().rect_filled(bar, 1.0, pal::DANGER());
-                }
-                let mut x = rect.left() + 10.0;
-                if let Some(c) = color {
-                    let r = Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0));
-                    ui.painter().rect_filled(r, 4.0, Color32::from_rgb(c[0], c[1], c[2]));
-                    x += 24.0;
-                }
-                let text_color = if connecting { pal::OK() } else if selected { pal::TEXT() } else { pal::MUTED() };
-                let clip = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(rect.right() - if closable { 26.0 } else { 6.0 }, rect.bottom()));
-                ui.painter().with_clip_rect(clip).text(Pos2::new(x, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.5), text_color);
-                if closable {
-                    let cr = Rect::from_center_size(Pos2::new(rect.right() - 14.0, rect.center().y), Vec2::splat(18.0));
-                    let cresp = ui.interact(cr, ui.id().with(("close", i)), Sense::click());
-                    if cresp.hovered() {
-                        ui.painter().rect_filled(cr, 4.0, pal::SELECTED());
-                    }
-                    if resp.hovered() || selected || cresp.hovered() {
-                        ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(11.0), pal::MUTED());
-                    }
-                    if cresp.clicked() {
-                        close = Some(i);
-                        continue;
-                    }
-                }
-                let resp = if prod { resp.on_hover_text("Production server: Burrow asks before risky commands") } else { resp };
-                if resp.clicked() {
-                    self.active = i;
-                }
-                if resp.middle_clicked() && closable {
-                    close = Some(i);
-                }
-            }
-            let plus = kit::ghost(ui, egui::Button::new(RichText::new("+").size(16.0)).frame(false)).on_hover_text("New connection (Ctrl+K)");
-            if plus.clicked() {
-                new_menu = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 {
                     use crate::update::State;
@@ -845,23 +938,37 @@ impl App {
                         _ => {}
                     }
                 }
-                let bell = kit::ghost(ui, egui::Button::new(RichText::new("\u{E0CE}").size(15.0)).frame(false)).on_hover_text("Agent activity");
+                let bell = kit::ghost(ui, egui::Button::new(RichText::new("\u{E0CE}").size(15.0)).frame(false)).on_hover_text("Messages and agent activity");
                 let bell_popup = egui::Id::new("agent-activity-popup");
-                if self.agent_log_len > self.agent_log_seen {
-                    ui.painter().circle_filled(bell.rect.right_top() + Vec2::new(-4.0, 5.0), 3.5, pal::ACCENT());
+                if self.unseen_errors || self.agent_log_len > self.agent_log_seen {
+                    ui.painter().circle_filled(bell.rect.right_top() + Vec2::new(-4.0, 5.0), 3.5, if self.unseen_errors { pal::DANGER() } else { pal::ACCENT() });
                 }
                 if bell.clicked() {
+                    self.unseen_errors = false;
                     self.bell_entries = model::read_agent_log(12);
                     self.agent_log_seen = self.agent_log_len.max(agent_log_len());
                     ui.memory_mut(|m| m.toggle_popup(bell_popup));
                 }
                 let mut see_all = false;
                 egui::popup_below_widget(ui, bell_popup, &bell, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                    ui.set_width(380.0);
+                    ui.set_width(400.0);
+                    if !self.recent.is_empty() {
+                        ui.label(RichText::new("Messages").strong().color(pal::TEXT()));
+                        ui.add_space(2.0);
+                        egui::ScrollArea::vertical().id_salt("recent-toasts").max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
+                            for t in self.recent.iter().take(20) {
+                                ui.horizontal_top(|ui| {
+                                    ui.label(RichText::new(&t.time).size(11.5).color(pal::MUTED()));
+                                    ui.add(egui::Label::new(RichText::new(&t.text).size(12.0).color(if t.ok { pal::TEXT() } else { pal::DANGER() })).wrap());
+                                });
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
                     ui.label(RichText::new("Agent activity").strong().color(pal::TEXT()));
                     ui.add_space(4.0);
                     if self.bell_entries.is_empty() {
-                        ui.label(RichText::new("No agent activity yet. Connect an assistant on the AI Agents page.").size(12.5).color(pal::MUTED()));
+                        ui.label(RichText::new("No agent activity yet. Connect an assistant under Agents > Access.").size(12.5).color(pal::MUTED()));
                     }
                     for e in &self.bell_entries {
                         ui.horizontal(|ui| {
@@ -875,7 +982,7 @@ impl App {
                         });
                     }
                     ui.add_space(4.0);
-                    if ui.button("Open AI Agents page").clicked() {
+                    if ui.button("See all agent activity").clicked() {
                         see_all = true;
                     }
                 });
@@ -906,17 +1013,127 @@ impl App {
                         self.toggle_split(a);
                     }
                 }
-                if kit::ghost(ui, egui::Button::new(RichText::new("\u{E30C}  Search   Ctrl+K").size(12.0).color(pal::MUTED())).frame(false)).on_hover_text("Search everything").clicked() {
+                let keys = self.search_keys();
+                let label = if tight { "\u{E30C}".to_string() } else { format!("\u{E30C}  Search   {keys}") };
+                if kit::ghost(ui, egui::Button::new(RichText::new(label).size(if tight { 15.0 } else { 12.0 }).color(pal::MUTED())).frame(false)).on_hover_text(format!("Search everything ({keys})")).clicked() {
                     self.palette = Some((String::new(), 0));
                 }
-            });
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.add_space(6.0);
+                    let home = if tight { 40.0 } else { 92.0 };
+                    let room = (ui.available_width() - 44.0).max(120.0);
+                    let others = self.tabs.len().saturating_sub(1).max(1) as f32;
+                    let each = ((room - home) / others - 5.0).clamp(104.0, 190.0);
+                    ui.style_mut().always_scroll_the_only_direction = true;
+                    let bar = egui::ScrollArea::horizontal().id_salt("tab-scroll").max_width(room).auto_shrink([true, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                    bar.show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                for i in 0..self.tabs.len() {
+                    let mut prod = false;
+                    let (label, color, closable, connecting) = match &self.tabs[i] {
+                        Tab::Vault => (if tight { icon_home.to_string() } else { format!("{icon_home}  Home") }, None, false, false),
+                        Tab::Files(f) => (format!("\u{E24A}  {}", f.title()), f.host_color(), true, false),
+                        Tab::Term { sess, .. } => match self.shared.session(*sess) {
+                            Some(s) => {
+                                let st = s.state();
+                                let dot = match st {
+                                    SessState::Connected => "",
+                                    SessState::Connecting => "",
+                                    SessState::Closed(_) => "\u{E4E0} ",
+                                };
+                                let agent = if s.by_agent { "\u{EB5A} " } else if s.tmux.is_some() { "\u{221E} " } else { "" };
+                                prod = self.is_production(&s);
+                                (format!("{agent}{dot}{}", s.host.display_name()), Some(s.host.color), true, st == SessState::Connecting)
+                            }
+                            None => ("closed".into(), None, true, false),
+                        },
+                    };
+                    let name = label.clone();
+                    let selected = self.active == i;
+                    let width = if matches!(self.tabs[i], Tab::Vault) { home } else { each };
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+                    let fill = if connecting {
+                        pal::OK().gamma_multiply(0.25)
+                    } else if selected {
+                        pal::CARD_HOVER()
+                    } else if resp.hovered() {
+                        pal::CARD()
+                    } else {
+                        pal::PANEL2()
+                    };
+                    ui.painter().rect_filled(rect, 7.0, fill);
+                    if prod {
+                        ui.painter().rect_stroke(rect, 7.0, (1.0, pal::DANGER().gamma_multiply(if selected { 0.9 } else { 0.5 })), egui::StrokeKind::Inside);
+                        let bar = Rect::from_min_max(Pos2::new(rect.left() + 8.0, rect.bottom() - 3.0), Pos2::new(rect.right() - 8.0, rect.bottom() - 1.0));
+                        ui.painter().rect_filled(bar, 1.0, pal::DANGER());
+                    }
+                    let mut x = rect.left() + 10.0;
+                    if let Some(c) = color {
+                        let r = Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0));
+                        ui.painter().rect_filled(r, 4.0, Color32::from_rgb(c[0], c[1], c[2]));
+                        x += 24.0;
+                    }
+                    let text_color = if connecting { pal::OK() } else if selected { pal::TEXT() } else { pal::MUTED() };
+                    let room = rect.right() - x - if closable && (selected || ui.rect_contains_pointer(rect)) { 24.0 } else { 6.0 };
+                    let mut job = egui::text::LayoutJob::simple_singleline(label, egui::FontId::proportional(13.5), text_color);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+                    let galley = ui.painter().layout_job(job);
+                    ui.painter().galley(Pos2::new(x, rect.center().y - galley.size().y / 2.0), galley, text_color);
+                    if closable {
+                        let cr = Rect::from_center_size(Pos2::new(rect.right() - 14.0, rect.center().y), Vec2::splat(18.0));
+                        let cresp = ui.interact(cr, ui.id().with(("close", i)), Sense::click());
+                        if cresp.hovered() {
+                            ui.painter().rect_filled(cr, 4.0, pal::SELECTED());
+                        }
+                        if resp.hovered() || selected || cresp.hovered() {
+                            ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(11.0), pal::MUTED());
+                        }
+                        if cresp.clicked() {
+                            close = Some(i);
+                            continue;
+                        }
+                    }
+                    if selected && self.scrolled_tab != i {
+                        self.scrolled_tab = i;
+                        resp.scroll_to_me(None);
+                    }
+                    let resp = if prod { resp.on_hover_text(format!("{name}\nProduction server: Burrow asks before risky commands")) } else if closable { resp.on_hover_text(name) } else { resp };
+                    if resp.clicked() {
+                        self.active = i;
+                    }
+                    if resp.middle_clicked() && closable {
+                        close = Some(i);
+                    }
+                }
+                        });
+                    });
+                    let plus = kit::ghost(ui, egui::Button::new(RichText::new("+").size(16.0)).frame(false)).on_hover_text("New connection");
+                    if plus.clicked() {
+                        new_menu = true;
+                    }
+                });
         });
         if let Some(i) = close {
-            self.close_tab(i);
+            self.request_close(i);
         }
         if new_menu {
             self.palette = Some((String::new(), 0));
         }
+    }
+
+    fn search_keys(&self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Cmd+K"
+        } else if self.palette_on_k() {
+            "Ctrl+K"
+        } else {
+            "Ctrl+Shift+K"
+        }
+    }
+
+    fn palette_on_k(&self) -> bool {
+        cfg!(target_os = "macos") || self.vault.settings.search_key_in_terminal || !matches!(self.tabs.get(self.active), Some(Tab::Term { .. }))
     }
 
     // ----- terminal tab -----
@@ -932,7 +1149,7 @@ impl App {
         }
         let was_connected = matches!(&self.tabs[idx], Tab::Term { was_connected: true, .. });
         if s.local.is_none() {
-            let ports = std::mem::take(&mut s.observer.lock().unwrap().ports);
+            let ports = std::mem::take(&mut s.observer.lock().ports);
             if self.vault.settings.offer_forwards {
                 for p in ports {
                     if !self.port_offers.iter().any(|o| o.0 == s.id && o.1 == p) {
@@ -947,9 +1164,9 @@ impl App {
         if self.side_panel {
             egui::SidePanel::right(egui::Id::new("term-side"))
                 .resizable(true)
-                .min_width(if self.side_tab == 3 { 380.0 } else { 220.0 })
-                .max_width((ui.available_width() * 0.65).max(420.0))
-                .default_width(280.0)
+                .min_width(if self.side_tab == 3 { 340.0 } else { 220.0 })
+                .max_width((ui.available_width() * 0.55).max(360.0))
+                .default_width(if kit::compact(ui.ctx()) { 250.0 } else { 280.0 })
                 .frame(egui::Frame::new().fill(pal::SIDEBAR()).inner_margin(12.0))
                 .show_inside(ui, |ui| crate::pages::terminal_side(self, ui, &s));
         }
@@ -986,10 +1203,9 @@ impl App {
                     crate::diagnose::Act::Edit => out.edit = true,
                     crate::diagnose::Act::Wake => crate::wol::wake_ui(self, &host),
                     crate::diagnose::Act::ForgetKnown => {
-                        let addr = host.address.trim().to_lowercase();
-                        self.vault.known_hosts.retain(|k| !(k.host.to_lowercase() == addr && k.port == host.port));
-                        self.save();
-                        out.retry = true;
+                        let text = format!("{} shows a different identity than last time. That is normal right after you reinstalled the server or moved the address to a new one.\n\nIf nothing like that happened, press Cancel: someone may be sitting between you and the server and could read your password.", host.display_name());
+                        let act = crate::confirm::Act::ForgetKnown { host: host.address.clone(), port: host.port, retry: Some(s.id) };
+                        self.confirm = Some(crate::confirm::Ask::new("Trust the new identity?", text, "Trust and connect", act).code(err.clone().unwrap_or_default()));
                     }
                     crate::diagnose::Act::UsePort(p) => match self.vault.hosts.iter_mut().find(|h| h.id == host.id) {
                         Some(h) => {
@@ -1072,10 +1288,28 @@ impl App {
                 self.forward_port(&host, port, "");
             }
         }
+        let everyone = if self.broadcast && s.local.is_none() { self.broadcast_targets() } else { vec![] };
+        if !everyone.is_empty() {
+            let banner = Rect::from_min_size(term_rect.min, Vec2::new(term_rect.width(), 32.0));
+            term_rect.min.y += 32.0;
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(banner.shrink2(Vec2::new(12.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            child.painter().rect_filled(banner, 0.0, pal::WARN().gamma_multiply(0.22));
+            if child.button("Stop").clicked() {
+                self.broadcast = false;
+            }
+            if everyone.iter().any(|t| self.is_production(t)) {
+                kit::prod_badge(&mut child);
+            }
+            child.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let names: Vec<String> = everyone.iter().map(|t| t.host.display_name()).collect();
+                ui.add(egui::Label::new(RichText::new(format!("{}  What you type goes to {} terminals: {}", egui_phosphor::regular::BROADCAST, names.len(), names.join(", "))).color(pal::TEXT())).truncate());
+            });
+        }
         let theme_idx = self.vault.settings.term_theme.min(self.themes.len() - 1);
         let font = self.vault.settings.font_size;
-        let frozen = self.held.is_some() || self.paste_confirm.is_some();
-        let opts = term::TermOpts { guard: self.guarded(&s), ai: self.vault.settings.ai.enabled, frozen, ..term::TermOpts::from_settings(&self.vault.settings) };
+        let frozen = crate::ask::open() || crate::changes_page::modal_open(ui.ctx()) || self.held.is_some() || self.paste_confirm.is_some() || self.confirm.is_some();
+        let guard = if everyone.is_empty() { self.guarded(&s) } else { everyone.iter().any(|t| self.guarded(t)) };
+        let opts = term::TermOpts { guard, ai: self.vault.settings.ai.enabled, frozen, ..term::TermOpts::from_settings(&self.vault.settings) };
         let split_sess = match &self.tabs[idx] {
             Tab::Term { split: Some((id, _)), .. } => self.shared.session(*id),
             _ => None,
@@ -1107,11 +1341,7 @@ impl App {
             if let Some(text) = out.paste_to_confirm {
                 self.paste_confirm = Some((target.id, text, false));
             }
-            let targets: Vec<u64> = if self.broadcast {
-                self.shared.sessions.lock().unwrap().iter().filter(|o| o.state() == SessState::Connected && o.local.is_none()).map(|o| o.id).collect()
-            } else {
-                vec![target.id]
-            };
+            let targets: Vec<u64> = if self.broadcast && target.local.is_none() { self.broadcast_targets().iter().map(|t| t.id).collect() } else { vec![target.id] };
             if !out.input.is_empty() {
                 for id in &targets {
                     if let Some(o) = self.shared.session(*id) {
@@ -1120,7 +1350,8 @@ impl App {
                 }
             }
             if let Some(h) = out.held {
-                self.held = Some(HeldCmd { targets, send: h.send, command: h.command, reasons: h.reasons, host: target.host.display_name() });
+                let hosts = targets.iter().filter_map(|id| self.shared.session(*id)).map(|t| (t.host.display_name(), self.is_production(&t))).collect();
+                self.held = Some(HeldCmd { targets, send: h.send, command: h.command, reasons: h.reasons, hosts });
             }
             if let Some(text) = out.explain {
                 self.ask_ai(target.id, crate::ai::Ask::Explain(text));
@@ -1167,7 +1398,7 @@ impl App {
         let tmux = s.tmux.as_ref().map(|_| crate::persist::new_name());
         let ns = self.shared.open_session(host, self.vault.clone(), false, None, tmux);
         if let Some(Tab::Term { split, .. }) = self.tabs.get_mut(idx) {
-            *split = Some((ns.id, TermView { focus_next: true, ..Default::default() }));
+            *split = Some((ns.id, TermView::focused()));
         }
     }
 
@@ -1214,27 +1445,44 @@ impl App {
         let old = *sess;
         self.diag.remove(&old);
         let Some(s) = self.shared.session(old) else { return };
+        let carry = Some(term::carry_over(&s));
         self.shared.close_session(old);
         let agent = self.side_agents.remove(&old);
         let ns = match s.local.clone() {
-            Some(spec) => self.shared.open_local(spec),
+            Some(spec) => self.shared.open_local(spec, carry),
             None => {
                 let host = self.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
-                self.shared.open_session(host, self.vault.clone(), false, None, s.tmux.clone())
+                self.shared.open_session_with(host, self.vault.clone(), false, None, s.tmux.clone(), carry)
             }
         };
         if let Some(a) = agent {
             self.side_agents.insert(ns.id, a);
         }
-        self.tabs[idx] = Tab::Term { sess: ns.id, view: TermView { focus_next: true, ..Default::default() }, was_connected: false, split: None };
+        if let Tab::Term { sess, view, was_connected, .. } = &mut self.tabs[idx] {
+            *sess = ns.id;
+            *view = TermView::focused();
+            *was_connected = false;
+        }
     }
 
     pub fn edit_host(&mut self, id: &str) {
-        if let Some(h) = self.vault.host_by_id(id).cloned() {
-            self.active = 0;
-            self.page = Page::Hosts;
-            let tags = h.tags.join(", ");
-            self.editor = Some(HostEditor { host: h, is_new: false, show_pw: false, tags, mac_job: Default::default() });
+        let Some(h) = self.vault.host_by_id(id).cloned() else { return };
+        self.active = 0;
+        self.page = Page::Hosts;
+        if self.editor_free(id) {
+            self.editor = Some(HostEditor::new(h, false));
+        }
+    }
+
+    fn editor_free(&mut self, id: &str) -> bool {
+        match self.editor.as_ref().filter(|e| e.dirty()) {
+            Some(e) if e.host.id == id => false,
+            Some(e) => {
+                let name = if e.is_new { "the new server".to_string() } else { e.host.display_name() };
+                self.toast(format!("Save or close {name} first"), false);
+                false
+            }
+            None => true,
         }
     }
 
@@ -1307,19 +1555,19 @@ impl App {
             }
         }
         for (name, page) in [
-            ("New host", Page::Hosts),
-            ("Keychain", Page::Keychain),
-            ("Port forwarding", Page::Forwarding),
+            ("New server", Page::Hosts),
+            ("Keys", Page::Keychain),
+            ("Tunnels (port forwarding)", Page::Forwarding),
             ("Snippets", Page::Snippets),
-            ("Known hosts", Page::KnownHosts),
-            ("Logs", Page::Logs),
+            ("Known servers", Page::KnownHosts),
+            ("Connection history", Page::Logs),
             ("Apps", Page::Apps),
-            ("Monitor", Page::Monitor),
+            ("Monitoring", Page::Monitor),
             ("Services (pm2, Docker, systemd)", Page::Services),
             ("Server state (what changed)", Page::Inventory),
             ("Backups (databases and folders)", Page::Backups),
             ("Security check and updates", Page::Security),
-            ("AI agents (MCP)", Page::Agents),
+            ("Agent access (MCP)", Page::Agents),
             ("Agent changes (undo)", Page::Changes),
             ("Agent chat (Claude Code, Codex)", Page::AgentChat),
             ("Settings", Page::Settings),
@@ -1346,15 +1594,15 @@ impl App {
         egui::Window::new("palette")
             .title_bar(false)
             .order(egui::Order::Foreground)
-            .fixed_size([560.0, 420.0])
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 80.0])
+            .fixed_size([560.0_f32.min(ctx.screen_rect().width() - 40.0), 420.0_f32.min(ctx.screen_rect().height() - 120.0)])
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
             .show(ctx, |ui| {
                 let r = ui
                     .horizontal(|ui| {
                         ui.label(RichText::new("\u{E30C}").size(17.0).color(pal::MUTED()));
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut q)
-                                .hint_text("Search hosts, snippets, pages, or type user@host to connect")
+                                .hint_text("Search servers, snippets, pages, or type user@address to connect")
                                 .frame(false)
                                 .desired_width(ui.available_width() - 36.0)
                                 .font(egui::FontId::proportional(16.0)),
@@ -1434,7 +1682,10 @@ impl App {
                     Item::Action(name, page) => {
                         self.active = 0;
                         self.page = page;
-                        if name == "New host" {
+                        if name.starts_with("Move to") {
+                            self.pages.settings_tab = 4;
+                        }
+                        if name == "New server" {
                             self.new_host();
                         }
                     }
@@ -1450,9 +1701,12 @@ impl App {
     pub fn new_host(&mut self) {
         self.active = 0;
         self.page = Page::Hosts;
+        if !self.editor_free("") {
+            return;
+        }
         let palette = [[88, 140, 255], [240, 120, 90], [120, 200, 140], [170, 130, 240], [90, 200, 220], [230, 110, 170], [240, 170, 90]];
         let color = palette[self.vault.hosts.len() % palette.len()];
-        self.editor = Some(HostEditor { host: Host { color, ..Default::default() }, is_new: true, show_pw: false, tags: String::new(), mac_job: Default::default() });
+        self.editor = Some(HostEditor::new(Host { color, ..Default::default() }, true));
     }
 
     fn paste_confirm_ui(&mut self, ctx: &egui::Context) {
@@ -1494,8 +1748,12 @@ impl App {
             None => self.paste_confirm = Some((sess, text, dont_ask)),
             Some(go) => {
                 if go {
-                    if let Some(s) = self.shared.session(sess) {
-                        s.send(text);
+                    let targets = match self.shared.session(sess) {
+                        Some(s) if self.broadcast && s.local.is_none() => self.broadcast_targets(),
+                        s => s.into_iter().collect(),
+                    };
+                    for s in targets {
+                        s.send(text.clone());
                     }
                 }
                 if dont_ask && go {
@@ -1512,7 +1770,7 @@ impl App {
 
     fn kept_ui(&mut self, ctx: &egui::Context) {
         let (host, loading, result, busy) = {
-            let m = self.kept.lock().unwrap();
+            let m = self.kept.lock();
             (m.host.clone(), m.loading, m.result.clone(), m.busy.clone())
         };
         let Some(host) = host else { return };
@@ -1585,7 +1843,7 @@ impl App {
             crate::persist::kill(&self.kept, &self.shared.rt, &self.shared.ctx, host.clone(), self.vault.clone(), name);
         }
         if close {
-            *self.kept.lock().unwrap() = Default::default();
+            *self.kept.lock() = Default::default();
         }
     }
 
@@ -1598,8 +1856,14 @@ impl App {
                 ui.label(RichText::new(egui_phosphor::regular::WARNING_OCTAGON).size(26.0).color(pal::DANGER()));
                 ui.vertical(|ui| {
                     ui.label(RichText::new("This command can do damage").strong().size(16.0).color(pal::TEXT()));
-                    let place = if h.targets.len() > 1 { format!("It would run on {} servers.", h.targets.len()) } else { format!("It would run on {}.", h.host) };
-                    ui.label(RichText::new(place).size(12.5).color(pal::MUTED()));
+                    let names: Vec<&str> = h.hosts.iter().map(|x| x.0.as_str()).collect();
+                    let place = if names.len() > 1 { format!("It would run on {} servers: {}", names.len(), names.join(", ")) } else { format!("It would run on {}", names.join("")) };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(place).size(12.5).color(pal::MUTED()));
+                        if h.hosts.iter().any(|x| x.1) {
+                            kit::prod_badge(ui);
+                        }
+                    });
                 });
             });
             ui.add_space(10.0);
@@ -1632,6 +1896,7 @@ impl App {
         if settings {
             self.active = 0;
             self.page = Page::Settings;
+            self.pages.settings_tab = 2;
         }
         match answer {
             None => self.held = Some(h),
@@ -1652,78 +1917,103 @@ impl App {
 
     fn approvals_ui(&mut self, ctx: &egui::Context) {
         let pending = {
-            let list = self.shared.approvals.lock().unwrap();
-            list.first().map(|a| (a.id, a.tool.clone(), a.summary.clone(), a.details.clone(), a.warning.clone(), list.len()))
+            let list = self.shared.approvals.lock();
+            list.first().map(|a| (a.clone(), list.len()))
         };
-        let Some((id, tool, summary, details, warning, count)) = pending else {
+        let Some((ask, count)) = pending else {
             self.approval_seen = None;
             return;
         };
-        if self.approval_seen != Some(id) {
-            self.approval_seen = Some(id);
+        if self.approval_seen.as_ref().map(|s| s.0) != Some(ask.id) {
+            self.approval_seen = Some((ask.id, Instant::now()));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
         }
+        let settled = self.approval_seen.as_ref().is_some_and(|s| s.1.elapsed() > Duration::from_millis(700));
+        let left = ask.until.saturating_duration_since(Instant::now()).as_secs();
+        ctx.request_repaint_after(Duration::from_millis(if settled { 1000 } else { 100 }));
         egui::Area::new(egui::Id::new("approval-backdrop")).order(egui::Order::Middle).fixed_pos(Pos2::ZERO).show(ctx, |ui| {
             let screen = ctx.screen_rect();
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));
             ui.allocate_rect(screen, Sense::click());
         });
         let mut answer = None;
+        let mut settings = false;
+        let screen = ctx.screen_rect();
         egui::Window::new("approval")
             .title_bar(false)
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
-            .fixed_size([520.0, 0.0])
+            .fixed_size([600.0_f32.min(screen.width() - 40.0), 0.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("\u{EB5A}").size(22.0).color(pal::ACCENT()));
+                    ui.label(RichText::new(egui_phosphor::regular::ROBOT).size(22.0).color(pal::ACCENT()));
                     ui.vertical(|ui| {
                         ui.label(RichText::new("An AI agent wants to do something").strong().size(16.0).color(pal::TEXT()));
-                        ui.label(RichText::new(if count > 1 { format!("{count} requests are waiting") } else { "Check it before you allow it".into() }).size(12.0).color(pal::MUTED()));
+                        let more = if count > 1 { format!("{count} requests are waiting. ") } else { String::new() };
+                        ui.label(RichText::new(format!("{more}No answer in {}:{:02} means no.", left / 60, left % 60)).size(12.0).color(if left < 30 { pal::WARN() } else { pal::MUTED() }));
                     });
                 });
                 ui.add_space(8.0);
-                ui.label(RichText::new(&tool).monospace().size(14.0).color(pal::ACCENT()));
-                ui.add(egui::Label::new(RichText::new(&summary).color(pal::TEXT())).wrap());
-                if !warning.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&ask.tool).monospace().size(14.0).color(pal::ACCENT()));
+                    if !ask.hosts.is_empty() {
+                        ui.label(RichText::new("on").color(pal::MUTED()));
+                        ui.label(RichText::new(&ask.hosts).strong().color(pal::TEXT()));
+                    }
+                    if ask.production {
+                        kit::prod_badge(ui);
+                    }
+                });
+                if !ask.summary.is_empty() && ask.summary != ask.tool {
+                    ui.add(egui::Label::new(RichText::new(&ask.summary).size(12.5).color(pal::MUTED())).wrap());
+                }
+                if !ask.warning.is_empty() {
                     ui.add_space(4.0);
                     egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.14)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(format!("{}  {warning}", egui_phosphor::regular::WARNING)).color(pal::DANGER())).wrap());
+                        ui.add(egui::Label::new(RichText::new(format!("{}  {}", egui_phosphor::regular::WARNING, ask.warning)).color(pal::DANGER())).wrap());
                     });
                 }
                 ui.add_space(6.0);
                 egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height((screen.height() * 0.4).min(320.0)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(&details).monospace().size(11.5).color(pal::MUTED())).wrap());
+                        ui.add(egui::Label::new(RichText::new(&ask.details).monospace().size(12.0).color(pal::TEXT())).wrap());
                     });
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Allow").strong().color(Color32::WHITE)).fill(pal::ACCENT()).min_size(Vec2::new(120.0, 32.0))).clicked() {
-                        answer = Some(true);
+                    if ui.add_enabled(settled, egui::Button::new(RichText::new("Allow").strong().color(Color32::WHITE)).fill(if ask.production || !ask.warning.is_empty() { pal::DANGER() } else { pal::ACCENT() }).min_size(Vec2::new(110.0, 32.0))).clicked() {
+                        answer = Some(crate::shared::Answer::Once);
                     }
-                    if ui.add(egui::Button::new("Deny").min_size(Vec2::new(100.0, 32.0))).clicked() {
-                        answer = Some(false);
+                    if ui.add(egui::Button::new("Deny").min_size(Vec2::new(90.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(crate::shared::Answer::No);
+                    }
+                    if ask.repeat {
+                        let text = format!("Allow for {} min", crate::shared::REPEAT_MINUTES);
+                        if ui.add_enabled(settled, egui::Button::new(text).min_size(Vec2::new(0.0, 32.0))).on_hover_text(format!("Burrow will not ask again about {} here for a while. Risky commands are still asked about.", ask.tool)).clicked() {
+                            answer = Some(crate::shared::Answer::Repeat);
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.link(RichText::new("Change when Burrow asks").size(12.0)).clicked() {
-                            self.active = 0;
-                            self.page = Page::Agents;
-                        }
+                        settings = ui.link(RichText::new("When to ask").size(12.0)).on_hover_text("Open the settings that decide when Burrow asks").clicked();
                     });
                 });
             });
-        if let Some(ok) = answer {
-            let mut list = self.shared.approvals.lock().unwrap();
-            if let Some(pos) = list.iter().position(|a| a.id == id) {
+        if settings {
+            self.active = 0;
+            self.page = Page::Agents;
+            answer = Some(crate::shared::Answer::No);
+        }
+        if let Some(reply) = answer {
+            let mut list = self.shared.approvals.lock();
+            if let Some(pos) = list.iter().position(|a| a.id == ask.id) {
                 let a = list.remove(pos);
-                let _ = a.reply.send(ok);
+                let _ = a.reply.send(reply);
             }
         }
     }
@@ -1733,15 +2023,30 @@ impl App {
             return;
         }
         let screen = ctx.screen_rect();
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("toasts")));
         let mut y = screen.bottom() - 16.0;
-        for t in self.toasts.iter().rev().take(4) {
-            let g = painter.layout(t.text.clone(), egui::FontId::proportional(13.5), Color32::WHITE, 380.0);
-            let r = Rect::from_min_size(Pos2::new(screen.right() - 16.0 - g.size().x - 24.0, y - g.size().y - 20.0), g.size() + Vec2::new(24.0, 20.0));
-            painter.rect_filled(r, 8.0, if t.ok { Color32::from_rgb(0x2E, 0x33, 0x4A) } else { Color32::from_rgb(0xC2, 0x3B, 0x4F) });
-            painter.rect_filled(Rect::from_min_size(r.min, Vec2::new(4.0, r.height())), 2.0, if t.ok { pal::ACCENT() } else { pal::DANGER() });
-            painter.galley(r.min + Vec2::new(14.0, 10.0), g, Color32::WHITE);
-            y = r.top() - 8.0;
+        let mut gone = None;
+        let shown: Vec<Toast> = self.toasts.iter().rev().take(4).cloned().collect();
+        for t in shown {
+            let r = egui::Area::new(egui::Id::new(("toast", t.id))).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_BOTTOM).fixed_pos(Pos2::new(screen.right() - 16.0, y)).show(ctx, |ui| {
+                let g = ui.painter().layout(t.text.clone(), egui::FontId::proportional(13.5), Color32::WHITE, 360.0);
+                let (r, resp) = ui.allocate_exact_size(g.size() + Vec2::new(46.0, 20.0), Sense::click());
+                ui.painter().rect_filled(r, 8.0, if t.ok { Color32::from_rgb(0x2E, 0x33, 0x4A) } else { Color32::from_rgb(0xB0, 0x32, 0x45) });
+                ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(4.0, r.height())), 2.0, if t.ok { pal::ACCENT() } else { Color32::WHITE });
+                ui.painter().galley(r.min + Vec2::new(14.0, 10.0), g, Color32::WHITE);
+                ui.painter().text(Pos2::new(r.right() - 14.0, r.top() + 16.0), egui::Align2::CENTER_CENTER, egui_phosphor::regular::X, egui::FontId::proportional(11.0), Color32::from_white_alpha(if resp.hovered() { 255 } else { 130 }));
+                resp.on_hover_text("Click to dismiss. Older messages are under the bell.")
+            });
+            if r.inner.clicked() {
+                gone = Some(t.id);
+            } else if r.inner.hovered() {
+                if let Some(x) = self.toasts.iter_mut().find(|x| x.id == t.id) {
+                    x.at = Instant::now();
+                }
+            }
+            y = r.response.rect.top() - 8.0;
+        }
+        if let Some(id) = gone {
+            self.toasts.retain(|t| t.id != id);
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
@@ -1758,21 +2063,19 @@ impl App {
             self.side_tab = 4;
             self.ai.focus = true;
         }
-        let (k, w, tab, shift_tab, n) = ctx.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::K),
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::W),
-                i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab),
-                i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab),
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::T),
-            )
+        let on_k = self.palette_on_k();
+        let (k, w, tab, shift_tab) = ctx.input_mut(|i| {
+            let shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+            let search = [egui::Key::K, egui::Key::P, egui::Key::T].into_iter().filter(|key| i.consume_key(shift, *key)).count() > 0;
+            let shift_tab = i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab);
+            (search || (on_k && i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)), i.consume_key(shift, egui::Key::W), i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab), shift_tab)
         });
-        if k || n {
+        if k {
             self.palette = Some((String::new(), 0));
         }
         if w {
             let a = self.active;
-            self.close_tab(a);
+            self.request_close(a);
         }
         if tab && !self.tabs.is_empty() {
             self.active = (self.active + 1) % self.tabs.len();
@@ -1831,6 +2134,7 @@ impl eframe::App for App {
             self.look = Some(look);
             kit::apply_theme(ctx, st.app_theme, st.accent, st.ui_scale);
         }
+        self.fit_window(ctx);
         self.housekeeping(ctx);
         self.shortcuts(ctx);
         let a = &self.vault.settings.alerts;
@@ -1839,7 +2143,16 @@ impl eframe::App for App {
             Some(m) => !m,
             None => !self.close_held,
         };
-        if a.enabled && a.keep_running && !self.quitting && hold && ctx.input(|i| i.viewport().close_requested()) {
+        let closing = !self.quitting && ctx.input(|i| i.viewport().close_requested());
+        let stays = a.enabled && a.keep_running && hold;
+        if closing && !stays {
+            let left = self.unfinished();
+            if !left.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm = Some(crate::confirm::Ask::new("Close Burrow?", "These are still open or running:", "Close Burrow", crate::confirm::Act::Quit).items(left));
+            }
+        }
+        if closing && stays {
             self.close_held = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1850,7 +2163,7 @@ impl eframe::App for App {
         }
 
         egui::TopBottomPanel::top("tabs")
-            .exact_height(46.0)
+            .exact_height(if kit::short(ctx) { 40.0 } else { 46.0 })
             .frame(egui::Frame::new().fill(pal::TOP()))
             .show(ctx, |ui| self.tab_bar(ui));
 
@@ -1860,6 +2173,11 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::BG())).show(ctx, |ui| {
             let idx = self.active.min(self.tabs.len() - 1);
             self.active = idx;
+            for t in self.tabs.iter_mut() {
+                if let Tab::Files(f) = t {
+                    f.poll(&mut FilesCx { vault: &self.vault, events: &self.shared.events, toasts: &mut toasts, open_terminal: &mut open_terminal, edit_host: &mut edit_host });
+                }
+            }
             match &mut self.tabs[idx] {
                 Tab::Vault => crate::pages::vault(self, ui),
                 Tab::Files(f) => {
@@ -1919,6 +2237,10 @@ impl eframe::App for App {
         self.paste_confirm_ui(ctx);
         self.held_ui(ctx);
         self.kept_ui(ctx);
+        crate::confirm::window(self, ctx);
+        crate::ask::window(ctx, &mut self.asked);
+        crate::lock::change_window(self, ctx);
+        crate::lock::agent_question(self, ctx);
         crate::services_page::dialogs(self, ctx);
         crate::bundle_page::dialogs(self, ctx);
         self.notes_ui(ctx);
@@ -1927,7 +2249,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let local: Vec<u64> = self.shared.sessions.lock().unwrap().iter().filter(|s| s.local.is_some()).map(|s| s.id).collect();
+        let local: Vec<u64> = self.shared.sessions.lock().iter().filter(|s| s.local.is_some()).map(|s| s.id).collect();
         for id in local {
             self.shared.close_session(id);
         }
@@ -1935,6 +2257,9 @@ impl eframe::App for App {
             self.save_now();
         }
         self.commands.save();
+        if let Some(text) = self.window.filter(|w| saved_window() != Some(*w)).and_then(|w| serde_json::to_string(&w).ok()) {
+            let _ = std::fs::write(model::data_dir().join("window.json"), text);
+        }
         crate::shared::remove_bridge_file();
     }
 }

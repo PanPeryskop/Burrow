@@ -27,7 +27,7 @@ pub fn install() {
 fn write(text: &str) {
     let path = log_path();
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::rename(&path, path.with_extension("old.log"));
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{} Burrow {} ({} {})\n{text}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);

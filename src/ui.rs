@@ -267,6 +267,10 @@ pub fn icon_toggle(ui: &mut egui::Ui, icon: &str, selected: bool, size: Vec2) ->
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+pub fn danger_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).strong().color(Color32::WHITE)).fill(pal::DANGER())
+}
+
 pub fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).strong().color(Color32::WHITE)).fill(pal::ACCENT())
 }
@@ -274,7 +278,7 @@ pub fn primary_button(text: &str) -> egui::Button<'static> {
 pub fn avatar(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     ui.painter().rect_filled(rect, size * 0.25, color);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.42), Color32::WHITE);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.42), if egui::Rgba::from(color).intensity() > 0.6 { pal::MUTED() } else { Color32::WHITE });
     resp
 }
 
@@ -302,36 +306,88 @@ pub fn big_icon(ui: &mut egui::Ui, icon: &str) {
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(26.0), pal::TEXT());
 }
 
-/// A host tile: coloured square with initials, name and "ssh, user".
-pub fn host_card(ui: &mut egui::Ui, h: &Host, width: f32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 60.0), Sense::click());
-    let fill = if resp.hovered() { pal::CARD_HOVER() } else { pal::CARD() };
-    ui.painter().rect_filled(rect, 8.0, fill);
-    let icon = Rect::from_min_size(rect.min + Vec2::new(12.0, 10.0), Vec2::splat(40.0));
-    ui.painter().rect_filled(icon, 9.0, host_color(h));
-    ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, h.initials(), egui::FontId::proportional(16.0), Color32::WHITE);
-    let x = icon.right() + 12.0;
-    let clip = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(rect.right() - 26.0, rect.bottom()));
-    let p = ui.painter().with_clip_rect(clip);
-    p.text(Pos2::new(x, rect.top() + 21.0), egui::Align2::LEFT_CENTER, h.display_name(), egui::FontId::proportional(14.0), pal::TEXT());
-    let user = if h.username.is_empty() { "root".to_string() } else { h.username.clone() };
-    let mut sub = format!("ssh, {user}");
-    if !h.tags.is_empty() {
-        sub.push_str(&format!(" · {}", h.tags.join(", ")));
+fn card_details(h: &Host) -> String {
+    if h.tags.is_empty() {
+        h.target()
+    } else {
+        format!("{} · {}", h.target(), h.tags.join(", "))
     }
-    p.text(Pos2::new(x, rect.top() + 40.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), pal::MUTED());
-    if h.favorite {
-        ui.painter().text(Pos2::new(rect.right() - 12.0, rect.top() + 14.0), egui::Align2::CENTER_CENTER, "\u{E46A}", egui::FontId::proportional(12.0), pal::WARN());
-    }
+}
+
+fn card_body(ui: &egui::Ui, h: &Host, rect: Rect, over: bool, right: f32) {
+    ui.painter().rect_filled(rect, 8.0, if over { pal::CARD_HOVER() } else { pal::CARD() });
+    let icon = Rect::from_min_size(rect.min + Vec2::new(9.0, 9.0), Vec2::splat(36.0));
+    ui.painter().rect_filled(icon, 8.0, host_color(h));
+    ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, h.initials(), egui::FontId::proportional(14.5), Color32::WHITE);
     if h.production {
-        let tag = Rect::from_min_size(Pos2::new(icon.left() + 4.0, icon.bottom() - 9.0), Vec2::new(32.0, 13.0));
+        let tag = Rect::from_center_size(Pos2::new(icon.center().x, icon.bottom() - 1.0), Vec2::new(32.0, 13.0));
         ui.painter().rect_filled(tag, 4.0, pal::DANGER());
         ui.painter().text(tag.center(), egui::Align2::CENTER_CENTER, "PROD", egui::FontId::proportional(8.5), Color32::WHITE);
     }
-    if !h.agent_access {
-        ui.painter().text(Pos2::new(rect.right() - 12.0, rect.bottom() - 14.0), egui::Align2::CENTER_CENTER, "\u{E2FA}", egui::FontId::proportional(11.0), pal::MUTED());
+    let x = icon.right() + 10.0;
+    let clip = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(right, rect.bottom()));
+    let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+    let star = if h.favorite { format!("{}  ", egui_phosphor::regular::STAR) } else { String::new() };
+    p.text(Pos2::new(x, rect.top() + 18.0), egui::Align2::LEFT_CENTER, format!("{star}{}", h.display_name()), egui::FontId::proportional(14.0), pal::TEXT());
+    p.text(Pos2::new(x, rect.top() + 37.0), egui::Align2::LEFT_CENTER, card_details(h), egui::FontId::proportional(11.5), pal::MUTED());
+}
+
+pub fn host_pick(ui: &mut egui::Ui, h: &Host, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+    card_body(ui, h, rect, resp.hovered(), rect.right() - 10.0);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub fn host_card(ui: &mut egui::Ui, h: &Host, width: f32, picked: bool) -> HostCard {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+    let over = ui.rect_contains_pointer(rect);
+    let button = |n: f32| Rect::from_center_size(Pos2::new(rect.right() - 20.0 - n * 28.0, rect.center().y), Vec2::splat(26.0));
+    card_body(ui, h, rect, over, button(1.0).left() - 4.0);
+    if picked {
+        ui.painter().rect_stroke(rect, 8.0, (1.5, pal::ACCENT()), egui::StrokeKind::Inside);
     }
-    resp.on_hover_text(format!("{}\nClick to connect, right-click for more", h.target()))
+    let files = ui.interact(button(1.0), resp.id.with("files"), Sense::click());
+    let more = ui.interact(button(0.0), resp.id.with("more"), Sense::click());
+    for (r, icon) in [(&files, egui_phosphor::regular::FOLDER), (&more, egui_phosphor::regular::DOTS_THREE_VERTICAL)] {
+        if r.hovered() {
+            ui.painter().rect_filled(r.rect, 6.0, pal::SELECTED());
+        }
+        let color = if r.hovered() { pal::TEXT() } else { pal::MUTED() };
+        ui.painter().text(r.rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(16.0), color);
+    }
+    let sub = card_details(h);
+    let files = files.on_hover_text("Browse files").on_hover_cursor(egui::CursorIcon::PointingHand);
+    let more = more.on_hover_text("More actions").on_hover_cursor(egui::CursorIcon::PointingHand);
+    let agents = if h.agent_access { "" } else { "\nAI agents are blocked on this server" };
+    let open = resp.on_hover_text(format!("{sub}\nClick to open a terminal{agents}")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    HostCard { files: files.clicked(), open, more }
+}
+
+pub fn compact(ctx: &egui::Context) -> bool {
+    ctx.screen_rect().width() < 1400.0
+}
+
+pub fn short(ctx: &egui::Context) -> bool {
+    ctx.screen_rect().height() < 760.0
+}
+
+pub fn title_tab(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+    let size = if compact(ui.ctx()) { 16.0 } else { 18.0 };
+    let color = if selected { pal::TEXT() } else { pal::MUTED() };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(size), color);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(4.0, 10.0), Sense::click());
+    let color = if resp.hovered() { pal::TEXT() } else { color };
+    ui.painter().galley_with_override_text_color(Pos2::new(rect.left() + 2.0, rect.center().y - galley.size().y / 2.0 - 1.0), galley, color);
+    if selected {
+        ui.painter().rect_filled(Rect::from_min_max(Pos2::new(rect.left() + 2.0, rect.bottom() - 3.0), Pos2::new(rect.right() - 2.0, rect.bottom() - 1.0)), 1.0, pal::ACCENT());
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub struct HostCard {
+    pub open: egui::Response,
+    pub files: bool,
+    pub more: egui::Response,
 }
 
 #[derive(Default)]
@@ -375,7 +431,7 @@ pub fn connect_card(
     let a = Pos2::new(rect.left() + 12.0, y);
     let b = Pos2::new(rect.right() - 12.0, y);
     ui.painter().line_segment([a, b], Stroke::new(3.0_f32, pal::LINE()));
-    let (frac, color) = if let Some(_) = error {
+    let (frac, color) = if error.is_some() {
         (1.0, pal::DANGER())
     } else if connecting {
         (1.0 - (-elapsed / 2.5).exp() * 0.95, pal::ACCENT())
@@ -415,7 +471,7 @@ pub fn connect_card(
                 if ui.add(primary_button("Retry")).clicked() {
                     out.retry = true;
                 }
-                if ui.button("Edit host").clicked() {
+                if ui.button("Edit server").clicked() {
                     out.edit = true;
                 }
             });
@@ -423,7 +479,13 @@ pub fn connect_card(
     });
 }
 
-/// A labelled section heading.
+pub fn prod_badge(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 16.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, pal::DANGER());
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "PROD", egui::FontId::proportional(10.0), Color32::WHITE);
+    resp.on_hover_text("Production server")
+}
+
 pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).strong().size(15.0).color(pal::TEXT()));
 }
