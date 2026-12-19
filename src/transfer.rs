@@ -1,17 +1,16 @@
 use crate::ssh::{self, shell_quote as q, Progress, SftpConn, SshHandle};
 use anyhow::{anyhow, bail, Result};
 use russh::ChannelMsg;
-use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use std::io::{Read, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 const PART: &str = ".burrow-part";
 const CHUNK: usize = 256 * 1024;
-const TAIL: u64 = 64 * 1024;
+const RESUME_FROM: u64 = 1024 * 1024;
 pub const PARALLEL: usize = 4;
 
 pub fn remote_shell_path(p: &str) -> String {
@@ -40,7 +39,7 @@ pub async fn upload(conn: &SftpConn, local: &Path, remote: &str, prog: &Progress
         }
         return ssh::upload(&conn.sftp, local, remote, prog).await;
     }
-    upload_file(&conn.sftp, local, remote, prog).await
+    upload_file(conn, local, remote, prog).await
 }
 
 pub async fn download(conn: &SftpConn, remote: &str, local: &Path, prog: &Progress) -> Result<()> {
@@ -52,83 +51,141 @@ pub async fn download(conn: &SftpConn, remote: &str, local: &Path, prog: &Progre
         }
         return ssh::download(&conn.sftp, remote, local, prog).await;
     }
-    download_file(&conn.sftp, remote, local, prog).await
+    download_file(conn, remote, local, prog).await
 }
 
-async fn read_exact_at<R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin>(r: &mut R, at: u64, len: usize) -> Option<Vec<u8>> {
-    r.seek(SeekFrom::Start(at)).await.ok()?;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await.ok()?;
-    Some(buf)
+async fn same_start(h: &SshHandle, remote: &str, local: &Path, len: u64) -> bool {
+    if len < RESUME_FROM {
+        return false;
+    }
+    let path = local.to_path_buf();
+    let ours = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        let copied = std::io::copy(&mut std::fs::File::open(path)?.take(len), &mut HashSink(&mut hash))?;
+        Ok(if copied == len { hash.finalize().iter().map(|b| format!("{b:02x}")).collect() } else { String::new() })
+    });
+    let cmd = format!("head -c {len} -- {} | sha256sum", remote_shell_path(remote));
+    let theirs = ssh::exec(h, &cmd, std::time::Duration::from_secs(180), None).await.map(|r| r.stdout.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default();
+    matches!(ours.await, Ok(Ok(ours)) if ours.len() == 64 && ours == theirs)
 }
 
-pub async fn upload_file(sftp: &SftpSession, local: &Path, remote: &str, prog: &Progress) -> Result<()> {
+struct HashSink<'a>(&'a mut sha2::Sha256);
+
+impl Write for HashSink<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        self.0.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn swap_in_cmd(part: &str, target: &str) -> String {
+    format!(
+        "P={p}; T={t}; R=$(readlink -f -- \"$T\" 2>/dev/null); [ -n \"$R\" ] || R=$T; \
+         if [ -e \"$R\" ]; then \
+           cp --attributes-only --preserve=mode,ownership,xattr -- \"$R\" \"$P\" 2>/dev/null; \
+           A=$(stat -c %u:%g:%a -- \"$R\" 2>/dev/null); B=$(stat -c %u:%g:%a -- \"$P\" 2>/dev/null); \
+           if [ -n \"$A\" ] && [ \"$A\" = \"$B\" ] && mv -f -- \"$P\" \"$R\" 2>/dev/null; then :; else cat -- \"$P\" > \"$R\" && rm -f -- \"$P\"; fi; \
+         else mv -- \"$P\" \"$R\"; fi && echo DONE",
+        p = remote_shell_path(part),
+        t = remote_shell_path(target)
+    )
+}
+
+pub async fn upload_file(conn: &SftpConn, local: &Path, remote: &str, prog: &Progress) -> Result<()> {
+    let sftp = &conn.sftp;
+    let cannot = |e: String| anyhow!("Cannot write {remote}: {e}");
     let size = std::fs::metadata(local)?.len();
     prog.total.fetch_add(size, Ordering::Relaxed);
     let part = format!("{remote}{PART}");
-    let mut src = tokio::fs::File::open(local).await?;
-    let mut offset = sftp.metadata(part.clone()).await.ok().and_then(|m| m.size).filter(|s| *s > 0 && *s <= size).unwrap_or(0);
-    if offset > 0 {
-        let n = offset.min(TAIL);
-        let same = match sftp.open(part.clone()).await {
-            Ok(mut rf) => {
-                let theirs = read_exact_at(&mut rf, offset - n, n as usize).await;
-                let ours = read_exact_at(&mut src, offset - n, n as usize).await;
-                theirs.is_some() && theirs == ours
-            }
-            Err(_) => false,
-        };
-        if !same {
-            offset = 0;
-        }
+    let old = sftp.metadata(remote.to_string()).await.ok();
+    if old.as_ref().is_some_and(|m| m.is_dir()) {
+        bail!("Cannot write {remote}: there is a folder with this name");
     }
-    let dst = if offset > 0 {
-        let mut f = sftp.open_with_flags(part.clone(), OpenFlags::WRITE).await.map_err(|e| anyhow!("Cannot write {remote}: {e}"))?;
-        f.seek(SeekFrom::Start(offset)).await?;
+    let mut src = tokio::fs::File::open(local).await?;
+    let mut offset = sftp.metadata(part.clone()).await.ok().and_then(|m| m.size).filter(|s| *s <= size).unwrap_or(0);
+    if !same_start(&conn.handle, &part, local, offset).await {
+        offset = 0;
+    }
+    let flags = if offset > 0 { OpenFlags::WRITE } else { OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE };
+    if offset == 0 {
+        let _ = sftp.remove_file(part.clone()).await;
+    }
+    let mut dst = if old.is_some() && offset == 0 {
+        let attrs = FileAttributes { permissions: Some(0o600), ..FileAttributes::empty() };
+        sftp.open_with_flags_and_attributes(part.clone(), flags, attrs).await
+    } else {
+        sftp.open_with_flags(part.clone(), flags).await
+    }
+    .map_err(|e| cannot(e.to_string()))?;
+    if offset > 0 {
+        dst.seek(SeekFrom::Start(offset)).await?;
         src.seek(SeekFrom::Start(offset)).await?;
         prog.done.fetch_add(offset, Ordering::Relaxed);
-        f
-    } else {
-        src.seek(SeekFrom::Start(0)).await?;
-        sftp.create(part.clone()).await.map_err(|e| anyhow!("Cannot write {remote}: {e}"))?
-    };
+    }
     ssh::copy_stream(src, dst, prog).await?;
-    if sftp.rename(part.clone(), remote.to_string()).await.is_err() {
-        let _ = sftp.remove_file(remote.to_string()).await;
+    let arrived = sftp.metadata(part.clone()).await.ok().and_then(|m| m.size);
+    if arrived.is_some_and(|n| n != size) {
+        bail!("Cannot finish {remote}: {} of {size} bytes arrived. Try again to continue.", arrived.unwrap_or(0));
+    }
+    let Some(old) = old else {
         sftp.rename(part, remote.to_string()).await.map_err(|e| anyhow!("Cannot finish {remote}: {e}"))?;
+        prog.files.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    };
+    let swapped = ssh::exec(&conn.handle, &swap_in_cmd(&part, remote), std::time::Duration::from_secs(600), None).await;
+    match swapped {
+        Ok(r) if r.stdout.contains("DONE") => {}
+        Ok(r) if r.stderr.contains("ermission denied") || r.stderr.contains("No space") || r.stderr.contains("ead-only") => {
+            let _ = sftp.remove_file(part).await;
+            return Err(cannot(r.stderr.trim().to_string()));
+        }
+        _ => {
+            let attrs = FileAttributes { permissions: old.permissions, ..FileAttributes::empty() };
+            let _ = sftp.set_metadata(part.clone(), attrs).await;
+            if sftp.rename(part.clone(), remote.to_string()).await.is_err() {
+                let aside = format!("{remote}.burrow-old");
+                sftp.rename(remote.to_string(), aside.clone()).await.map_err(|e| anyhow!("Cannot replace {remote}: {e}"))?;
+                if let Err(e) = sftp.rename(part, remote.to_string()).await {
+                    let _ = sftp.rename(aside, remote.to_string()).await;
+                    bail!("Cannot finish {remote}: {e}");
+                }
+                let _ = sftp.remove_file(aside).await;
+            }
+        }
     }
     prog.files.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
-pub async fn download_file(sftp: &SftpSession, remote: &str, local: &Path, prog: &Progress) -> Result<()> {
+pub async fn download_file(conn: &SftpConn, remote: &str, local: &Path, prog: &Progress) -> Result<()> {
+    let sftp = &conn.sftp;
     let size = sftp.metadata(remote.to_string()).await.map_err(|e| anyhow!("Cannot read {remote}: {e}"))?.size.unwrap_or(0);
     prog.total.fetch_add(size, Ordering::Relaxed);
     let mut part_name = local.file_name().unwrap_or_default().to_os_string();
     part_name.push(PART);
     let part = local.with_file_name(part_name);
     let mut src = sftp.open(remote.to_string()).await.map_err(|e| anyhow!("Cannot read {remote}: {e}"))?;
-    let mut offset = std::fs::metadata(&part).map(|m| m.len()).ok().filter(|s| *s > 0 && *s <= size).unwrap_or(0);
-    if offset > 0 {
-        let n = offset.min(TAIL);
-        let ours = match tokio::fs::File::open(&part).await {
-            Ok(mut f) => read_exact_at(&mut f, offset - n, n as usize).await,
-            Err(_) => None,
-        };
-        let theirs = read_exact_at(&mut src, offset - n, n as usize).await;
-        if ours.is_none() || ours != theirs {
-            offset = 0;
-        }
+    let mut offset = std::fs::metadata(&part).map(|m| m.len()).ok().filter(|s| *s <= size).unwrap_or(0);
+    if !same_start(&conn.handle, remote, &part, offset).await {
+        offset = 0;
     }
     let dst = if offset > 0 {
         src.seek(SeekFrom::Start(offset)).await?;
         prog.done.fetch_add(offset, Ordering::Relaxed);
         tokio::fs::OpenOptions::new().append(true).open(&part).await?
     } else {
-        src.seek(SeekFrom::Start(0)).await?;
         tokio::fs::File::create(&part).await?
     };
     ssh::copy_stream(src, dst, prog).await?;
+    let arrived = std::fs::metadata(&part)?.len();
+    if arrived < size {
+        bail!("Cannot finish {remote}: {arrived} of {size} bytes arrived. Try again to continue.");
+    }
     std::fs::rename(&part, local)?;
     prog.files.fetch_add(1, Ordering::Relaxed);
     Ok(())
@@ -341,7 +398,7 @@ pub async fn download_tree(h: &SshHandle, remote: &str, local: &Path, prog: &Pro
     };
     prog.total.fetch_add(estimate, Ordering::Relaxed);
     let mut ch = h.channel_open_session().await?;
-    ch.exec(true, format!("cd {parent_q} && tar -cf - -- {top_q} | gzip -1")).await?;
+    ch.exec(true, pack_cmd(&parent_q, &top_q)).await?;
     let _ = ch.eof().await;
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     let (done, files) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -382,10 +439,32 @@ pub async fn download_tree(h: &SshHandle, remote: &str, local: &Path, prog: &Pro
     if cancelled {
         bail!("Cancelled");
     }
-    if code.is_some_and(|c| c != 0) {
-        bail!("Packing on the server failed: {}", String::from_utf8_lossy(&err).trim());
+    unpacked?;
+    let err = String::from_utf8_lossy(&err);
+    if let Some(problem) = pack_problem(code, &err) {
+        bail!("{problem}");
     }
-    unpacked
+    Ok(())
+}
+
+fn pack_cmd(parent: &str, top: &str) -> String {
+    format!("cd {parent} || exit 2; exec 4>&1; C=$({{ {{ tar -cf - -- {top} 3>&- 4>&-; echo $? >&3; }} | gzip -1 >&4 3>&-; }} 3>&1); exit \"${{C:-2}}\"")
+}
+
+fn pack_problem(code: Option<u32>, err: &str) -> Option<String> {
+    let lines: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let harmless = |l: &&&str| l.contains("file changed as we read it") || l.contains("Removing leading") || l.contains("file removed before we read it") || l.contains("socket ignored");
+    let real: Vec<&str> = lines.iter().filter(|l| !harmless(l) && !l.contains("Exiting with failure status")).copied().collect();
+    match code {
+        Some(0) => None,
+        Some(1) if real.is_empty() => None,
+        None => Some("The connection ended before the whole folder arrived".into()),
+        _ => {
+            let shown: Vec<&str> = real.iter().take(4).copied().collect();
+            let more = real.len().saturating_sub(shown.len());
+            Some(format!("Some files could not be read, the rest was downloaded:\n{}{}", shown.join("\n"), if more > 0 { format!("\nand {more} more") } else { String::new() }))
+        }
+    }
 }
 
 pub async fn upload_many(conn: &SftpConn, items: Vec<(PathBuf, String)>, prog: &Progress) -> Result<()> {
@@ -403,6 +482,14 @@ pub async fn download_many(conn: &SftpConn, items: Vec<(String, PathBuf)>, prog:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packing_errors_are_reported() {
+        assert_eq!(pack_problem(Some(0), ""), None);
+        assert_eq!(pack_problem(Some(1), "tar: a.log: file changed as we read it\n"), None);
+        assert!(pack_problem(Some(2), "tar: secret: Cannot open: Permission denied\ntar: Exiting with failure status due to previous errors").unwrap().contains("secret"));
+        assert!(pack_problem(None, "").is_some());
+    }
 
     #[test]
     fn shell_paths() {

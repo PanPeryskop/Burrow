@@ -1,9 +1,10 @@
 use crate::ssh::SftpConn;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use sha2::Digest;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 pub struct Tracker {
     pub local: PathBuf,
@@ -34,24 +35,105 @@ impl Tracker {
     }
 }
 
+#[derive(Default)]
+struct WatchState {
+    stamp: Option<u32>,
+    problem: Option<String>,
+    again: bool,
+    busy: bool,
+    stopped: bool,
+}
+
 pub struct Watch {
     pub pane: usize,
     pub remote: String,
-    pub conn: Arc<SftpConn>,
-    pub tracker: Tracker,
-    pub stamp: Arc<Mutex<Option<u32>>>,
+    local: PathBuf,
+    state: Arc<Mutex<WatchState>>,
 }
 
 impl Watch {
+    pub fn start(rt: &tokio::runtime::Handle, pane: usize, remote: String, conn: Arc<SftpConn>, local: PathBuf, stamp: Option<u32>, tell: impl Fn(String, bool) + Send + 'static) -> Watch {
+        let state = Arc::new(Mutex::new(WatchState { stamp, ..Default::default() }));
+        let mut tracker = Tracker::new(local.clone());
+        let (path, shared) = (remote.clone(), state.clone());
+        rt.spawn(async move {
+            let name = file_name(&path);
+            loop {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                let (again, known) = {
+                    let mut s = shared.lock();
+                    if s.stopped {
+                        return;
+                    }
+                    (std::mem::take(&mut s.again), s.stamp)
+                };
+                let data = match tracker.changed() {
+                    Some(d) => d,
+                    None if again => match std::fs::read(&tracker.local) {
+                        Ok(d) => d,
+                        Err(_) => continue,
+                    },
+                    None => continue,
+                };
+                shared.lock().busy = true;
+                let r = send(&conn, &path, &data, known, again).await;
+                let mut s = shared.lock();
+                s.busy = false;
+                match r {
+                    Ok(stamp) => {
+                        s.stamp = stamp;
+                        s.problem = None;
+                        tell(format!("Uploaded {name}"), true);
+                        if s.stopped {
+                            remove_copy(&tracker.local);
+                        }
+                    }
+                    Err(e) => {
+                        s.problem = Some(e.to_string());
+                        tell(format!("{name} was not uploaded: {e}"), false);
+                    }
+                }
+            }
+        });
+        Watch { pane, remote, local, state }
+    }
+
     pub fn name(&self) -> String {
         file_name(&self.remote)
+    }
+
+    pub fn local(&self) -> &Path {
+        &self.local
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        self.state.lock().problem.clone()
+    }
+
+    pub fn push_anyway(&self) {
+        let mut s = self.state.lock();
+        s.again = true;
+        s.problem = None;
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        remove_copy(&self.tracker.local);
+        let mut s = self.state.lock();
+        s.stopped = true;
+        if !s.busy && s.problem.is_none() {
+            remove_copy(&self.local);
+        }
     }
+}
+
+async fn send(conn: &SftpConn, path: &str, data: &[u8], known: Option<u32>, force: bool) -> Result<Option<u32>> {
+    let stamp = || async { conn.sftp.metadata(path.to_string()).await.ok().and_then(|m| m.mtime) };
+    if !force && conflict(known, stamp().await) {
+        bail!("it was changed on the server after you opened it");
+    }
+    crate::ssh::write_remote(conn, path, data).await?;
+    Ok(stamp().await)
 }
 
 pub fn conflict(known: Option<u32>, now: Option<u32>) -> bool {

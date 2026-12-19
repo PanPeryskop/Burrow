@@ -1,7 +1,3 @@
-//! The file browser (SFTP): two panes, each showing this computer or a server.
-//! Drag between panes, drop files in from Explorer, drag files out to Explorer,
-//! zip/extract, rename, edit, permissions and a transfer queue.
-
 use crate::model::{Host, Vault};
 use crate::ssh::{self, AppEvent, Progress, SftpConn};
 use crate::ui::{self as kit, pal};
@@ -10,7 +6,8 @@ use egui::{Color32, Key, Pos2, Rect, RichText, Sense, Vec2};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -87,8 +84,16 @@ pub enum Mode {
     Remote,
 }
 
+type ViewKey = (u64, String, bool, u8, bool);
+
 pub struct Pane {
     pub mode: Mode,
+    round: u64,
+    version: u64,
+    view: Option<(ViewKey, Arc<Vec<Entry>>)>,
+    cursor: Option<usize>,
+    scroll: f32,
+    reveal: bool,
     pub remote: Option<RemoteState>,
     pub path: String,
     pub entries: Vec<Entry>,
@@ -119,6 +124,12 @@ impl Pane {
         };
         Pane {
             mode,
+            round: next_round(),
+            version: 0,
+            view: None,
+            cursor: None,
+            scroll: 0.0,
+            reveal: false,
             remote: None,
             path,
             entries: vec![],
@@ -126,7 +137,7 @@ impl Pane {
             anchor: None,
             filter: String::new(),
             show_filter: false,
-            show_hidden: true,
+            show_hidden: false,
             back: vec![],
             fwd: vec![],
             sort_col: 0,
@@ -148,14 +159,14 @@ impl Pane {
     pub fn title(&self) -> String {
         match self.mode {
             Mode::Local => "Local".into(),
-            Mode::Picker => "Select host".into(),
+            Mode::Picker => "Select a server".into(),
             Mode::Remote => self.remote.as_ref().map(|r| r.host.display_name()).unwrap_or_default(),
         }
     }
 
     fn ready(&self) -> bool {
         match self.mode {
-            Mode::Local => true,
+            Mode::Local => !self.path.is_empty(),
             Mode::Remote => self.conn().is_some(),
             Mode::Picker => false,
         }
@@ -201,27 +212,60 @@ impl Pane {
         }
     }
 
-    fn visible(&self) -> Vec<Entry> {
-        let f = self.filter.to_lowercase();
-        let mut v: Vec<Entry> = self
+    fn visible(&mut self) -> Arc<Vec<Entry>> {
+        let key = (self.version, self.filter.to_lowercase(), self.show_hidden, self.sort_col, self.sort_asc);
+        if let Some((_, v)) = self.view.as_ref().filter(|(k, _)| *k == key) {
+            return v.clone();
+        }
+        let v = Arc::new(self.arrange(&key.1));
+        self.view = Some((key, v.clone()));
+        v
+    }
+
+    fn arrange(&self, filter: &str) -> Vec<Entry> {
+        let mut v: Vec<(String, &Entry)> = self
             .entries
             .iter()
             .filter(|e| self.show_hidden || !e.name.starts_with('.'))
-            .filter(|e| f.is_empty() || e.name.to_lowercase().contains(&f))
-            .cloned()
+            .map(|e| (e.name.to_lowercase(), e))
+            .filter(|(low, _)| filter.is_empty() || low.contains(filter))
             .collect();
-        let asc = self.sort_asc;
-        v.sort_by(|a, b| {
+        let by_rights = self.mode == Mode::Remote;
+        v.sort_by(|(an, a), (bn, b)| {
             let o = match self.sort_col {
                 1 => a.modified.cmp(&b.modified),
                 2 => a.size.cmp(&b.size),
+                3 if by_rights => a.perms.cmp(&b.perms),
                 3 => a.kind().cmp(&b.kind()),
-                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                _ => an.cmp(bn),
             };
-            let o = if asc { o } else { o.reverse() };
-            b.is_dir.cmp(&a.is_dir).then(o)
+            let o = if self.sort_asc { o } else { o.reverse() };
+            b.is_dir.cmp(&a.is_dir).then(o).then_with(|| an.cmp(bn))
         });
-        v
+        v.into_iter().map(|(_, e)| e.clone()).collect()
+    }
+
+    fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+        self.version += 1;
+    }
+
+    fn hidden_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.name.starts_with('.')).count()
+    }
+
+    fn pick(&mut self, rows: &[Entry], at: usize, extend: bool) {
+        let Some(e) = rows.get(at) else { return };
+        let from = self.anchor.filter(|_| extend).filter(|a| *a < rows.len());
+        self.selected = match from {
+            Some(a) => rows[a.min(at)..=a.max(at)].iter().map(|x| x.name.clone()).collect(),
+            None => std::iter::once(e.name.clone()).collect(),
+        };
+        if from.is_none() {
+            self.anchor = Some(at);
+        }
+        self.cursor = Some(at);
+        self.reveal = true;
     }
 
     fn crumbs(&self) -> Vec<(String, String)> {
@@ -261,6 +305,129 @@ impl Pane {
         }
         out
     }
+}
+
+fn next_round() -> u64 {
+    static ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    ROUND.fetch_add(1, Ordering::Relaxed)
+}
+
+fn file_manager() -> &'static str {
+    if cfg!(windows) {
+        "Explorer"
+    } else if cfg!(target_os = "macos") {
+        "Finder"
+    } else {
+        "the file manager"
+    }
+}
+
+fn trash_name() -> &'static str {
+    if cfg!(windows) {
+        "Recycle Bin"
+    } else {
+        "Trash"
+    }
+}
+
+fn check_trash(paths: &[PathBuf]) -> Result<()> {
+    if paths.is_empty() {
+        bail!("Nothing to delete");
+    }
+    match paths.iter().find(|p| !p.is_absolute() || p.parent().is_none() || p.file_name().is_none()) {
+        Some(p) => bail!("{} can't be deleted", p.display()),
+        None => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
+    check_trash(paths)?;
+    let mut from: Vec<u16> = vec![];
+    for p in paths {
+        from.extend(p.as_os_str().encode_wide().map(|c| if c == u16::from(b'/') { u16::from(b'\\') } else { c }));
+        from.push(0);
+    }
+    from.push(0);
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING) as u16;
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 {
+        bail!("Windows could not move it to the Recycle Bin (code {code}). Is a file still open?");
+    }
+    if op.fAnyOperationsAborted != 0 {
+        bail!("Stopped. Some items were not deleted.");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
+    check_trash(paths)?;
+    let bin = dirs::home_dir().ok_or_else(|| anyhow!("No home folder"))?.join(".Trash");
+    for p in paths {
+        let name = p.file_name().ok_or_else(|| anyhow!("{} can't be deleted", p.display()))?.to_string_lossy().to_string();
+        let mut to = bin.join(&name);
+        if to.symlink_metadata().is_ok() {
+            to = bin.join(format!("{name} {}", chrono::Local::now().format("%H.%M.%S%.3f")));
+        }
+        std::fs::rename(p, &to).map_err(|e| anyhow!("Could not move {name} to the Trash: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
+    check_trash(paths)?;
+    let out = std::process::Command::new("gio").arg("trash").arg("--").args(paths).output().map_err(|_| anyhow!("Could not use the Trash: the gio command is missing. Nothing was deleted."))?;
+    if !out.status.success() {
+        bail!("Could not move to the Trash: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+fn rename_local(from: &str, to: &str) -> Result<()> {
+    if Path::new(to).symlink_metadata().is_ok() && from.to_lowercase() != to.to_lowercase() {
+        bail!("{to} already exists");
+    }
+    std::fs::rename(from, to).map_err(|e| anyhow!("{from}: {e}"))
+}
+
+fn free_name(taken: &HashSet<String>, name: &str) -> String {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    let first = format!("{stem} copy{ext}");
+    if !taken.contains(&first) {
+        return first;
+    }
+    (2..).map(|n| format!("{stem} copy {n}{ext}")).find(|n| !taken.contains(n)).unwrap_or(first)
+}
+
+fn check_name(name: &str) -> Result<String> {
+    let n = name.trim();
+    if n.is_empty() || n == "." || n == ".." {
+        bail!("Type a name first");
+    }
+    Ok(n.to_string())
+}
+
+fn fit_crumbs(widths: &[f32], room: f32) -> usize {
+    let mut used = 0.0;
+    let mut first = widths.len();
+    for (k, w) in widths.iter().enumerate().rev() {
+        used += w;
+        if used > room && first < widths.len() {
+            break;
+        }
+        first = k;
+    }
+    first
 }
 
 fn list_local(path: &str) -> Result<Vec<Entry>> {
@@ -323,6 +490,33 @@ fn copy_local_recursive(src: &Path, dst: &Path, prog: &Progress) -> Result<()> {
     Ok(())
 }
 
+fn copy_into(paths: &[PathBuf], dest: &Path, prog: &Progress) -> Result<()> {
+    for p in paths {
+        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let to = dest.join(&name);
+        if &to == p {
+            bail!("Source and destination are the same");
+        }
+        let full = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
+        if p.is_dir() && full(dest).starts_with(full(p)) {
+            bail!("Can't copy {name} into itself");
+        }
+        prog.total.fetch_add(local_size(p), Ordering::Relaxed);
+        copy_local_recursive(p, &to, prog)?;
+    }
+    Ok(())
+}
+
+fn keep_in_downloads(paths: &[PathBuf]) -> Result<PathBuf> {
+    let dir = dirs::download_dir().or_else(dirs::home_dir).ok_or_else(|| anyhow!("No Downloads folder"))?;
+    for p in paths {
+        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let to = std::iter::once(name.clone()).chain((1..).map(|n| format!("{n} {name}"))).map(|n| dir.join(n)).find(|t| !t.exists()).unwrap_or_else(|| dir.join(&name));
+        std::fs::copy(p, &to).map_err(|e| anyhow!("Could not save {name}: {e}"))?;
+    }
+    Ok(dir)
+}
+
 fn local_size(p: &Path) -> u64 {
     if p.is_dir() {
         std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| local_size(&e.path())).sum()).unwrap_or(0)
@@ -341,7 +535,7 @@ fn run_local(dir: &str, prog: &str, args: &[String]) -> Result<String> {
     }
     let out = cmd.output().map_err(|e| anyhow!("Could not run {prog}: {e}"))?;
     if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim().to_string());
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -371,6 +565,39 @@ pub fn open_with_system(path: &str) {
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+const EDIT_LIMIT: u64 = 5_000_000;
+
+fn local_stamp(path: &str) -> Option<u32> {
+    let t = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as u32)
+}
+
+fn save_local(path: &str, text: &str, known: Option<u32>, force: bool) -> std::result::Result<Option<u32>, SaveProblem> {
+    if !force && crate::remote_edit::conflict(known, local_stamp(path)) {
+        return Err(SaveProblem::Changed);
+    }
+    std::fs::write(path, text).map_err(|e| SaveProblem::Failed(e.to_string()))?;
+    Ok(local_stamp(path))
+}
+
+async fn save_remote(c: &SftpConn, path: &str, text: &str, known: Option<u32>, force: bool) -> std::result::Result<Option<u32>, SaveProblem> {
+    let stamp = || async { c.sftp.metadata(path.to_string()).await.ok().and_then(|m| m.mtime) };
+    if !force && crate::remote_edit::conflict(known, stamp().await) {
+        return Err(SaveProblem::Changed);
+    }
+    ssh::write_remote(c, path, text.as_bytes()).await.map_err(|e| SaveProblem::Failed(e.to_string()))?;
+    Ok(stamp().await)
+}
+
+fn name_list(ui: &mut egui::Ui, names: &[String]) {
+    for n in names.iter().take(6) {
+        ui.add(egui::Label::new(RichText::new(n).strong().color(pal::TEXT())).truncate());
+    }
+    if names.len() > 6 {
+        ui.label(RichText::new(format!("and {} more", names.len() - 6)).color(pal::MUTED()));
+    }
 }
 
 async fn remote_sh(conn: &SftpConn, cmd: &str) -> Result<String> {
@@ -438,20 +665,33 @@ fn perm_to_octal(p: &str) -> String {
 
 fn column_x(rect: Rect) -> [f32; 4] {
     let w = rect.width();
-    [rect.left(), rect.left() + w * 0.44, rect.left() + w * 0.68, rect.left() + w * 0.84]
+    if w < 480.0 {
+        let size = rect.right() - 110.0;
+        return [rect.left(), size, size, rect.right()];
+    }
+    [rect.left(), rect.left() + w * 0.46, rect.left() + w * 0.69, rect.left() + w * 0.84]
 }
 
 enum Msg {
-    Connected(usize, Result<(Arc<SftpConn>, String)>),
-    Listed(usize, String, Result<Vec<Entry>>),
+    Connected(usize, u64, Result<(Arc<SftpConn>, String)>),
+    Listed(usize, u64, String, Result<Vec<Entry>>),
     Done { msg: String, ok: bool, refresh: [bool; 2] },
-    EditorLoaded(Result<String>),
+    OpDone(u64),
+    EditorLoaded(u64, Option<u32>, Result<String>),
+    EditorSaved(u64, String, std::result::Result<Option<u32>, SaveProblem>),
     OpenLocal(String),
     ExternalReady(usize, String, PathBuf, Arc<SftpConn>, Option<u32>),
+    DragReady(Result<Vec<PathBuf>>),
 }
 
-const TRANSFER_HEAD: f32 = 36.0;
-const TRANSFER_ROW: f32 = 34.0;
+enum SaveProblem {
+    Changed,
+    Failed(String),
+}
+
+const ROW_H: f32 = 28.0;
+const TRANSFER_HEAD: f32 = 34.0;
+const TRANSFER_ROW: f32 = 30.0;
 
 pub struct Transfer {
     pub label: String,
@@ -464,7 +704,7 @@ pub struct Transfer {
 
 #[derive(Clone)]
 enum Retry {
-    Upload { paths: Vec<PathBuf>, to: usize, dest: String },
+    Upload { paths: Vec<PathBuf>, conn: Arc<SftpConn>, host: String, to: usize, dest: String },
     Download { conn: Arc<SftpConn>, srcs: Vec<String>, dir: PathBuf, refresh: Option<usize> },
 }
 
@@ -475,16 +715,29 @@ enum Dialog {
     Compress(usize, Vec<String>, String, bool),
     Chmod(usize, Vec<String>, String, bool),
     GoTo(usize, String),
+    Replace(Vec<String>, Box<Act>),
+    Unsaved,
 }
 
 struct Editor {
+    id: u64,
     pane: usize,
     remote: Option<Arc<SftpConn>>,
     path: String,
     text: String,
     original: String,
     loading: bool,
+    saving: bool,
+    close_after: bool,
+    changed_elsewhere: bool,
+    stamp: Option<u32>,
     error: Option<String>,
+}
+
+impl Editor {
+    fn dirty(&self) -> bool {
+        self.text != self.original
+    }
 }
 
 struct Drag {
@@ -507,7 +760,9 @@ enum Act {
     Back(usize),
     Fwd(usize),
     Open(usize, String),
-    Transfer { from: usize, names: Vec<String>, to: usize, dest: String },
+    Transfer { from: usize, names: Vec<String>, to: usize, dest: String, sure: bool },
+    Put { paths: Vec<PathBuf>, to: usize, dest: String, sure: bool },
+    Reconnect(usize),
     Move { pane: usize, names: Vec<String>, dest: String },
     Rename(usize, String, String),
     Extract(usize, String),
@@ -536,12 +791,13 @@ pub struct FilesTab {
     editor: Option<Editor>,
     pub drag_out_request: Option<Vec<PathBuf>>,
     last_hover_pane: usize,
+    active_pane: usize,
+    ops: Vec<(u64, String)>,
     ctx: egui::Context,
     rt: tokio::runtime::Handle,
     acts: Vec<Act>,
     initialised: bool,
     watches: Vec<crate::remote_edit::Watch>,
-    watch_at: Option<Instant>,
     editor_label: String,
     pub start_path: Option<String>,
     pub uploads: Vec<PathBuf>,
@@ -561,12 +817,13 @@ impl FilesTab {
             editor: None,
             drag_out_request: None,
             last_hover_pane: 1,
+            active_pane: 0,
+            ops: vec![],
             ctx: ctx.clone(),
             rt: rt.clone(),
             acts: vec![],
             initialised: false,
             watches: vec![],
-            watch_at: None,
             editor_label: "VS Code".into(),
             start_path: None,
             uploads: vec![],
@@ -587,9 +844,13 @@ impl FilesTab {
     }
 
     pub fn connect(&mut self, i: usize, host: Host, vault: &Vault, events: &mpsc::Sender<AppEvent>) {
+        self.active_pane = i;
         let p = &mut self.panes[i];
         p.mode = Mode::Remote;
-        p.entries.clear();
+        p.round = next_round();
+        let round = p.round;
+        p.loading = false;
+        p.set_entries(vec![]);
         p.selected.clear();
         p.path.clear();
         p.back.clear();
@@ -616,42 +877,33 @@ impl FilesTab {
                 Ok((Arc::new(conn), home))
             }
             .await;
-            let _ = tx.send(Msg::Connected(i, r));
+            let _ = tx.send(Msg::Connected(i, round, r));
             ctx.request_repaint();
         });
     }
 
     fn load(&mut self, i: usize, path: String) {
         let p = &mut self.panes[i];
-        match p.mode {
-            Mode::Local => {
-                match list_local(&path) {
-                    Ok(v) => {
-                        p.entries = v;
-                        p.path = path;
-                        p.error = None;
-                    }
-                    Err(e) => p.error = Some(e.to_string()),
-                }
-                p.selected.clear();
-            }
-            Mode::Remote => {
-                let Some(conn) = p.conn() else { return };
-                p.loading = true;
-                let tx = self.tx.clone();
-                let ctx = self.ctx.clone();
-                self.rt.spawn(async move {
-                    let r = ssh::list_dir(&conn.sftp, &path).await.map(|v| {
-                        v.into_iter()
-                            .map(|e| Entry { name: e.name, is_dir: e.is_dir, is_link: e.is_link, size: e.size, modified: e.modified, perms: e.permissions })
-                            .collect()
-                    });
-                    let _ = tx.send(Msg::Listed(i, path, r));
-                    ctx.request_repaint();
-                });
-            }
-            Mode::Picker => {}
+        if p.mode == Mode::Picker || (p.mode == Mode::Remote && p.conn().is_none()) {
+            return;
         }
+        p.round = next_round();
+        p.loading = true;
+        let (round, conn) = (p.round, p.conn().filter(|_| p.mode == Mode::Remote));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let r = match conn {
+                Some(conn) => ssh::list_dir(&conn.sftp, &path).await.map(|v| {
+                    v.into_iter().map(|e| Entry { name: e.name, is_dir: e.is_dir, is_link: e.is_link, size: e.size, modified: e.modified, perms: e.permissions }).collect()
+                }),
+                None => {
+                    let dir = path.clone();
+                    tokio::task::spawn_blocking(move || list_local(&dir)).await.unwrap_or_else(|e| Err(anyhow!("{e}")))
+                }
+            };
+            let _ = tx.send(Msg::Listed(i, round, path, r));
+            ctx.request_repaint();
+        });
     }
 
     fn navigate(&mut self, i: usize, path: String) {
@@ -664,21 +916,50 @@ impl FilesTab {
         self.load(i, path);
     }
 
-    fn spawn_op<F, Fut>(&self, refresh: [bool; 2], f: F)
+    fn begin_op(&mut self, label: String) -> u64 {
+        let id = next_round();
+        self.ops.push((id, label));
+        id
+    }
+
+    fn spawn_op<F, Fut>(&mut self, label: impl Into<String>, refresh: [bool; 2], f: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<String>> + Send + 'static,
     {
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
+        let id = self.begin_op(label.into());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
             let (msg, ok) = match f().await {
                 Ok(m) => (m, true),
                 Err(e) => (e.to_string(), false),
             };
+            let _ = tx.send(Msg::OpDone(id));
             let _ = tx.send(Msg::Done { msg, ok, refresh });
             ctx.request_repaint();
         });
+    }
+
+    fn spawn_local<F>(&mut self, label: impl Into<String>, refresh: [bool; 2], f: F)
+    where
+        F: FnOnce() -> Result<String> + Send + 'static,
+    {
+        self.spawn_op(label, refresh, move || async move { tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(anyhow!("{e}"))) });
+    }
+
+    pub fn unfinished(&self) -> Option<String> {
+        if let Some(ed) = self.editor.as_ref().filter(|e| e.dirty()) {
+            return Some(format!("{} has changes that are not saved.", crate::remote_edit::file_name(&ed.path.replace('\\', "/"))));
+        }
+        if let Some(w) = self.watches.iter().find(|w| w.problem().is_some()) {
+            return Some(format!("Your last save of {} did not reach the server.", w.name()));
+        }
+        let n = self.transfers.iter().filter(|t| t.state.lock().is_none()).count();
+        match n {
+            0 => None,
+            1 => Some("1 transfer is still running.".into()),
+            _ => Some(format!("{n} transfers are still running.")),
+        }
     }
 
     fn rf(i: usize) -> [bool; 2] {
@@ -687,10 +968,11 @@ impl FilesTab {
         r
     }
 
-    fn poll(&mut self, cx: &mut FilesCx) {
+    pub fn poll(&mut self, cx: &mut FilesCx) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Connected(i, r) => {
+                Msg::Connected(i, round, _) if self.panes[i].round != round => {}
+                Msg::Connected(i, _, r) => {
                     let start = self.start_path.take();
                     let p = &mut self.panes[i];
                     let mut load = None;
@@ -720,19 +1002,23 @@ impl FilesTab {
                         self.load(i, h.clone());
                         let up = std::mem::take(&mut self.uploads);
                         if !up.is_empty() {
-                            self.start_transfer_paths(up, i, h);
+                            self.put(up, i, h, false);
                         }
                     }
                 }
-                Msg::Listed(i, path, r) => {
+                Msg::Listed(i, round, ..) if self.panes[i].round != round => {}
+                Msg::Listed(i, _, path, r) => {
                     let p = &mut self.panes[i];
                     p.loading = false;
                     match r {
                         Ok(v) => {
                             if p.path != path {
                                 p.selected.clear();
+                                p.cursor = None;
+                                p.anchor = None;
+                                p.scroll = 0.0;
                             }
-                            p.entries = v;
+                            p.set_entries(v);
                             p.path = path;
                             p.error = None;
                             let names: HashSet<String> = p.entries.iter().map(|e| e.name.clone()).collect();
@@ -752,9 +1038,11 @@ impl FilesTab {
                         }
                     }
                 }
-                Msg::EditorLoaded(r) => {
-                    if let Some(ed) = self.editor.as_mut() {
+                Msg::OpDone(id) => self.ops.retain(|o| o.0 != id),
+                Msg::EditorLoaded(id, stamp, r) => {
+                    if let Some(ed) = self.editor.as_mut().filter(|e| e.id == id) {
                         ed.loading = false;
+                        ed.stamp = stamp;
                         match r {
                             Ok(t) => {
                                 ed.text = t.clone();
@@ -764,6 +1052,40 @@ impl FilesTab {
                         }
                     }
                 }
+                Msg::EditorSaved(id, text, r) => {
+                    let Some(ed) = self.editor.as_mut().filter(|e| e.id == id) else { continue };
+                    ed.saving = false;
+                    match r {
+                        Ok(stamp) => {
+                            ed.original = text;
+                            ed.stamp = stamp;
+                            ed.error = None;
+                            ed.changed_elsewhere = false;
+                            cx.toasts.push((format!("Saved {}", ed.path), true));
+                            let (pane, done) = (ed.pane, ed.close_after && !ed.dirty());
+                            if done {
+                                self.editor = None;
+                            }
+                            self.acts.push(Act::Refresh(pane));
+                        }
+                        Err(SaveProblem::Changed) => {
+                            ed.close_after = false;
+                            ed.changed_elsewhere = true;
+                        }
+                        Err(SaveProblem::Failed(e)) => {
+                            ed.close_after = false;
+                            ed.error = Some(format!("Not saved: {e}"));
+                        }
+                    }
+                }
+                Msg::DragReady(r) => match r {
+                    Ok(paths) if self.ctx.input(|i| i.pointer.primary_down()) => self.drag_out_request = Some(paths),
+                    Ok(paths) => match keep_in_downloads(&paths) {
+                        Ok(dir) => cx.toasts.push((format!("Saved to {}", dir.display()), true)),
+                        Err(e) => cx.toasts.push((e.to_string(), false)),
+                    },
+                    Err(e) => cx.toasts.push((format!("Could not prepare files: {e}"), false)),
+                },
                 Msg::OpenLocal(p) => open_with_system(&p),
                 Msg::ExternalReady(pane, remote, local, conn, stamp) => {
                     let name = crate::remote_edit::file_name(&remote);
@@ -785,38 +1107,18 @@ impl FilesTab {
                     };
                     if opened {
                         self.watches.retain(|w| w.remote != remote || w.pane != pane);
-                        self.watches.push(crate::remote_edit::Watch { pane, remote, conn, tracker: crate::remote_edit::Tracker::new(local), stamp: Arc::new(Mutex::new(stamp)) });
+                        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                        let tell = move |msg: String, ok: bool| {
+                            let _ = tx.send(Msg::Done { msg, ok, refresh: if ok { Self::rf(pane) } else { [false; 2] } });
+                            ctx.request_repaint();
+                        };
+                        self.watches.push(crate::remote_edit::Watch::start(&self.rt, pane, remote, conn, local, stamp, tell));
                     }
                 }
             }
-        }
-        if !self.watches.is_empty() && self.watch_at.is_none_or(|t| t.elapsed() > Duration::from_millis(800)) {
-            self.watch_at = Some(Instant::now());
-            let mut uploads = vec![];
-            for w in self.watches.iter_mut() {
-                if let Some(data) = w.tracker.changed() {
-                    uploads.push((w.conn.clone(), w.remote.clone(), Self::rf(w.pane), w.name(), data, w.stamp.clone()));
-                }
-            }
-            for (c, remote, refresh, name, data, stamp) in uploads {
-                self.spawn_op(refresh, move || async move {
-                    use tokio::io::AsyncWriteExt;
-                    let known = *stamp.lock().unwrap();
-                    let now = c.sftp.metadata(remote.clone()).await.ok().and_then(|m| m.mtime);
-                    if crate::remote_edit::conflict(known, now) {
-                        bail!("{name} was changed on the server after you opened it, so your save was not uploaded. Close it and open it again to get the latest version.");
-                    }
-                    let mut f = c.sftp.create(remote.clone()).await.map_err(|e| anyhow!("Could not upload {name}: {e}"))?;
-                    f.write_all(&data).await?;
-                    f.shutdown().await?;
-                    *stamp.lock().unwrap() = c.sftp.metadata(remote.clone()).await.ok().and_then(|m| m.mtime);
-                    Ok(format!("Uploaded {name}"))
-                });
-            }
-            self.ctx.request_repaint_after(Duration::from_millis(900));
         }
         for t in self.transfers.iter_mut() {
-            if t.finished_at.is_none() && t.state.lock().unwrap().is_some() {
+            if t.finished_at.is_none() && t.state.lock().is_some() {
                 t.finished_at = Some(Instant::now());
             }
         }
@@ -828,12 +1130,10 @@ impl FilesTab {
             let p = self.panes[0].path.clone();
             self.load(0, p);
         }
-        self.poll(cx);
-
         let full = ui.available_rect_before_wrap();
         self.editor_label = crate::remote_edit::editor_name(&cx.vault.settings.external_editor);
         let watch_h = if self.watches.is_empty() { 0.0 } else { 34.0 };
-        let transfers_h = self.transfers_height();
+        let transfers_h = self.transfers_height(full.height());
         let body = Rect::from_min_max(full.min, Pos2::new(full.max.x, full.max.y - transfers_h - watch_h));
         let mid = body.center().x;
         let rects = [
@@ -853,15 +1153,35 @@ impl FilesTab {
             child.painter().rect_filled(r, 0.0, pal::ACCENT().gamma_multiply(0.12));
             child.painter().hline(r.x_range(), r.top(), (1.0, pal::LINE()));
             child.add_space(12.0);
-            let names: Vec<String> = self.watches.iter().map(|w| w.name()).collect();
-            child.label(RichText::new(format!("{}  Editing in {}: {}", egui_phosphor::regular::CODE, self.editor_label, names.join(", "))).color(pal::TEXT()));
-            child.label(RichText::new("· every save uploads it to the server").size(12.0).color(pal::MUTED()));
-            child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                if ui.button("Stop").on_hover_text("Stop uploading changes from these files").clicked() {
-                    self.watches.clear();
+            let stuck = self.watches.iter().position(|w| w.problem().is_some());
+            match stuck.map(|k| (k, self.watches[k].name(), self.watches[k].problem().unwrap_or_default())) {
+                Some((k, name, problem)) => {
+                    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        if ui.button("Stop").on_hover_text(format!("Stop watching {name}. Your copy stays in {}", self.watches[k].local().display())).clicked() {
+                            self.watches.remove(k);
+                        } else if ui.button("Upload anyway").on_hover_text("Replace the file on the server with your version").clicked() {
+                            self.watches[k].push_anyway();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(format!("{}  {name}: {problem}", egui_phosphor::regular::WARNING)).color(pal::DANGER())).truncate()).on_hover_text(&problem);
+                        });
+                    });
                 }
-            });
+                None => {
+                    let names: Vec<String> = self.watches.iter().map(|w| w.name()).collect();
+                    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        if ui.button("Stop").on_hover_text("Stop uploading changes from these files").clicked() {
+                            self.watches.clear();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let text = format!("{}  Editing in {}: {}. Every save goes to the server.", egui_phosphor::regular::CODE, self.editor_label, names.join(", "));
+                            ui.add(egui::Label::new(RichText::new(text).color(pal::TEXT())).truncate());
+                        });
+                    });
+                }
+            }
         }
         if transfers_h > 0.0 {
             let r = Rect::from_min_max(Pos2::new(full.min.x, full.max.y - transfers_h), full.max);
@@ -872,7 +1192,7 @@ impl FilesTab {
         self.handle_drag(ui);
         self.handle_os_drop(ui);
         self.dialogs(ui.ctx(), cx);
-        self.editor_ui(ui.ctx(), cx);
+        self.editor_ui(ui.ctx());
 
         let acts = std::mem::take(&mut self.acts);
         for a in acts {
@@ -885,6 +1205,9 @@ impl FilesTab {
         ui.painter().rect_filled(rect, 0.0, pal::BG());
         if ui.rect_contains_pointer(rect) {
             self.last_hover_pane = i;
+            if ui.input(|inp| inp.pointer.any_pressed()) {
+                self.active_pane = i;
+            }
         }
         match self.panes[i].mode {
             Mode::Picker => return self.picker_ui(ui, i, cx),
@@ -897,11 +1220,11 @@ impl FilesTab {
         }
 
         // header
-        let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 96.0));
+        let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 80.0));
         ui.painter().rect_filled(header, 0.0, pal::PANEL());
-        let mut hu = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(Vec2::new(14.0, 10.0))));
+        let mut hu = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(Vec2::new(14.0, 7.0))));
         hu.horizontal(|ui| {
-            ui.set_height(32.0);
+            ui.set_height(30.0);
             let (color, initials) = match self.panes[i].mode {
                 Mode::Local => (pal::ACCENT(), "\u{E560}".to_string()),
                 _ => {
@@ -910,7 +1233,10 @@ impl FilesTab {
                 }
             };
             kit::avatar(ui, &initials, color, 26.0);
-            ui.label(RichText::new(self.panes[i].title()).strong().size(15.0).color(pal::TEXT()));
+            ui.add(egui::Label::new(RichText::new(self.panes[i].title()).strong().size(15.0).color(if self.active_pane == i { pal::ACCENT() } else { pal::TEXT() })).truncate());
+            if self.panes[i].remote.as_ref().is_some_and(|r| r.host.production) {
+                kit::prod_badge(ui);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button(RichText::new("Actions \u{E136}").strong().color(pal::TEXT()), |ui| self.actions_menu(ui, i));
                 if kit::ghost(ui, egui::Button::new(RichText::new("\u{E30C} Filter").strong().color(pal::TEXT())).frame(false)).clicked() {
@@ -925,7 +1251,7 @@ impl FilesTab {
                 }
             });
         });
-        hu.add_space(8.0);
+        hu.add_space(4.0);
         hu.horizontal(|ui| {
             let can_back = !self.panes[i].back.is_empty();
             let can_fwd = !self.panes[i].fwd.is_empty();
@@ -958,7 +1284,21 @@ impl FilesTab {
             } else {
                 let crumbs = self.panes[i].crumbs();
                 let n = crumbs.len();
-                for (k, (label, path)) in crumbs.into_iter().enumerate() {
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let gap = ui.spacing().item_spacing.x * 2.0 + ui.spacing().button_padding.x * 2.0 + 34.0;
+                let widths: Vec<f32> = crumbs.iter().map(|(label, _)| ui.painter().layout_no_wrap(label.clone(), font.clone(), pal::TEXT()).size().x + gap).collect();
+                let first = fit_crumbs(&widths, ui.available_width() - 60.0);
+                if first > 0 {
+                    ui.menu_button(RichText::new("...").color(pal::TEXT()), |ui| {
+                        for (label, path) in &crumbs[..first] {
+                            if ui.button(label).clicked() {
+                                self.acts.push(Act::Navigate(i, path.clone()));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+                for (k, (label, path)) in crumbs.into_iter().enumerate().skip(first) {
                     let resp = kit::ghost(ui, egui::Button::new(RichText::new(format!("\u{E24A} {label}")).color(pal::TEXT())).frame(false));
                     if resp.clicked() {
                         self.acts.push(Act::Navigate(i, path));
@@ -978,13 +1318,16 @@ impl FilesTab {
         });
 
         // column headers
-        let head_rect = Rect::from_min_size(Pos2::new(rect.left(), header.bottom()), Vec2::new(rect.width(), 34.0));
+        let head_rect = Rect::from_min_size(Pos2::new(rect.left(), header.bottom()), Vec2::new(rect.width(), 28.0));
         ui.painter().rect_filled(head_rect, 0.0, pal::PANEL2());
         let col_x = column_x(rect);
-        let names = ["Name", "Date Modified", "Size", "Kind"];
+        let names = ["Name", "Modified", "Size", if self.panes[i].mode == Mode::Remote { "Permissions" } else { "Kind" }];
         for (k, name) in names.iter().enumerate() {
             let x0 = col_x[k];
             let x1 = if k < 3 { col_x[k + 1] } else { rect.right() };
+            if x1 - x0 < 20.0 {
+                continue;
+            }
             let r = Rect::from_min_max(Pos2::new(x0, head_rect.top()), Pos2::new(x1, head_rect.bottom()));
             let resp = ui.interact(r, ui.id().with(("col", i, k)), Sense::click());
             let p = &self.panes[i];
@@ -1015,15 +1358,21 @@ impl FilesTab {
         let list_rect = Rect::from_min_max(Pos2::new(rect.left(), head_rect.bottom()), Pos2::new(rect.right(), rect.bottom() - footer_h));
         let visible = self.panes[i].visible();
         let remote = self.panes[i].mode == Mode::Remote;
-        let row_h = 40.0;
+        let row_h = ROW_H;
         let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect).id_salt(("list", i)));
         list_ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
         self.panes[i].row_rects.clear();
         let parent = self.panes[i].parent();
         let total_rows = visible.len() + parent.is_some() as usize;
-        let list_resp = egui::ScrollArea::vertical()
-            .id_salt(("list", self.id, i, self.panes[i].path.clone()))
-            .auto_shrink([false, false])
+        let mut area = egui::ScrollArea::vertical().id_salt(("list", self.id, i, self.panes[i].path.clone())).auto_shrink([false, false]);
+        if std::mem::take(&mut self.panes[i].reveal) {
+            let row = self.panes[i].cursor.unwrap_or(0) + parent.is_some() as usize;
+            let (top, bottom) = (row as f32 * row_h, (row + 1) as f32 * row_h);
+            let seen = self.panes[i].scroll;
+            let target = if top < seen { top } else { seen.max(bottom - list_rect.height()) };
+            area = area.vertical_scroll_offset(target.max(0.0));
+        }
+        let list_resp = area
             .show_rows(&mut list_ui, row_h, total_rows, |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for idx in range {
@@ -1041,10 +1390,11 @@ impl FilesTab {
                         self.panes[i].row_rects.push(("..".into(), true, row_rect));
                         continue;
                     }
-                    let e = &visible[idx - parent.is_some() as usize];
-                    self.row_ui(ui, i, e, row_rect, &col_x, &visible);
+                    let at = idx - parent.is_some() as usize;
+                    self.row_ui(ui, i, at, row_rect, &col_x, &visible);
                 }
             });
+        self.panes[i].scroll = list_resp.state.offset.y;
         let used = total_rows as f32 * row_h - list_resp.state.offset.y;
         let empty_area = Rect::from_min_max(Pos2::new(list_rect.left(), (list_rect.top() + used).max(list_rect.top())), list_rect.max);
         if empty_area.height() > 4.0 {
@@ -1055,9 +1405,14 @@ impl FilesTab {
             resp.context_menu(|ui| self.actions_menu(ui, i));
         }
         if let Some(err) = &self.panes[i].error {
-            let r = Rect::from_center_size(list_rect.center(), Vec2::new(list_rect.width() * 0.8, 60.0));
+            let lost = self.panes[i].conn().is_some_and(|c| c.handle.is_closed());
+            let r = Rect::from_center_size(list_rect.center(), Vec2::new(list_rect.width() * 0.8, if lost { 110.0 } else { 80.0 }));
             ui.painter().rect_filled(r, 8.0, pal::PANEL2());
-            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, err, egui::FontId::proportional(13.0), pal::DANGER());
+            let mut box_ui = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(12.0)).layout(egui::Layout::top_down(egui::Align::Center)));
+            box_ui.add(egui::Label::new(RichText::new(err).color(pal::DANGER())).wrap());
+            if lost && box_ui.add(kit::primary_button("Reconnect")).clicked() {
+                self.acts.push(Act::Reconnect(i));
+            }
         }
         if self.panes[i].loading {
             ui.painter().text(Pos2::new(list_rect.right() - 16.0, list_rect.top() + 12.0), egui::Align2::RIGHT_CENTER, "Loading…", egui::FontId::proportional(12.0), pal::MUTED());
@@ -1069,52 +1424,109 @@ impl FilesTab {
         ui.painter().rect_filled(foot, 0.0, pal::PANEL());
         let p = &self.panes[i];
         let sel_size: u64 = p.entries.iter().filter(|e| p.selected.contains(&e.name)).map(|e| e.size).sum();
-        let txt = if p.selected.is_empty() {
+        let hidden = p.hidden_count();
+        let mut txt = if p.selected.is_empty() {
             format!("{} items", visible.len())
         } else {
             format!("{} of {} selected · {}", p.selected.len(), visible.len(), human_size(sel_size))
         };
-        ui.painter().text(Pos2::new(foot.left() + 16.0, foot.center().y), egui::Align2::LEFT_CENTER, txt, egui::FontId::proportional(12.0), pal::MUTED());
-        let hint = if remote { "Drop files here to upload, or drag them out of the window to download" } else { "Drag to the other side to copy" };
-        ui.painter().text(Pos2::new(foot.right() - 16.0, foot.center().y), egui::Align2::RIGHT_CENTER, hint, egui::FontId::proportional(11.5), pal::MUTED().gamma_multiply(0.8));
-
-        // keyboard shortcuts when the pointer is over this pane
-        if ui.rect_contains_pointer(rect) && !ui.ctx().wants_keyboard_input() && self.dialog.is_none() && self.editor.is_none() {
-            let sel: Vec<String> = self.panes[i].selected.iter().cloned().collect();
-            let (del, f2, f5, bs, enter, all) = ui.input(|inp| {
-                (
-                    inp.key_pressed(Key::Delete),
-                    inp.key_pressed(Key::F2),
-                    inp.key_pressed(Key::F5),
-                    inp.key_pressed(Key::Backspace),
-                    inp.key_pressed(Key::Enter),
-                    inp.modifiers.command && inp.key_pressed(Key::A),
-                )
-            });
-            if del && !sel.is_empty() {
-                self.acts.push(Act::Dialog(Dialog::Delete(i, sel.clone())));
+        if let Some((_, op)) = self.ops.last().filter(|_| self.active_pane == i) {
+            txt = format!("{op}...");
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        let mut sel: Vec<String> = self.panes[i].selected.iter().cloned().collect();
+        sel.sort();
+        let other = 1 - i;
+        let other_ready = self.panes[other].ready();
+        let mut foot_ui = ui.new_child(egui::UiBuilder::new().max_rect(foot.shrink2(Vec2::new(14.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        foot_ui.label(RichText::new(txt).size(12.0).color(pal::MUTED()));
+        if hidden > 0 && sel.is_empty() {
+            let text = if self.panes[i].show_hidden { "Hide hidden files".to_string() } else { format!("{hidden} hidden") };
+            if foot_ui.link(RichText::new(text).size(12.0)).on_hover_text("Show or hide files whose name starts with a dot").clicked() {
+                self.panes[i].show_hidden = !self.panes[i].show_hidden;
             }
-            if f2 && sel.len() == 1 {
-                self.panes[i].renaming = Some((sel[0].clone(), sel[0].clone()));
-            }
-            if f5 {
-                self.acts.push(Act::Refresh(i));
-            }
-            if bs {
-                if let Some(p) = self.panes[i].parent() {
-                    self.acts.push(Act::Navigate(i, p));
+        }
+        foot_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let wide = rect.width() > 520.0;
+            if !sel.is_empty() {
+                if ui.link(RichText::new("Delete").size(12.0).color(pal::DANGER())).clicked() {
+                    self.acts.push(Act::Dialog(Dialog::Delete(i, sel.clone())));
                 }
+                if other_ready && ui.link(RichText::new(format!("Copy to {}", self.panes[other].title())).size(12.0)).clicked() {
+                    let dest = self.panes[other].path.clone();
+                    self.acts.push(Act::Transfer { from: i, names: sel.clone(), to: other, dest, sure: false });
+                } else if remote && !other_ready && ui.link(RichText::new("Download").size(12.0)).clicked() {
+                    self.acts.push(Act::DownloadTo(i, sel.clone()));
+                }
+            } else if wide {
+                let hint = if remote { "Drop files here to upload" } else { "Drag to the other side to copy" };
+                ui.label(RichText::new(hint).size(11.5).color(pal::MUTED().gamma_multiply(0.8)));
             }
-            if enter && sel.len() == 1 {
-                self.acts.push(Act::Open(i, sel[0].clone()));
-            }
-            if all {
-                self.panes[i].selected = visible.iter().map(|e| e.name.clone()).collect();
-            }
+        });
+
+        if self.active_pane == i && !crate::changes_page::modal_open(ui.ctx()) && !ui.ctx().wants_keyboard_input() && self.dialog.is_none() && self.editor.is_none() {
+            self.keys(ui, i, &visible, sel, list_rect.height());
         }
     }
 
-    fn row_ui(&mut self, ui: &mut egui::Ui, i: usize, e: &Entry, row_rect: Rect, col_x: &[f32; 4], visible: &[Entry]) {
+    fn keys(&mut self, ui: &egui::Ui, i: usize, visible: &[Entry], sel: Vec<String>, height: f32) {
+        let hit = |k: Key| ui.input(|inp| inp.key_pressed(k));
+        let (command, shift) = ui.input(|inp| (inp.modifiers.command, inp.modifiers.shift));
+        if hit(Key::Delete) && !sel.is_empty() {
+            self.acts.push(Act::Dialog(Dialog::Delete(i, sel.clone())));
+        }
+        if hit(Key::F2) && sel.len() == 1 {
+            self.panes[i].renaming = Some((sel[0].clone(), sel[0].clone()));
+        }
+        if hit(Key::F5) {
+            self.acts.push(Act::Refresh(i));
+        }
+        if hit(Key::Backspace) {
+            if let Some(p) = self.panes[i].parent() {
+                self.acts.push(Act::Navigate(i, p));
+            }
+        }
+        if hit(Key::Enter) && sel.len() == 1 {
+            self.acts.push(Act::Open(i, sel[0].clone()));
+        }
+        if command && hit(Key::A) {
+            self.panes[i].selected = visible.iter().map(|e| e.name.clone()).collect();
+        }
+        if hit(Key::Escape) {
+            self.panes[i].selected.clear();
+        }
+        if (hit(Key::ArrowLeft) && i == 1 || hit(Key::ArrowRight) && i == 0) && self.panes[1 - i].ready() {
+            self.active_pane = 1 - i;
+            return;
+        }
+        if visible.is_empty() {
+            return;
+        }
+        let last = visible.len() - 1;
+        let page = ((height / ROW_H) as usize).saturating_sub(1).max(1);
+        let at = self.panes[i].cursor.filter(|c| *c <= last);
+        let to = if hit(Key::ArrowDown) {
+            Some(at.map_or(0, |c| (c + 1).min(last)))
+        } else if hit(Key::ArrowUp) {
+            Some(at.map_or(0, |c| c.saturating_sub(1)))
+        } else if hit(Key::PageDown) {
+            Some(at.map_or(0, |c| (c + page).min(last)))
+        } else if hit(Key::PageUp) {
+            Some(at.map_or(0, |c| c.saturating_sub(page)))
+        } else if hit(Key::Home) {
+            Some(0)
+        } else if hit(Key::End) {
+            Some(last)
+        } else {
+            None
+        };
+        if let Some(to) = to {
+            self.panes[i].pick(visible, to, shift);
+        }
+    }
+
+    fn row_ui(&mut self, ui: &mut egui::Ui, i: usize, at: usize, row_rect: Rect, col_x: &[f32; 4], visible: &[Entry]) {
+        let e = &visible[at];
         let remote = self.panes[i].mode == Mode::Remote;
         let id = ui.id().with(("row", i, &e.name));
         let resp = ui.interact(row_rect, id, Sense::click_and_drag());
@@ -1158,45 +1570,42 @@ impl FilesTab {
         } else {
             let font = egui::FontId::proportional(13.5);
             let galley = ui.painter().layout_no_wrap(e.name.clone(), font, pal::TEXT());
-            let two_line = remote && !e.perms.is_empty();
-            let ty = if two_line { cy - 8.0 } else { cy };
             let clip = Rect::from_min_max(Pos2::new(name_x, row_rect.top()), Pos2::new(col_x[1] - 8.0, row_rect.bottom()));
-            ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).galley(Pos2::new(name_x, ty - galley.size().y / 2.0), galley, pal::TEXT());
-            if two_line {
-                let pstr = format!("{}{}", if e.is_dir { "d" } else if e.is_link { "l" } else { "-" }, e.perms);
-                ui.painter().text(Pos2::new(name_x, cy + 9.0), egui::Align2::LEFT_CENTER, pstr, egui::FontId::proportional(10.5), pal::MUTED());
-            }
+            ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).galley(Pos2::new(name_x, cy - galley.size().y / 2.0), galley, pal::TEXT());
         }
-        let small = egui::FontId::proportional(12.5);
-        ui.painter().text(Pos2::new(col_x[1] + 16.0, cy), egui::Align2::LEFT_CENTER, &e.modified, small.clone(), pal::MUTED());
-        let size = if e.is_dir { "- -".to_string() } else { human_size(e.size) };
-        ui.painter().text(Pos2::new(col_x[2] + 16.0, cy), egui::Align2::LEFT_CENTER, size, small.clone(), pal::MUTED());
-        ui.painter().text(Pos2::new(col_x[3] + 16.0, cy), egui::Align2::LEFT_CENTER, e.kind(), small, pal::MUTED());
+        let cell = |k: usize, text: &str| {
+            let right = if k < 3 { col_x[k + 1] } else { row_rect.right() };
+            if right - col_x[k] < 20.0 {
+                return;
+            }
+            let clip = Rect::from_min_max(Pos2::new(col_x[k], row_rect.top()), Pos2::new(right - 4.0, row_rect.bottom()));
+            ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).text(Pos2::new(col_x[k] + 16.0, cy), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(12.5), pal::MUTED());
+        };
+        cell(1, &e.modified);
+        cell(2, &if e.is_dir { "-".to_string() } else { human_size(e.size) });
+        if remote && !e.perms.is_empty() {
+            cell(3, &format!("{}{}", if e.is_dir { "d" } else if e.is_link { "l" } else { "-" }, e.perms));
+        } else {
+            cell(3, &e.kind());
+        }
 
         if resp.clicked() || resp.secondary_clicked() {
             let mods = ui.input(|i| i.modifiers);
-            let idx = visible.iter().position(|x| x.name == e.name);
             let p = &mut self.panes[i];
             if resp.secondary_clicked() {
                 if !p.selected.contains(&e.name) {
-                    p.selected.clear();
-                    p.selected.insert(e.name.clone());
-                    p.anchor = idx;
+                    p.pick(visible, at, false);
                 }
             } else if mods.command {
                 if !p.selected.remove(&e.name) {
                     p.selected.insert(e.name.clone());
                 }
-                p.anchor = idx;
-            } else if mods.shift && p.anchor.is_some() && idx.is_some() {
-                let (a, b) = (p.anchor.unwrap(), idx.unwrap());
-                let (a, b) = if a <= b { (a, b) } else { (b, a) };
-                p.selected = visible[a..=b.min(visible.len() - 1)].iter().map(|x| x.name.clone()).collect();
+                p.anchor = Some(at);
+                p.cursor = Some(at);
             } else {
-                p.selected.clear();
-                p.selected.insert(e.name.clone());
-                p.anchor = idx;
+                p.pick(visible, at, mods.shift);
             }
+            p.reveal = false;
         }
         if resp.double_clicked() {
             self.acts.push(Act::Open(i, e.name.clone()));
@@ -1244,7 +1653,7 @@ impl FilesTab {
         let arrow = if i == 0 { "→" } else { "←" };
         if ui.add_enabled(other_ready, egui::Button::new(format!("{arrow}  Copy to {}", self.panes[other].title()))).clicked() {
             let dest = self.panes[other].path.clone();
-            self.acts.push(Act::Transfer { from: i, names: sel.clone(), to: other, dest });
+            self.acts.push(Act::Transfer { from: i, names: sel.clone(), to: other, dest, sure: false });
             close = true;
         }
         if remote && ui.button("\u{E20C}  Download to…").clicked() {
@@ -1312,7 +1721,7 @@ impl FilesTab {
                 self.acts.push(Act::TerminalHere(i));
                 close = true;
             }
-        } else if ui.button("\u{E5DA}  Open in Explorer").clicked() {
+        } else if ui.button(format!("\u{E5DA}  Open in {}", file_manager())).clicked() {
             open_with_system(&self.panes[i].path);
             close = true;
         }
@@ -1332,7 +1741,7 @@ impl FilesTab {
         ui.checkbox(&mut self.panes[i].show_hidden, "Show hidden files");
         ui.separator();
         if remote {
-            if ui.button("\u{E0A0}  Connect another host…").clicked() {
+            if ui.button("\u{E0A0}  Connect another server...").clicked() {
                 self.acts.push(Act::SetPicker(i));
                 close = true;
             }
@@ -1358,15 +1767,15 @@ impl FilesTab {
             ui.vertical_centered(|ui| {
                 kit::big_icon(ui, "\u{E24A}");
                 ui.add_space(10.0);
-                ui.label(RichText::new("Connect to host").size(18.0).strong().color(pal::TEXT()));
-                ui.label(RichText::new("Save a host in the Vault first,\nthen manage its files here with SFTP.").color(pal::MUTED()));
+                ui.label(RichText::new("Connect to a server").size(18.0).strong().color(pal::TEXT()));
+                ui.label(RichText::new("Save a server on the Servers page first,\nthen manage its files here.").color(pal::MUTED()));
             });
             return;
         }
         let hosts: Vec<Host> = cx.vault.hosts.iter().filter(|h| h.matches(&self.panes[i].picker_search)).cloned().collect();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("Select Host").strong().size(15.0).color(pal::TEXT()));
+                ui.label(RichText::new("Select a server").strong().size(15.0).color(pal::TEXT()));
                 ui.label(RichText::new("Pick a server to browse its files").size(11.5).color(pal::MUTED()));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1378,13 +1787,11 @@ impl FilesTab {
         ui.add_space(10.0);
         ui.add(kit::field(&mut self.panes[i].picker_search).hint_text("\u{E30C}  Search").desired_width(f32::INFINITY));
         ui.add_space(14.0);
-        ui.label(RichText::new("Hosts").strong().color(pal::TEXT()));
-        ui.add_space(6.0);
         egui::ScrollArea::vertical().id_salt(("picker", self.id, i)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
                 for h in hosts {
-                    if kit::host_card(ui, &h, 250.0).clicked() {
+                    if kit::host_pick(ui, &h, 250.0).clicked() {
                         self.acts.push(Act::PickHost(i, h.clone()));
                     }
                 }
@@ -1413,11 +1820,12 @@ impl FilesTab {
         }
     }
 
-    fn transfers_height(&self) -> f32 {
+    fn transfers_height(&self, room: f32) -> f32 {
         if self.transfers.is_empty() {
             0.0
         } else {
-            TRANSFER_HEAD + TRANSFER_ROW * self.transfers.len().min(4) as f32 + 8.0
+            let rows = if room < 620.0 { 2 } else { 4 };
+            TRANSFER_HEAD + TRANSFER_ROW * self.transfers.len().min(rows) as f32 + 6.0
         }
     }
 
@@ -1438,13 +1846,17 @@ impl FilesTab {
         }
         let mut remove = None;
         let mut retry = None;
-        let n = self.transfers.len();
-        for (row_i, k) in (n.saturating_sub(4)..n).enumerate() {
+        let list = Rect::from_min_max(Pos2::new(inner.left(), head.bottom()), Pos2::new(inner.right(), rect.bottom() - 4.0));
+        let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list));
+        egui::ScrollArea::vertical().id_salt(("transfer-list", self.id)).auto_shrink([false, false]).stick_to_bottom(true).show_rows(&mut list_ui, TRANSFER_ROW, self.transfers.len(), |ui, range| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for k in range {
             let t = &self.transfers[k];
-            let row = Rect::from_min_size(Pos2::new(inner.left(), head.bottom() + row_i as f32 * TRANSFER_ROW), Vec2::new(inner.width(), TRANSFER_ROW));
+            let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TRANSFER_ROW), Sense::hover());
+            let painter = ui.painter().clone();
             let done = t.prog.done.load(Ordering::Relaxed);
             let total = t.prog.total.load(Ordering::Relaxed);
-            let state = t.state.lock().unwrap().clone();
+            let state = t.state.lock().clone();
             let (icon, color) = match &state {
                 None => ("\u{E2B2}", pal::ACCENT()),
                 Some(Ok(())) => ("\u{E182}", pal::OK()),
@@ -1494,6 +1906,7 @@ impl FilesTab {
                 }
             }
         }
+        });
         if clear {
             self.transfers.retain(|t| t.finished_at.is_none());
             return;
@@ -1501,7 +1914,10 @@ impl FilesTab {
         if let Some(k) = retry {
             let t = self.transfers.remove(k);
             match t.retry {
-                Some(Retry::Upload { paths, to, dest }) => self.start_transfer_paths(paths, to, dest),
+                Some(Retry::Upload { paths, conn, host, to, dest }) => {
+                    let current = self.panes[to].remote.as_ref().filter(|r| r.host.id == host).and_then(|r| r.conn.clone());
+                    self.upload_job(current.unwrap_or(conn), host, paths, to, dest);
+                }
                 Some(Retry::Download { conn, srcs, dir, refresh }) => self.download_job(conn, srcs, dir, refresh),
                 None => {}
             }
@@ -1557,7 +1973,7 @@ impl FilesTab {
                 Some(t) if t != drag.from => format!("Copy to {}", self.panes[t].title()),
                 Some(t) => match self.folder_at(t, p) {
                     Some(f) if !drag.names.contains(&f) => format!("Move into {f}"),
-                    _ => "Drop on the other side to copy, or drag out of the window to Explorer".into(),
+                    _ => format!("Drop on the other side to copy, or drag out of the window to {}", file_manager()),
                 },
                 None => String::new(),
             };
@@ -1581,7 +1997,7 @@ impl FilesTab {
                     if t != drag.from {
                         if self.panes[t].ready() {
                             let dest = self.dest_for(t, folder.as_deref());
-                            self.acts.push(Act::Transfer { from: drag.from, names: drag.names, to: t, dest });
+                            self.acts.push(Act::Transfer { from: drag.from, names: drag.names, to: t, dest, sure: false });
                         }
                     } else if let Some(f) = folder {
                         if !drag.names.contains(&f) {
@@ -1611,7 +2027,7 @@ impl FilesTab {
             let what = match self.panes[target].mode {
                 Mode::Remote => format!("Drop to upload to {}\n{}", self.panes[target].title(), self.panes[target].path),
                 Mode::Local => format!("Drop to copy into\n{}", self.panes[target].path),
-                Mode::Picker => "Connect to a host first".to_string(),
+                Mode::Picker => "Connect to a server first".to_string(),
             };
             painter.text(r.center(), egui::Align2::CENTER_CENTER, what, egui::FontId::proportional(18.0), Color32::WHITE);
         }
@@ -1620,54 +2036,67 @@ impl FilesTab {
             return;
         }
         let dest = self.panes[target].path.clone();
-        self.start_transfer_paths(paths, target, dest);
+        self.acts.push(Act::Put { paths, to: target, dest, sure: false });
     }
 
-    /// Copy files from this computer (given as full paths) into a pane.
-    pub fn start_transfer_paths(&mut self, paths: Vec<PathBuf>, to: usize, dest: String) {
-        let label = if paths.len() == 1 {
-            paths[0].file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+    fn clashes(&self, to: usize, dest: &str, names: &[String]) -> Vec<String> {
+        let p = &self.panes[to];
+        if p.path != dest {
+            return vec![];
+        }
+        let there: HashSet<&str> = p.entries.iter().map(|e| e.name.as_str()).collect();
+        names.iter().filter(|n| there.contains(n.as_str())).cloned().collect()
+    }
+
+    fn put(&mut self, paths: Vec<PathBuf>, to: usize, dest: String, sure: bool) {
+        let names: Vec<String> = paths.iter().filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string())).collect();
+        let clash = if sure { vec![] } else { self.clashes(to, &dest, &names) };
+        if clash.is_empty() {
+            self.start_transfer_paths(paths, to, dest);
         } else {
-            format!("{} items", paths.len())
-        };
+            self.dialog = Some(Dialog::Replace(clash, Box::new(Act::Put { paths, to, dest, sure: true })));
+        }
+    }
+
+    fn upload_job(&mut self, conn: Arc<SftpConn>, host: String, paths: Vec<PathBuf>, to: usize, dest: String) {
+        let label = if paths.len() == 1 { paths[0].file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default() } else { format!("{} items", paths.len()) };
         let prog = Arc::new(Progress::default());
         let state = Arc::new(Mutex::new(None));
-        let conn = self.panes[to].conn();
-        let local_dest = self.panes[to].mode == Mode::Local;
         self.transfers.push(Transfer {
-            label: format!("{label} → {}", self.panes[to].title()),
+            label: format!("{label} → {dest}"),
             prog: prog.clone(),
             state: state.clone(),
             started: Instant::now(),
             finished_at: None,
-            retry: (!local_dest).then(|| Retry::Upload { paths: paths.clone(), to, dest: dest.clone() }),
+            retry: Some(Retry::Upload { paths: paths.clone(), conn: conn.clone(), host, to, dest: dest.clone() }),
         });
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
-            let r: Result<()> = async {
-                let name_of = |p: &PathBuf| p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                if let (false, Some(c)) = (local_dest, &conn) {
-                    let items = paths.iter().map(|p| (p.clone(), ssh::join_remote(&dest, &name_of(p)))).collect();
-                    return crate::transfer::upload_many(c, items, &prog).await;
-                }
-                for p in &paths {
-                    let d = PathBuf::from(&dest).join(name_of(p));
-                    if &d == p {
-                        bail!("Source and destination are the same");
-                    }
-                    let (src_full, dst_full) = (p.canonicalize().unwrap_or_else(|_| p.clone()), PathBuf::from(&dest).canonicalize().unwrap_or_else(|_| PathBuf::from(&dest)));
-                    if p.is_dir() && dst_full.starts_with(&src_full) {
-                        bail!("Can't copy {} into itself", name_of(p));
-                    }
-                    prog.total.fetch_add(local_size(p), Ordering::Relaxed);
-                    let (p2, prog2) = (p.clone(), prog.clone());
-                    tokio::task::spawn_blocking(move || copy_local_recursive(&p2, &d, &prog2)).await??;
-                }
-                Ok(())
-            }
-            .await;
-            *state.lock().unwrap() = Some(r.map_err(|e| e.to_string()));
+            let items = paths.iter().map(|p| (p.clone(), ssh::join_remote(&dest, &p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()))).collect();
+            let r = crate::transfer::upload_many(&conn, items, &prog).await;
+            *state.lock() = Some(r.map_err(|e| e.to_string()));
+            let _ = tx.send(Msg::Done { msg: String::new(), ok: true, refresh: Self::rf(to) });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_transfer_paths(&mut self, paths: Vec<PathBuf>, to: usize, dest: String) {
+        if let (Mode::Remote, Some(conn)) = (&self.panes[to].mode, self.panes[to].conn()) {
+            let host = self.panes[to].remote.as_ref().map(|r| r.host.id.clone()).unwrap_or_default();
+            self.upload_job(conn, host, paths, to, dest);
+            return;
+        }
+        if self.panes[to].mode != Mode::Local || dest.is_empty() {
+            return;
+        }
+        let label = if paths.len() == 1 { paths[0].file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default() } else { format!("{} items", paths.len()) };
+        let prog = Arc::new(Progress::default());
+        let state = Arc::new(Mutex::new(None));
+        self.transfers.push(Transfer { label: format!("{label} → {dest}"), prog: prog.clone(), state: state.clone(), started: Instant::now(), finished_at: None, retry: None });
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let r = tokio::task::spawn_blocking(move || copy_into(&paths, &PathBuf::from(dest), &prog)).await.unwrap_or_else(|e| Err(anyhow!("{e}")));
+            *state.lock() = Some(r.map_err(|e| e.to_string()));
             let _ = tx.send(Msg::Done { msg: String::new(), ok: true, refresh: Self::rf(to) });
             ctx.request_repaint();
         });
@@ -1684,7 +2113,10 @@ impl FilesTab {
             Dialog::Compress(..) => "Compress",
             Dialog::Chmod(..) => "Permissions",
             Dialog::GoTo(..) => "Go to path",
+            Dialog::Replace(..) => "Replace files?",
+            Dialog::Unsaved => "Unsaved changes",
         };
+        let mut discard = false;
         egui::Window::new(title)
             .id(egui::Id::new(("files-dialog", self.id)))
             .collapsible(false)
@@ -1700,13 +2132,36 @@ impl FilesTab {
                             ok = true;
                         }
                     }
-                    Dialog::Delete(_, names) => {
-                        ui.label(if names.len() == 1 {
-                            format!("Delete “{}”? Folders are deleted with everything inside.", names[0])
-                        } else {
-                            format!("Delete {} items? Folders are deleted with everything inside.", names.len())
+                    Dialog::Delete(i, names) => {
+                        ui.set_max_width(460.0);
+                        let p = &self.panes[*i];
+                        let what = if names.len() == 1 { "this item".to_string() } else { format!("these {} items", names.len()) };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("Delete {what} from {}?", if p.mode == Mode::Local { "this computer".to_string() } else { p.title() }));
+                            if p.remote.as_ref().is_some_and(|r| r.host.production) {
+                                kit::prod_badge(ui);
+                            }
                         });
-                        ui.label(RichText::new("This cannot be undone.").color(pal::DANGER()));
+                        ui.add_space(4.0);
+                        name_list(ui, names);
+                        ui.label(RichText::new(format!("in {}", p.path)).size(12.0).color(pal::MUTED()));
+                        ui.add_space(4.0);
+                        if p.mode == Mode::Local {
+                            ui.label(RichText::new(format!("They go to the {}.", trash_name())).color(pal::MUTED()));
+                        } else {
+                            ui.label(RichText::new("Folders go with everything inside. This cannot be undone.").color(pal::DANGER()));
+                        }
+                    }
+                    Dialog::Replace(names, _) => {
+                        ui.set_max_width(460.0);
+                        ui.label(if names.len() == 1 { "This is already there and would be replaced:".to_string() } else { format!("These {} are already there and would be replaced:", names.len()) });
+                        ui.add_space(4.0);
+                        name_list(ui, names);
+                    }
+                    Dialog::Unsaved => {
+                        ui.set_max_width(460.0);
+                        let path = self.editor.as_ref().map(|e| e.path.clone()).unwrap_or_default();
+                        ui.label(format!("{path} has changes that are not saved."));
                     }
                     Dialog::Compress(_, names, archive, zip) => {
                         ui.label(format!("Pack {} item(s) into one archive.", names.len()));
@@ -1769,10 +2224,17 @@ impl FilesTab {
                         let label = match &d {
                             Dialog::Delete(..) => "Delete",
                             Dialog::GoTo(..) => "Go",
+                            Dialog::Replace(..) => "Replace",
+                            Dialog::Unsaved => "Save",
                             _ => "OK",
                         };
-                        if ui.add(kit::primary_button(label)).clicked() {
+                        let danger = matches!(d, Dialog::Delete(..) | Dialog::Replace(..));
+                        let b = if danger { kit::danger_button(label) } else { kit::primary_button(label) };
+                        if ui.add(b).clicked() {
                             ok = true;
+                        }
+                        if matches!(d, Dialog::Unsaved) && ui.button("Don't save").clicked() {
+                            discard = true;
                         }
                     });
                 });
@@ -1780,7 +2242,9 @@ impl FilesTab {
                     keep = false;
                 }
             });
-        if ok {
+        if discard {
+            self.editor = None;
+        } else if ok {
             self.run_dialog(d, cx);
         } else if keep {
             self.dialog = Some(d);
@@ -1790,31 +2254,56 @@ impl FilesTab {
     fn run_dialog(&mut self, d: Dialog, cx: &mut FilesCx) {
         match d {
             Dialog::GoTo(i, path) => self.navigate(i, path),
+            Dialog::Replace(_, act) => self.apply(*act, cx),
+            Dialog::Unsaved => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.close_after = true;
+                }
+                self.save_editor(false);
+            }
+            Dialog::NewFolder(i, name) | Dialog::NewFile(i, name) if check_name(&name).is_err() || !self.panes[i].ready() => {
+                let why = if self.panes[i].ready() { "Type a name first" } else { "Open a folder first" };
+                cx.toasts.push((why.into(), false));
+            }
             Dialog::NewFolder(i, name) => {
-                let full = self.panes[i].full(&name);
+                let full = self.panes[i].full(name.trim());
                 if self.panes[i].mode == Mode::Local {
-                    if let Err(e) = std::fs::create_dir_all(&full) {
-                        cx.toasts.push((e.to_string(), false));
-                    }
-                    self.acts.push(Act::Refresh(i));
+                    self.spawn_local("Creating the folder", Self::rf(i), move || {
+                        if Path::new(&full).exists() {
+                            bail!("{full} already exists");
+                        }
+                        std::fs::create_dir_all(&full).map_err(|e| anyhow!("{full}: {e}"))?;
+                        Ok(String::new())
+                    });
                 } else if let Some(c) = self.panes[i].conn() {
-                    self.spawn_op(Self::rf(i), move || async move {
+                    self.spawn_op("Creating the folder", Self::rf(i), move || async move {
+                        if c.sftp.symlink_metadata(full.clone()).await.is_ok() {
+                            bail!("{full} already exists");
+                        }
                         c.sftp.create_dir(full.clone()).await.map_err(|e| anyhow!("Could not create {full}: {e}"))?;
                         Ok(String::new())
                     });
                 }
             }
             Dialog::NewFile(i, name) => {
-                let full = self.panes[i].full(&name);
+                let full = self.panes[i].full(name.trim());
                 if self.panes[i].mode == Mode::Local {
-                    if let Err(e) = std::fs::write(&full, b"") {
-                        cx.toasts.push((e.to_string(), false));
-                    }
-                    self.acts.push(Act::Refresh(i));
+                    self.spawn_local("Creating the file", Self::rf(i), move || {
+                        std::fs::OpenOptions::new().write(true).create_new(true).open(&full).map_err(|e| match e.kind() {
+                            std::io::ErrorKind::AlreadyExists => anyhow!("{full} already exists"),
+                            _ => anyhow!("{full}: {e}"),
+                        })?;
+                        Ok(String::new())
+                    });
                 } else if let Some(c) = self.panes[i].conn() {
-                    self.spawn_op(Self::rf(i), move || async move {
+                    self.spawn_op("Creating the file", Self::rf(i), move || async move {
+                        use russh_sftp::protocol::OpenFlags;
                         use tokio::io::AsyncWriteExt;
-                        let mut f = c.sftp.create(full.clone()).await.map_err(|e| anyhow!("Could not create {full}: {e}"))?;
+                        if c.sftp.symlink_metadata(full.clone()).await.is_ok() {
+                            bail!("{full} already exists");
+                        }
+                        let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE;
+                        let mut f = c.sftp.open_with_flags(full.clone(), flags).await.map_err(|e| anyhow!("Could not create {full}: {e}"))?;
                         f.shutdown().await?;
                         Ok(String::new())
                     });
@@ -1822,31 +2311,34 @@ impl FilesTab {
             }
             Dialog::Delete(i, names) => {
                 let fulls: Vec<String> = names.iter().filter(|n| *n != "..").map(|n| self.panes[i].full(n)).collect();
+                let n = fulls.len();
                 if self.panes[i].mode == Mode::Local {
-                    for f in fulls {
-                        let p = PathBuf::from(&f);
-                        let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-                        if let Err(e) = r {
-                            cx.toasts.push((format!("{f}: {e}"), false));
-                        }
+                    if self.panes[i].path.is_empty() {
+                        cx.toasts.push(("A drive can't be deleted".into(), false));
+                        return;
                     }
-                    self.acts.push(Act::Refresh(i));
+                    self.spawn_local("Deleting", Self::rf(i), move || {
+                        let paths: Vec<PathBuf> = fulls.into_iter().map(PathBuf::from).collect();
+                        move_to_trash(&paths)?;
+                        Ok(format!("Moved {n} item(s) to the {}", trash_name()))
+                    });
                 } else if let Some(c) = self.panes[i].conn() {
-                    let n = fulls.len();
-                    self.spawn_op(Self::rf(i), move || async move {
+                    self.spawn_op("Deleting", Self::rf(i), move || async move {
                         for f in fulls {
-                            ssh::remove_recursive(&c.sftp, &f).await.map_err(|e| anyhow!("Could not delete {f}: {e}"))?;
+                            ssh::remove_tree(&c, &f).await?;
                         }
                         Ok(format!("Deleted {n} item(s)"))
                     });
                 }
             }
+            Dialog::Compress(i, _, archive, _) if self.panes[i].entries.iter().any(|e| e.name == archive) => {
+                cx.toasts.push((format!("{archive} already exists. Choose another name."), false));
+            }
             Dialog::Compress(i, names, archive, zip) => {
                 let dir = self.panes[i].path.clone();
+                let label = format!("Creating {archive}");
                 if self.panes[i].mode == Mode::Local {
-                    let tx = self.tx.clone();
-                    let ctx = self.ctx.clone();
-                    std::thread::spawn(move || {
+                    self.spawn_local(label, Self::rf(i), move || {
                         let use_tar = cfg!(windows) || !zip;
                         let local_operand = |s: &str| if s.starts_with('-') { format!("./{s}") } else { s.to_string() };
                         let mut args: Vec<String> = if use_tar {
@@ -1856,17 +2348,12 @@ impl FilesTab {
                             vec!["-r".into(), "-q".into(), local_operand(&archive)]
                         };
                         args.extend(names.iter().map(|n| local_operand(n)));
-                        let r = run_local(&dir, if use_tar { "tar" } else { "zip" }, &args);
-                        let (msg, ok) = match r {
-                            Ok(_) => (format!("Created {archive}"), true),
-                            Err(e) => (format!("Compress failed: {e}"), false),
-                        };
-                        let _ = tx.send(Msg::Done { msg, ok, refresh: Self::rf(i) });
-                        ctx.request_repaint();
+                        run_local(&dir, if use_tar { "tar" } else { "zip" }, &args).map_err(|e| anyhow!("Compress failed: {e}"))?;
+                        Ok(format!("Created {archive}"))
                     });
                 } else if let Some(c) = self.panes[i].conn() {
                     let cmd = compress_cmd(&dir, &names, &archive, zip);
-                    self.spawn_op(Self::rf(i), move || async move {
+                    self.spawn_op(label, Self::rf(i), move || async move {
                         remote_sh(&c, &cmd).await?;
                         Ok(format!("Created {archive}"))
                     });
@@ -1880,7 +2367,7 @@ impl FilesTab {
                 }
                 let items: Vec<String> = names.iter().map(|n| ssh::shell_quote(&self.panes[i].full(n))).collect();
                 let cmd = format!("chmod {}{} -- {}", if rec { "-R " } else { "" }, mode, items.join(" "));
-                self.spawn_op(Self::rf(i), move || async move {
+                self.spawn_op("Changing permissions", Self::rf(i), move || async move {
                     remote_sh(&c, &cmd).await?;
                     Ok(format!("Permissions set to {mode}"))
                 });
@@ -1888,18 +2375,46 @@ impl FilesTab {
         }
     }
 
-    fn editor_ui(&mut self, ctx: &egui::Context, cx: &mut FilesCx) {
+    fn save_editor(&mut self, force: bool) {
+        let Some(ed) = self.editor.as_mut() else { return };
+        if ed.saving || ed.loading {
+            return;
+        }
+        ed.saving = true;
+        ed.error = None;
+        ed.changed_elsewhere = false;
+        let (id, text, path, known) = (ed.id, ed.text.clone(), ed.path.clone(), ed.stamp);
+        let remote = ed.remote.clone();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let r = match remote {
+                Some(c) => save_remote(&c, &path, &text, known, force).await,
+                None => {
+                    let data = text.clone();
+                    tokio::task::spawn_blocking(move || save_local(&path, &data, known, force)).await.unwrap_or_else(|e| Err(SaveProblem::Failed(e.to_string())))
+                }
+            };
+            let _ = tx.send(Msg::EditorSaved(id, text, r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn editor_ui(&mut self, ctx: &egui::Context) {
         let editor_label = self.editor_label.clone();
+        let asking = self.dialog.is_some();
         let Some(ed) = self.editor.as_mut() else { return };
         let mut open = true;
         let mut save = false;
+        let mut overwrite = false;
         let mut open_external: Option<(usize, String)> = None;
-        let dirty = ed.text != ed.original;
+        let dirty = ed.dirty();
         let title = format!("{}{}", if dirty { "● " } else { "" }, ed.path);
+        let room = ctx.screen_rect().size() * 0.86;
         egui::Window::new(title)
             .id(egui::Id::new(("editor", self.id)))
             .open(&mut open)
-            .default_size([760.0, 520.0])
+            .default_size([760.0_f32.min(room.x), 520.0_f32.min(room.y)])
+            .max_size(room)
             .show(ctx, |ui| {
                 if ed.loading {
                     ui.spinner();
@@ -1908,11 +2423,19 @@ impl FilesTab {
                 if let Some(e) = &ed.error {
                     ui.colored_label(pal::DANGER(), e);
                 }
+                if ed.changed_elsewhere {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(pal::WARN(), "Someone changed this file after you opened it.");
+                        if ui.button("Replace it with mine").clicked() {
+                            overwrite = true;
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(dirty, kit::primary_button("Save  (Ctrl+S)")).clicked() {
+                    if ui.add_enabled(dirty && !ed.saving, kit::primary_button(if ed.saving { "Saving..." } else { "Save  (Ctrl+S)" })).clicked() {
                         save = true;
                     }
-                    if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
+                    if ui.add_enabled(dirty && !ed.saving, egui::Button::new("Revert")).clicked() {
                         ed.text = ed.original.clone();
                     }
                     ui.label(RichText::new(format!("{} lines", ed.text.lines().count())).color(pal::MUTED()));
@@ -1926,37 +2449,25 @@ impl FilesTab {
                     });
                 });
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut ed.text).code_editor().desired_width(f32::INFINITY).desired_rows(30));
+                    ui.add(egui::TextEdit::multiline(&mut ed.text).code_editor().desired_width(f32::INFINITY).desired_rows(20));
                 });
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
-                    save = true;
+                    save = dirty;
                 }
             });
-        if save {
-            let text = ed.text.clone();
-            let path = ed.path.clone();
-            ed.original = text.clone();
-            let refresh = Self::rf(ed.pane);
-            match ed.remote.clone() {
-                Some(c) => self.spawn_op(refresh, move || async move {
-                    use tokio::io::AsyncWriteExt;
-                    let mut f = c.sftp.create(path.clone()).await.map_err(|e| anyhow!("Could not save {path}: {e}"))?;
-                    f.write_all(text.as_bytes()).await?;
-                    f.shutdown().await?;
-                    Ok(format!("Saved {path}"))
-                }),
-                None => match std::fs::write(&path, text) {
-                    Ok(_) => cx.toasts.push((format!("Saved {path}"), true)),
-                    Err(e) => cx.toasts.push((e.to_string(), false)),
-                },
-            }
+        let locked = ed.error.is_some() && ed.original.is_empty() && ed.text.is_empty();
+        if (save && !locked) || overwrite {
+            self.save_editor(overwrite);
         }
         if let Some((pane, path)) = open_external {
             self.acts.push(Act::OpenExternal(pane, path));
-            open = false;
-        }
-        if !open {
             self.editor = None;
+        } else if !open && !asking {
+            if dirty {
+                self.dialog = Some(Dialog::Unsaved);
+            } else {
+                self.editor = None;
+            }
         }
     }
 
@@ -1966,6 +2477,11 @@ impl FilesTab {
             Act::Refresh(i) => {
                 let p = self.panes[i].path.clone();
                 self.load(i, p);
+            }
+            Act::Reconnect(i) => {
+                let Some(h) = self.panes[i].remote.as_ref().map(|r| r.host.clone()) else { return };
+                self.start_path = Some(self.panes[i].path.clone());
+                self.connect(i, h, cx.vault, cx.events);
             }
             Act::Back(i) => {
                 if let Some(p) = self.panes[i].back.pop() {
@@ -2014,7 +2530,7 @@ impl FilesTab {
                     cx.toasts.push((format!("Opening {name}…"), true));
                     self.rt.spawn(async move {
                         let prog = Progress::default();
-                        match crate::transfer::download_file(&c.sftp, &full, &local, &prog).await {
+                        match crate::transfer::download_file(&c, &full, &local, &prog).await {
                             Ok(_) => {
                                 let _ = tx.send(Msg::OpenLocal(local.to_string_lossy().to_string()));
                             }
@@ -2046,7 +2562,7 @@ impl FilesTab {
                 cx.toasts.push((format!("Opening {name}…"), true));
                 self.rt.spawn(async move {
                     let prog = Progress::default();
-                    match crate::transfer::download_file(&c.sftp, &full, &local, &prog).await {
+                    match crate::transfer::download_file(&c, &full, &local, &prog).await {
                         Ok(_) => {
                             let stamp = c.sftp.metadata(full.clone()).await.ok().and_then(|m| m.mtime);
                             let _ = tx.send(Msg::ExternalReady(i, full, local, c, stamp));
@@ -2059,31 +2575,54 @@ impl FilesTab {
                 });
             }
             Act::Edit(i, name) => {
+                if let Some(ed) = self.editor.as_ref().filter(|e| e.dirty() || e.saving) {
+                    cx.toasts.push((format!("Save or close {} first", ed.path), false));
+                    return;
+                }
                 let full = self.panes[i].full(&name);
-                let remote = self.panes[i].conn();
-                self.editor = Some(Editor { pane: i, remote: remote.clone(), path: full.clone(), text: String::new(), original: String::new(), loading: true, error: None });
-                match remote {
-                    Some(c) => {
-                        let tx = self.tx.clone();
-                        let ctx = self.ctx.clone();
-                        self.rt.spawn(async move {
-                            let r = c
-                                .sftp
-                                .read(full.clone())
-                                .await
-                                .map_err(|e| anyhow!("Could not read {full}: {e}"))
-                                .and_then(|b| String::from_utf8(b).map_err(|_| anyhow!("This file is not plain text")));
-                            let _ = tx.send(Msg::EditorLoaded(r));
-                            ctx.request_repaint();
-                        });
-                    }
-                    None => {
-                        let r = std::fs::read_to_string(&full).map_err(|e| anyhow!("{e}"));
-                        let _ = self.tx.send(Msg::EditorLoaded(r));
-                    }
+                if self.panes[i].entries.iter().any(|e| e.name == name && e.size > EDIT_LIMIT) {
+                    cx.toasts.push((format!("{name} is too big to edit here. Use \"Open in {}\".", self.editor_label), false));
+                    return;
+                }
+                let remote = self.panes[i].conn().filter(|_| self.panes[i].mode == Mode::Remote);
+                let id = next_round();
+                self.editor = Some(Editor {
+                    id,
+                    pane: i,
+                    remote: remote.clone(),
+                    path: full.clone(),
+                    text: String::new(),
+                    original: String::new(),
+                    loading: true,
+                    saving: false,
+                    close_after: false,
+                    changed_elsewhere: false,
+                    stamp: None,
+                    error: None,
+                });
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                self.rt.spawn(async move {
+                    let (stamp, r) = match remote {
+                        Some(c) => {
+                            let stamp = c.sftp.metadata(full.clone()).await.ok().and_then(|m| m.mtime);
+                            (stamp, c.sftp.read(full.clone()).await.map_err(|e| anyhow!("Could not read {full}: {e}")))
+                        }
+                        None => (local_stamp(&full), tokio::fs::read(&full).await.map_err(|e| anyhow!("Could not read {full}: {e}"))),
+                    };
+                    let r = r.and_then(|b| String::from_utf8(b).map_err(|_| anyhow!("This file is not plain text")));
+                    let _ = tx.send(Msg::EditorLoaded(id, stamp, r));
+                    ctx.request_repaint();
+                });
+            }
+            Act::Transfer { from, names, to, dest, sure } => {
+                let clash = if sure { vec![] } else { self.clashes(to, &dest, &names) };
+                if clash.is_empty() {
+                    self.transfer(from, names, to, dest);
+                } else {
+                    self.dialog = Some(Dialog::Replace(clash, Box::new(Act::Transfer { from, names, to, dest, sure: true })));
                 }
             }
-            Act::Transfer { from, names, to, dest } => self.transfer(from, names, to, dest),
+            Act::Put { paths, to, dest, sure } => self.put(paths, to, dest, sure),
             Act::Move { pane, names, dest } => {
                 let remote = self.panes[pane].mode == Mode::Remote;
                 let srcs: Vec<(String, String)> = names
@@ -2095,14 +2634,15 @@ impl FilesTab {
                     })
                     .collect();
                 if !remote {
-                    for (a, b) in srcs {
-                        if let Err(e) = std::fs::rename(&a, &b) {
-                            cx.toasts.push((e.to_string(), false));
+                    self.spawn_local("Moving", Self::rf(pane), move || {
+                        let n = srcs.len();
+                        for (a, b) in srcs {
+                            rename_local(&a, &b)?;
                         }
-                    }
-                    self.acts.push(Act::Refresh(pane));
+                        Ok(format!("Moved {n} item(s)"))
+                    });
                 } else if let Some(c) = self.panes[pane].conn() {
-                    self.spawn_op(Self::rf(pane), move || async move {
+                    self.spawn_op("Moving", Self::rf(pane), move || async move {
                         let n = srcs.len();
                         for (a, b) in srcs {
                             c.sftp.rename(a.clone(), b).await.map_err(|e| anyhow!("Could not move {a}: {e}"))?;
@@ -2112,37 +2652,38 @@ impl FilesTab {
                 }
             }
             Act::Rename(i, old, new) => {
+                let new = new.trim().to_string();
                 let a = self.panes[i].full(&old);
                 let b = self.panes[i].full(&new);
                 if self.panes[i].mode == Mode::Local {
-                    if let Err(e) = std::fs::rename(&a, &b) {
+                    if let Err(e) = rename_local(&a, &b) {
                         cx.toasts.push((e.to_string(), false));
                     }
                     self.acts.push(Act::Refresh(i));
                 } else if let Some(c) = self.panes[i].conn() {
-                    self.spawn_op(Self::rf(i), move || async move {
+                    self.spawn_op("Renaming", Self::rf(i), move || async move {
+                        if c.sftp.symlink_metadata(b.clone()).await.is_ok() {
+                            bail!("{new} already exists");
+                        }
                         c.sftp.rename(a, b).await.map_err(|e| anyhow!("Rename failed: {e}"))?;
                         Ok(format!("Renamed to {new}"))
                     });
                 }
             }
             Act::Duplicate(i, name) => {
-                let (stem, ext) = match name.rsplit_once('.') {
-                    Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-                    _ => (name.clone(), String::new()),
-                };
-                let new = format!("{stem} copy{ext}");
+                let taken = self.panes[i].entries.iter().map(|e| e.name.clone()).collect();
+                let new = free_name(&taken, &name);
                 let a = self.panes[i].full(&name);
                 let b = self.panes[i].full(&new);
+                let label = format!("Copying {name}");
                 if self.panes[i].mode == Mode::Local {
-                    let prog = Progress::default();
-                    if let Err(e) = copy_local_recursive(Path::new(&a), Path::new(&b), &prog) {
-                        cx.toasts.push((e.to_string(), false));
-                    }
-                    self.acts.push(Act::Refresh(i));
+                    self.spawn_local(label, Self::rf(i), move || {
+                        copy_local_recursive(Path::new(&a), Path::new(&b), &Progress::default())?;
+                        Ok(format!("Created {new}"))
+                    });
                 } else if let Some(c) = self.panes[i].conn() {
                     let cmd = format!("cp -a -- {} {}", ssh::shell_quote(&a), ssh::shell_quote(&b));
-                    self.spawn_op(Self::rf(i), move || async move {
+                    self.spawn_op(label, Self::rf(i), move || async move {
                         remote_sh(&c, &cmd).await?;
                         Ok(format!("Created {new}"))
                     });
@@ -2150,22 +2691,16 @@ impl FilesTab {
             }
             Act::Extract(i, name) => {
                 let dir = self.panes[i].path.clone();
+                let label = format!("Extracting {name}");
                 if self.panes[i].mode == Mode::Local {
-                    let tx = self.tx.clone();
-                    let ctx = self.ctx.clone();
-                    std::thread::spawn(move || {
+                    self.spawn_local(label, Self::rf(i), move || {
                         let operand = if name.starts_with('-') { format!("./{name}") } else { name.clone() };
-                        let r = run_local(&dir, "tar", &["-xf".into(), operand]);
-                        let (msg, ok) = match r {
-                            Ok(_) => (format!("Extracted {name}"), true),
-                            Err(e) => (format!("Extract failed: {e}"), false),
-                        };
-                        let _ = tx.send(Msg::Done { msg, ok, refresh: Self::rf(i) });
-                        ctx.request_repaint();
+                        run_local(&dir, "tar", &["-xf".into(), operand]).map_err(|e| anyhow!("Extract failed: {e}"))?;
+                        Ok(format!("Extracted {name}"))
                     });
                 } else if let Some(c) = self.panes[i].conn() {
                     let cmd = format!("cd {} && {}", ssh::shell_quote(&dir), extract_cmd(&name));
-                    self.spawn_op(Self::rf(i), move || async move {
+                    self.spawn_op(label, Self::rf(i), move || async move {
                         remote_sh(&c, &cmd).await?;
                         Ok(format!("Extracted {name}"))
                     });
@@ -2193,7 +2728,7 @@ impl FilesTab {
                 };
                 if !picked.is_empty() {
                     let dest = self.panes[i].path.clone();
-                    self.start_transfer_paths(picked, i, dest);
+                    self.put(picked, i, dest, false);
                 }
             }
             Act::DownloadTo(i, names) => {
@@ -2230,7 +2765,7 @@ impl FilesTab {
                 crate::transfer::download_many(&c, items, &prog).await
             }
             .await;
-            *state.lock().unwrap() = Some(r.map_err(|e| e.to_string()));
+            *state.lock() = Some(r.map_err(|e| e.to_string()));
             let mut refresh = [false; 2];
             if let Some(p) = refresh_pane {
                 refresh[p] = true;
@@ -2261,7 +2796,7 @@ impl FilesTab {
                 if same {
                     let items: Vec<String> = srcs.iter().map(|s| ssh::shell_quote(s)).collect();
                     let cmd = format!("cp -a -- {} {}", items.join(" "), ssh::shell_quote(&dest));
-                    self.spawn_op(Self::rf(to), move || async move {
+                    self.spawn_op("Copying", Self::rf(to), move || async move {
                         remote_sh(&a, &cmd).await?;
                         Ok("Copied".into())
                     });
@@ -2273,8 +2808,8 @@ impl FilesTab {
                     let tx = self.tx.clone();
                     let ctx = self.ctx.clone();
                     self.rt.spawn(async move {
+                        let tmp = std::env::temp_dir().join("Burrow").join(uuid::Uuid::new_v4().simple().to_string());
                         let r: Result<()> = async {
-                            let tmp = std::env::temp_dir().join("Burrow").join(uuid::Uuid::new_v4().simple().to_string());
                             std::fs::create_dir_all(&tmp)?;
                             for s in &srcs {
                                 let name = s.trim_end_matches('/').rsplit('/').next().unwrap_or("item").to_string();
@@ -2282,11 +2817,11 @@ impl FilesTab {
                                 crate::transfer::download(&a, s, &local, &prog).await?;
                                 crate::transfer::upload(&b, &local, &ssh::join_remote(&dest, &name), &prog).await?;
                             }
-                            let _ = std::fs::remove_dir_all(&tmp);
                             Ok(())
                         }
                         .await;
-                        *state.lock().unwrap() = Some(r.map_err(|e| e.to_string()));
+                        let _ = std::fs::remove_dir_all(&tmp);
+                        *state.lock() = Some(r.map_err(|e| e.to_string()));
                         let _ = tx.send(Msg::Done { msg: String::new(), ok: true, refresh: Self::rf(to) });
                         ctx.request_repaint();
                     });
@@ -2326,23 +2861,94 @@ impl FilesTab {
                     return;
                 }
                 let srcs: Vec<(String, PathBuf)> = names.iter().map(|n| (self.panes[i].full(n), tmp.join(n))).collect();
-                let r: Result<Vec<PathBuf>> = self.rt.block_on(async {
-                    let prog = Progress::default();
-                    let mut out = vec![];
-                    for (s, l) in &srcs {
-                        tokio::time::timeout(Duration::from_secs(20), crate::transfer::download(&c, s, l, &prog))
-                            .await
-                            .map_err(|_| anyhow!("Download took too long"))??;
-                        out.push(l.clone());
+                cx.toasts.push(("Preparing the files. Keep holding the mouse button, or let go to save them to Downloads.".into(), true));
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                self.rt.spawn(async move {
+                    let r: Result<Vec<PathBuf>> = async {
+                        let prog = Progress::default();
+                        let mut out = vec![];
+                        for (s, l) in &srcs {
+                            tokio::time::timeout(Duration::from_secs(60), crate::transfer::download(&c, s, l, &prog)).await.map_err(|_| anyhow!("Download took too long"))??;
+                            out.push(l.clone());
+                        }
+                        Ok(out)
                     }
-                    Ok(out)
+                    .await;
+                    let _ = tx.send(Msg::DragReady(r));
+                    ctx.request_repaint();
                 });
-                match r {
-                    Ok(paths) => self.drag_out_request = Some(paths),
-                    Err(e) => cx.toasts.push((format!("Could not prepare files: {e}"), false)),
-                }
             }
             Mode::Picker => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, is_dir: bool, size: u64) -> Entry {
+        Entry { name: name.into(), is_dir, is_link: false, size, modified: String::new(), perms: String::new() }
+    }
+
+    #[test]
+    fn lists_are_sorted_once_and_hide_dotfiles() {
+        let mut p = Pane::new(Mode::Local);
+        p.set_entries(vec![entry("b.txt", false, 1), entry(".env", false, 2), entry("A.txt", false, 3), entry("src", true, 0)]);
+        let names = |v: &[Entry]| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let first = p.visible();
+        assert_eq!(names(&first), ["src", "A.txt", "b.txt"]);
+        assert!(Arc::ptr_eq(&first, &p.visible()));
+        assert_eq!(p.hidden_count(), 1);
+        p.show_hidden = true;
+        assert_eq!(names(&p.visible()), ["src", ".env", "A.txt", "b.txt"]);
+        p.filter = "TXT".into();
+        assert_eq!(names(&p.visible()), ["A.txt", "b.txt"]);
+        let rows = p.visible();
+        p.pick(&rows, 0, false);
+        p.pick(&rows, 1, true);
+        assert_eq!(p.selected.len(), 2);
+        p.pick(&rows, 1, false);
+        assert_eq!(p.selected.len(), 1);
+    }
+
+    #[test]
+    fn local_changes_never_replace_silently() {
+        let dir = std::env::temp_dir().join(format!("burrow-files-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |n: &str| dir.join(n).to_string_lossy().to_string();
+        std::fs::write(at("a"), "a").unwrap();
+        std::fs::write(at("b"), "b").unwrap();
+        assert!(rename_local(&at("a"), &at("b")).is_err());
+        assert_eq!(std::fs::read_to_string(at("b")).unwrap(), "b");
+        rename_local(&at("a"), &at("c")).unwrap();
+        assert!(matches!(save_local(&at("b"), "new", Some(1), false), Err(SaveProblem::Changed)));
+        assert!(save_local(&at("b"), "new", Some(1), true).is_ok());
+        assert!(copy_into(std::slice::from_ref(&dir), &dir, &Progress::default()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let taken: HashSet<String> = ["a copy.txt".to_string()].into();
+        assert_eq!(free_name(&taken, "a.txt"), "a copy 2.txt");
+        assert_eq!(free_name(&taken, ".env"), ".env copy");
+        assert!(check_name("  ").is_err() && check_name("..").is_err());
+        assert_eq!(fit_crumbs(&[50.0, 50.0, 50.0], 110.0), 1);
+        assert_eq!(fit_crumbs(&[50.0, 500.0], 110.0), 1);
+    }
+
+    #[test]
+    fn drives_and_loose_names_are_never_deleted() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        assert!(check_trash(&[PathBuf::from(root)]).is_err());
+        assert!(check_trash(&[PathBuf::from("loose.txt")]).is_err());
+        assert!(check_trash(&[]).is_err());
+        assert!(check_trash(&[std::env::temp_dir().join("some-file.txt")]).is_ok());
+    }
+
+    #[test]
+    #[ignore = "puts a folder in the real Recycle Bin"]
+    fn deleted_files_go_to_the_trash() {
+        let dir = std::env::temp_dir().join(format!("burrow-trash-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        move_to_trash(std::slice::from_ref(&dir)).unwrap();
+        assert!(!dir.exists());
     }
 }
