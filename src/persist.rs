@@ -1,7 +1,8 @@
 use crate::model::{Host, Vault};
 use crate::ssh;
 use anyhow::{bail, Result};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const PREFIX: &str = "burrow-";
@@ -87,14 +88,14 @@ pub struct Manager {
 
 pub fn refresh(state: &Arc<Mutex<Manager>>, rt: &tokio::runtime::Handle, ctx: &egui::Context, host: Host, vault: Vault) {
     {
-        let mut m = state.lock().unwrap();
+        let mut m = state.lock();
         m.loading = true;
         m.host = Some(host.clone());
     }
     let (state, ctx) = (state.clone(), ctx.clone());
     rt.spawn(async move {
         let r = list(&host, &vault).await.map_err(|e| e.to_string());
-        let mut m = state.lock().unwrap();
+        let mut m = state.lock();
         m.loading = false;
         m.result = Some(r);
         ctx.request_repaint();
@@ -102,12 +103,12 @@ pub fn refresh(state: &Arc<Mutex<Manager>>, rt: &tokio::runtime::Handle, ctx: &e
 }
 
 pub fn kill(state: &Arc<Mutex<Manager>>, rt: &tokio::runtime::Handle, ctx: &egui::Context, host: Host, vault: Vault, name: String) {
-    state.lock().unwrap().busy = Some(name.clone());
+    state.lock().busy = Some(name.clone());
     let (state2, ctx2, rt2) = (state.clone(), ctx.clone(), rt.clone());
     rt.spawn(async move {
         let r = end(&host, &vault, &name).await;
         {
-            let mut m = state2.lock().unwrap();
+            let mut m = state2.lock();
             m.busy = None;
             if let Err(e) = r {
                 m.result = Some(Err(e.to_string()));

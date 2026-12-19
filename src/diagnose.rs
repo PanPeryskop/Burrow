@@ -34,9 +34,9 @@ pub fn from_error(err: &str, h: &Host) -> Option<Vec<Tip>> {
     if err.starts_with("Login refused") {
         let mut v = vec![];
         if h.key_id.is_empty() && !h.use_agent {
-            v.push(tip_with("Only a password was tried. Many servers accept keys only: pick a key in the host settings.", "Edit host", Act::Edit));
+            v.push(tip_with("Only a password was tried. Many servers accept keys only: pick a key in the server's settings.", "Edit server", Act::Edit));
         } else {
-            v.push(tip_with("Your key may not be on this server yet. Log in once with the password, then use Keychain > Install on a server.", "Edit host", Act::Edit));
+            v.push(tip_with("Your key may not be on this server yet. Log in once with the password, then use Security > Keys > Install on server.", "Edit server", Act::Edit));
         }
         if matches!(h.username.trim(), "" | "root") {
             v.push(tip("Many cloud servers don't allow root. Try ubuntu, debian, admin or ec2-user as the username."));
@@ -46,10 +46,10 @@ pub fn from_error(err: &str, h: &Host) -> Option<Vec<Tip>> {
         return Some(v);
     }
     if err.starts_with("Could not unlock key") {
-        return Some(vec![tip_with("The passphrase for the key is wrong.", "Edit host", Act::Edit)]);
+        return Some(vec![tip_with("The passphrase for the key is wrong.", "Edit server", Act::Edit)]);
     }
-    if err.contains("key chosen for this host was deleted") || err.starts_with("No way to log in") || err.contains("no address yet") {
-        return Some(vec![tip_with("The host settings are missing something.", "Edit host", Act::Edit)]);
+    if err.contains("was deleted") || err.starts_with("No way to log in") || err.contains("no address yet") {
+        return Some(vec![tip_with("The server's settings are missing something.", "Edit server", Act::Edit)]);
     }
     if err.starts_with("Jump host") || err.contains("jump host") {
         return Some(vec![tip("The problem is on the way, at the jump host. Connect to that one alone first.")]);
@@ -76,7 +76,7 @@ pub async fn probe(h: Host) -> Vec<Tip> {
         _ => vec![],
     };
     let Some(first) = addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).copied() else {
-        return vec![tip_with(format!("Burrow can't find {addr}. Check the spelling. If it's a name from a company network, connect to its VPN first."), "Edit host", Act::Edit)];
+        return vec![tip_with(format!("Burrow can't find {addr}. Check the spelling. If it's a name from a company network, connect to its VPN first."), "Edit server", Act::Edit)];
     };
     let mut v = vec![];
     match timeout(Duration::from_secs(6), TcpStream::connect(first)).await {

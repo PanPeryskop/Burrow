@@ -3,6 +3,37 @@
 use crate::ssh::TermSession;
 use egui::{Color32, FontId, Key, Pos2, Rect, Sense, Vec2};
 
+pub type Parser = vt100::Parser<Dropped>;
+
+#[derive(Default)]
+pub struct Dropped(usize);
+
+impl vt100::Callbacks for Dropped {
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.0 += 1;
+        }
+    }
+}
+
+fn size(rows: u16, cols: u16) -> (std::num::NonZeroU16, std::num::NonZeroU16) {
+    (std::num::NonZeroU16::new(rows.max(2)).unwrap(), std::num::NonZeroU16::new(cols.max(10)).unwrap())
+}
+
+pub fn parser(rows: u16, cols: u16, scrollback: usize) -> Parser {
+    let (r, c) = size(rows, cols);
+    Parser::new_with_callbacks(r, c, scrollback, Dropped::default())
+}
+
+pub fn carry_over(sess: &TermSession) -> Parser {
+    let mut p = sess.parser.lock();
+    let (rows, cols) = p.screen().size();
+    let mut old = std::mem::replace(&mut *p, parser(rows.get(), cols.get(), 0));
+    old.process(b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?25h\x1b[r\x1b[0m\x1b[999B\r\n");
+    old.screen_mut().set_scrollback(0);
+    old
+}
+
 #[derive(Clone)]
 pub struct Theme {
     pub name: &'static str,
@@ -181,8 +212,12 @@ pub fn preview(ui: &mut egui::Ui, theme: &Theme, font_size: f32) {
 pub struct TermView {
     pub scroll: usize,
     pub scroll_acc: f32,
-    pub sel_start: Option<(u16, u16)>,
-    pub sel_end: Option<(u16, u16)>,
+    sel_start: Option<(usize, u16)>,
+    sel_end: Option<(usize, u16)>,
+    sel_text: Option<(((usize, u16), (usize, u16)), u64, String)>,
+    top_seen: usize,
+    pressed: Option<u32>,
+    mouse_cell: (u16, u16),
     pub focus_next: bool,
     pub typed: String,
     pub enter_at: Option<std::time::Instant>,
@@ -205,7 +240,11 @@ pub struct Find {
 }
 
 impl TermView {
-    fn selection(&self) -> Option<((u16, u16), (u16, u16))> {
+    pub fn focused() -> TermView {
+        TermView { focus_next: true, ..Default::default() }
+    }
+
+    fn selection(&self) -> Option<((usize, u16), (usize, u16))> {
         let (a, b) = (self.sel_start?, self.sel_end?);
         if a == b {
             return None;
@@ -261,7 +300,7 @@ impl TermOpts {
 }
 
 pub fn input_line(screen: &vt100::Screen) -> String {
-    let (rows, cols) = screen.size();
+    let (rows, cols) = (screen.size().0.get(), screen.size().1.get());
     let (row, _) = screen.cursor_position();
     let mut start = row;
     while start > 0 && screen.row_wrapped(start - 1) {
@@ -425,17 +464,17 @@ pub fn matches_in(line: &[char], q: &[char]) -> Vec<u16> {
     out
 }
 
-fn search(p: &mut vt100::Parser, q: &str) -> (Vec<(usize, u16, u16)>, usize) {
-    let (rows, cols) = p.screen().size();
+fn search(p: &mut Parser, q: &str) -> (Vec<(usize, u16, u16)>, usize) {
+    let (rows, cols) = (p.screen().size().0.get(), p.screen().size().1.get());
     let keep = p.screen().scrollback();
-    p.set_scrollback(usize::MAX);
+    p.screen_mut().set_scrollback(usize::MAX);
     let max = p.screen().scrollback();
     let q: Vec<char> = q.chars().collect();
     let mut hits = vec![];
     let mut next = 0usize;
     let mut off = max;
     loop {
-        p.set_scrollback(off);
+        p.screen_mut().set_scrollback(off);
         for r in 0..rows {
             let abs = max - off + r as usize;
             if abs != next {
@@ -453,22 +492,23 @@ fn search(p: &mut vt100::Parser, q: &str) -> (Vec<(usize, u16, u16)>, usize) {
         }
         off = off.saturating_sub(rows as usize);
     }
-    p.set_scrollback(keep);
+    p.screen_mut().set_scrollback(keep);
     (hits, max)
 }
 
-pub fn find_link(chars: &[char], pos: usize) -> Option<String> {
+fn links(chars: &[char]) -> Vec<(usize, usize)> {
     let stop = |c: char| c.is_whitespace() || matches!(c, '\0' | '"' | '\'' | '<' | '>' | '`' | '|' | '{' | '}' | '^');
+    let starts = |i: usize, s: &str| s.chars().enumerate().all(|(k, c)| chars.get(i + k) == Some(&c));
+    let mut out = vec![];
     let mut i = 0;
     while i < chars.len() {
-        let rest: String = chars[i..chars.len().min(i + 8)].iter().collect();
-        let scheme = if rest.starts_with("https://") {
-            8
-        } else if rest.starts_with("http://") {
-            7
-        } else {
-            i += 1;
-            continue;
+        let scheme = match chars[i] {
+            'h' if starts(i, "https://") => 8,
+            'h' if starts(i, "http://") => 7,
+            _ => {
+                i += 1;
+                continue;
+            }
         };
         let mut e = i + scheme;
         while e < chars.len() && !stop(chars[e]) {
@@ -477,12 +517,55 @@ pub fn find_link(chars: &[char], pos: usize) -> Option<String> {
         while e > i + scheme && matches!(chars[e - 1], '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']') {
             e -= 1;
         }
-        if e > i + scheme && pos >= i && pos < e {
-            return Some(chars[i..e].iter().collect());
+        if e > i + scheme {
+            out.push((i, e));
         }
         i = e.max(i + 1);
     }
-    None
+    out
+}
+
+pub fn find_link(chars: &[char], pos: usize) -> Option<String> {
+    links(chars).into_iter().find(|(a, b)| pos >= *a && pos < *b).map(|(a, b)| chars[a..b].iter().collect())
+}
+
+fn text_between(p: &mut Parser, a: (usize, u16), b: (usize, u16)) -> String {
+    let (rows, cols) = (p.screen().size().0.get() as usize, p.screen().size().1.get());
+    let keep = p.screen().scrollback();
+    let first = p.callbacks().0;
+    let back = p.screen().scrollback_len();
+    let last = first + back + rows - 1;
+    let (mut a, mut b) = (a, b);
+    if a.0 < first {
+        a = (first, 0);
+    }
+    if b.0 > last {
+        b = (last, cols);
+    }
+    let mut out = String::new();
+    let mut row = a.0;
+    while row <= b.0 {
+        let off = (first + back).saturating_sub(row).min(back);
+        p.screen_mut().set_scrollback(off);
+        let top = first + back - off;
+        let end = b.0.min(top + rows - 1);
+        for r in row..=end {
+            let y = (r - top) as u16;
+            let from = if r == a.0 { a.1 } else { 0 };
+            let to = if r == b.0 { b.1 } else { cols };
+            out.push_str(&p.screen().contents_between(y, from, y, to));
+            if r < b.0 && !p.screen().row_wrapped(y) {
+                out.push('\n');
+            }
+        }
+        row = end + 1;
+    }
+    p.screen_mut().set_scrollback(keep);
+    out
+}
+
+pub fn clean_paste(s: &str) -> String {
+    s.replace("\r\n", "\r").replace('\n', "\r").chars().filter(|c| !c.is_control() || matches!(c, '\r' | '\t')).collect()
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -535,16 +618,12 @@ pub fn listen_ports(line: &str) -> Vec<u16> {
             out.push(p);
         }
     };
-    let chars: Vec<char> = l.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if let Some(link) = find_link(&chars, i) {
-            if let Some((p, _)) = local_url(&link) {
+    if l.contains("http") {
+        let chars: Vec<char> = l.chars().collect();
+        for (a, b) in links(&chars) {
+            if let Some((p, _)) = local_url(&chars[a..b].iter().collect::<String>()) {
                 add(p);
             }
-            i += link.chars().count().max(1);
-        } else {
-            i += 1;
         }
     }
     let said = ["listen", "running on", "running at", "started on", "started at", "serving on", "serving at", "server on", "available on"].iter().any(|k| l.contains(k));
@@ -701,6 +780,10 @@ impl Observer {
         if self.line.is_empty() {
             return;
         }
+        if !self.line.iter().any(|b| *b == b':' || *b == b'p' || *b == b'P') {
+            self.line.clear();
+            return;
+        }
         let text = String::from_utf8_lossy(&self.line).to_string();
         self.line.clear();
         for p in listen_ports(&text) {
@@ -767,9 +850,10 @@ pub fn show(
         (row, col)
     };
 
-    let mut parser = sess.parser.lock().unwrap();
-    if parser.screen().size() != (rows, cols) {
-        parser.set_size(rows, cols);
+    let mut parser = sess.parser.lock();
+    if parser.screen().size() != size(rows, cols) {
+        let (r, c) = size(rows, cols);
+        parser.set_size(r, c);
         let _ = sess.tx.send(crate::ssh::TermCmd::Resize(cols, rows));
     }
 
@@ -800,47 +884,113 @@ pub fn show(
         }
     }
 
-    // ----- mouse: selection and scrolling -----
-    if resp.drag_started() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            view.sel_start = Some(to_cell(p));
-            view.sel_end = view.sel_start;
-        }
+    let back = parser.screen().scrollback_len();
+    let first = if parser.screen().alternate_screen() { 0 } else { parser.callbacks().0 };
+    let bottom_top = first + back;
+    if view.scroll > 0 && view.top_seen > 0 && bottom_top > view.top_seen {
+        view.scroll += bottom_top - view.top_seen;
     }
-    if resp.dragged() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            view.sel_end = Some(to_cell(p));
+    view.top_seen = bottom_top;
+    view.scroll = view.scroll.min(back);
+    let top = |scroll: usize| bottom_top - scroll.min(back);
+    let at = |p: Pos2, scroll: usize| -> (usize, u16) {
+        let (r, c) = to_cell(p);
+        (top(scroll) + r as usize, c)
+    };
+
+    let mouse_mode = parser.screen().mouse_protocol_mode();
+    let sgr = parser.screen().mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr;
+    let report = mouse_mode != vt100::MouseProtocolMode::None && view.scroll == 0 && !ui.input(|i| i.modifiers.shift);
+    let mouse = |button: u32, down: bool, (row, col): (u16, u16)| -> Vec<u8> {
+        if sgr {
+            format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if down { 'M' } else { 'm' }).into_bytes()
+        } else {
+            let b = if down { button } else { 3 | (button & !3) };
+            vec![0x1b, b'[', b'M', (32 + b) as u8, (33 + col.min(222)) as u8, (33 + row.min(222)) as u8]
         }
-    }
-    if resp.double_clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            let (r, c0) = to_cell(p);
-            let screen = parser.screen();
-            let is_word = |c: u16| {
-                screen
-                    .cell(r, c)
-                    .map(|x| {
-                        let s = x.contents();
-                        !s.is_empty() && !s.chars().all(|ch| ch.is_whitespace())
-                    })
-                    .unwrap_or(false)
-            };
-            if is_word(c0) {
-                let mut a = c0;
-                while a > 0 && is_word(a - 1) {
-                    a -= 1;
+    };
+    if report || view.pressed.is_some() {
+        let events = ui.input(|i| i.events.clone());
+        for e in events {
+            match e {
+                egui::Event::PointerButton { pos, button, pressed, .. } => {
+                    let b = match button {
+                        egui::PointerButton::Primary => 0,
+                        egui::PointerButton::Middle => 1,
+                        egui::PointerButton::Secondary => 2,
+                        _ => continue,
+                    };
+                    if pressed && report && resp.hovered() && inner.contains(pos) {
+                        view.pressed = Some(b);
+                        view.mouse_cell = to_cell(pos);
+                        out.input.extend(mouse(b, true, to_cell(pos)));
+                    } else if !pressed && view.pressed == Some(b) {
+                        view.pressed = None;
+                        if mouse_mode != vt100::MouseProtocolMode::Press {
+                            out.input.extend(mouse(b, false, to_cell(pos)));
+                        }
+                    }
                 }
-                let mut b = c0;
-                while b + 1 < cols && is_word(b + 1) {
-                    b += 1;
+                egui::Event::PointerMoved(pos) if matches!(mouse_mode, vt100::MouseProtocolMode::ButtonMotion | vt100::MouseProtocolMode::AnyMotion) => {
+                    let cell = to_cell(pos);
+                    if cell != view.mouse_cell {
+                        if let Some(b) = view.pressed {
+                            view.mouse_cell = cell;
+                            out.input.extend(mouse(b + 32, true, cell));
+                        }
+                    }
                 }
-                view.sel_start = Some((r, a));
-                view.sel_end = Some((r, b + 1));
+                _ => {}
             }
         }
-    } else if resp.clicked() {
-        view.sel_start = None;
-        view.sel_end = None;
+    }
+
+    if !report {
+        if resp.drag_started() {
+            if let Some(p) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
+                view.sel_start = Some(at(p, view.scroll));
+                view.sel_end = view.sel_start;
+            }
+        }
+        if resp.dragged() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                if p.y < inner.top() && view.scroll < back {
+                    view.scroll += 1;
+                    ui.ctx().request_repaint();
+                } else if p.y > inner.bottom() && view.scroll > 0 {
+                    view.scroll -= 1;
+                    ui.ctx().request_repaint();
+                }
+                view.sel_end = Some(at(p, view.scroll));
+            }
+        }
+        if resp.double_clicked() || resp.triple_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (r, c0) = to_cell(p);
+                let row = top(view.scroll) + r as usize;
+                parser.screen_mut().set_scrollback(view.scroll);
+                let screen = parser.screen();
+                let is_word = |c: u16| screen.cell(r, c).is_some_and(|x| !x.contents().trim().is_empty());
+                if resp.triple_clicked() {
+                    view.sel_start = Some((row, 0));
+                    view.sel_end = Some((row, cols));
+                } else if is_word(c0) {
+                    let mut a = c0;
+                    while a > 0 && is_word(a - 1) {
+                        a -= 1;
+                    }
+                    let mut b = c0;
+                    while b + 1 < cols && is_word(b + 1) {
+                        b += 1;
+                    }
+                    view.sel_start = Some((row, a));
+                    view.sel_end = Some((row, b + 1));
+                }
+            }
+        } else if resp.clicked() {
+            view.sel_start = None;
+            view.sel_end = None;
+        }
     }
 
     if resp.hovered() {
@@ -850,16 +1000,11 @@ pub fn show(
             let lines = view.scroll_acc.trunc() as i32;
             view.scroll_acc -= lines as f32;
             if lines != 0 {
-                let mode = parser.screen().mouse_protocol_mode();
-                if mode != vt100::MouseProtocolMode::None {
-                    let (row, col) = ui.input(|i| i.pointer.hover_pos()).map(&to_cell).unwrap_or((0, 0));
+                if mouse_mode != vt100::MouseProtocolMode::None {
+                    let cell = ui.input(|i| i.pointer.hover_pos()).map(&to_cell).unwrap_or((0, 0));
                     let button: u32 = if lines > 0 { 64 } else { 65 };
                     for _ in 0..lines.unsigned_abs().min(10) {
-                        if parser.screen().mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr {
-                            out.input.extend_from_slice(format!("\x1b[<{button};{};{}M", col + 1, row + 1).as_bytes());
-                        } else {
-                            out.input.extend_from_slice(&[0x1b, b'[', b'M', (32 + button) as u8, (33 + col.min(222)) as u8, (33 + row.min(222)) as u8]);
-                        }
+                        out.input.extend(mouse(button, true, cell));
                     }
                 } else if parser.screen().alternate_screen() {
                     let k = if lines > 0 { "\x1b[A" } else { "\x1b[B" };
@@ -873,14 +1018,41 @@ pub fn show(
         }
     }
 
-    // ----- draw -----
-    parser.set_scrollback(view.scroll);
-    view.scroll = parser.screen().scrollback();
-    let screen = parser.screen();
+    if focused && !frozen && !parser.screen().alternate_screen() {
+        let page = rows.saturating_sub(1) as usize;
+        ui.input_mut(|i| {
+            let shift = egui::Modifiers::SHIFT;
+            if i.consume_key(shift, Key::PageUp) {
+                view.scroll += page;
+            }
+            if i.consume_key(shift, Key::PageDown) {
+                view.scroll = view.scroll.saturating_sub(page);
+            }
+            if i.consume_key(shift, Key::Home) {
+                view.scroll = back;
+            }
+            if i.consume_key(shift, Key::End) {
+                view.scroll = 0;
+            }
+        });
+    }
+    view.scroll = view.scroll.min(back);
     let sel = view.selection();
+    let bytes = sess.output_bytes.load(std::sync::atomic::Ordering::Relaxed);
+    match sel {
+        Some(s) if view.sel_text.as_ref().is_none_or(|(k, n, _)| *k != s || *n != bytes) => {
+            let text = text_between(&mut parser, s.0, s.1);
+            view.sel_text = Some((s, bytes, text));
+        }
+        None => view.sel_text = None,
+        _ => {}
+    }
+    parser.screen_mut().set_scrollback(view.scroll);
+    let screen = parser.screen();
+    let top_row = top(view.scroll);
     let in_sel = |r: u16, c: u16| -> bool {
         match sel {
-            Some((a, b)) => (r, c) >= a && (r, c) < b,
+            Some((a, b)) => (top_row + r as usize, c) >= a && (top_row + r as usize, c) < b,
             None => false,
         }
     };
@@ -889,14 +1061,19 @@ pub fn show(
         let mut run = String::new();
         let mut run_start = 0u16;
         let mut run_color = theme.fg;
-        let mut run_underline = false;
-        let flush = |run: &mut String, start: u16, color: Color32, underline: bool| {
-            if run.trim().is_empty() {
+        let mut run_style = (false, false, false);
+        let flush = |run: &mut String, start: u16, color: Color32, (bold, italic, underline): (bool, bool, bool)| {
+            if run.trim().is_empty() && !underline {
                 run.clear();
                 return;
             }
             let pos = Pos2::new(inner.left() + start as f32 * cell_w, y + text_dy);
-            painter.text(pos, egui::Align2::LEFT_TOP, run.as_str(), font.clone(), color);
+            let format = egui::TextFormat { font_id: font.clone(), color, italics: italic, ..Default::default() };
+            let galley = painter.layout_job(egui::text::LayoutJob { break_on_newline: false, wrap: egui::text::TextWrapping::no_max_width(), ..egui::text::LayoutJob::single_section(run.clone(), format) });
+            if bold {
+                painter.galley(pos + Vec2::new(0.5, 0.0), galley.clone(), color);
+            }
+            painter.galley(pos, galley, color);
             if underline {
                 let w = run.chars().count() as f32 * cell_w;
                 painter.hline(pos.x..=pos.x + w, pos.y + row_h - 1.5, (1.0, color));
@@ -916,6 +1093,10 @@ pub fn show(
             if cell.inverse() {
                 std::mem::swap(&mut fg, &mut bg);
             }
+            if cell.dim() {
+                fg = fg.gamma_multiply(0.65);
+            }
+            let style = (cell.bold(), cell.italic(), cell.underline());
             let selected = in_sel(r, c);
             let x = inner.left() + c as f32 * cell_w;
             let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w * width as f32, cell_h));
@@ -926,16 +1107,16 @@ pub fn show(
                 painter.rect_filled(cell_rect, 0.0, theme.selection);
             }
             let txt = cell.contents();
-            let txt = if txt.is_empty() { " " } else { txt.as_str() };
+            let txt = if txt.is_empty() { " " } else { txt };
             let simple = txt.len() == 1 && width == 1;
-            if simple && fg == run_color && cell.underline() == run_underline && !run.is_empty() {
+            if simple && fg == run_color && style == run_style && !run.is_empty() {
                 run.push_str(txt);
             } else {
-                flush(&mut run, run_start, run_color, run_underline);
+                flush(&mut run, run_start, run_color, run_style);
                 if simple {
                     run_start = c;
                     run_color = fg;
-                    run_underline = cell.underline();
+                    run_style = style;
                     run.push_str(txt);
                 } else {
                     // wide or unusual glyph: draw it alone, centred in its cells
@@ -945,13 +1126,14 @@ pub fn show(
             }
             c += width;
         }
-        flush(&mut run, run_start, run_color, run_underline);
+        flush(&mut run, run_start, run_color, run_style);
     }
 
     if view.find.open && !view.find.hits.is_empty() {
         let top = view.find.max.saturating_sub(view.scroll);
+        let last = top + rows as usize;
         for (k, &(abs, c, len)) in view.find.hits.iter().enumerate() {
-            if abs < top || abs >= top + rows as usize {
+            if abs < top || abs >= last {
                 continue;
             }
             let r = (abs - top) as f32;
@@ -1022,13 +1204,15 @@ pub fn show(
         painter.galley(r.min + Vec2::splat(6.0), g, Color32::WHITE);
     }
 
-    let selected_text = sel.map(|(a, b)| screen.contents_between(a.0, a.1, b.0, b.1));
+    let selected_text = view.sel_text.as_ref().map(|(_, _, t)| t.clone()).filter(|t| !t.is_empty());
     let app_cursor = screen.application_cursor();
     let bracketed = screen.bracketed_paste();
-    parser.set_scrollback(0);
+    parser.screen_mut().set_scrollback(0);
     let alt = parser.screen().alternate_screen();
-    let guard = guard && !alt;
-    let cur_line = if alt { String::new() } else { input_line(parser.screen()) };
+    let line = input_line(parser.screen());
+    let at_prompt = !alt || sess.tmux.is_some() || crate::danger::strip_prompt(&line) != line.trim();
+    let guard = guard && at_prompt;
+    let cur_line = if at_prompt { line } else { String::new() };
     let typed_line = if guard { cur_line.clone() } else { String::new() };
     drop(parser);
 
@@ -1039,7 +1223,8 @@ pub fn show(
     }
 
     // ----- context menu -----
-    resp.context_menu(|ui| {
+    let menu = (!report).then_some(&resp);
+    menu.map(|resp| resp.context_menu(|ui| {
         if ui.add_enabled(selected_text.is_some(), egui::Button::new("Copy")).clicked() {
             out.copied = selected_text.clone();
             ui.close_menu();
@@ -1054,12 +1239,12 @@ pub fn show(
             ui.close_menu();
         }
         if ui.button("Select all").clicked() {
-            view.sel_start = Some((0, 0));
-            view.sel_end = Some((rows - 1, cols));
+            view.sel_start = Some((first, 0));
+            view.sel_end = Some((bottom_top + rows as usize - 1, cols));
             ui.close_menu();
         }
         if ui.button("Clear screen").clicked() {
-            out.input.extend_from_slice(b"clear\r");
+            out.input.push(0x0c);
             ui.close_menu();
         }
         if ui.button("Find   Ctrl+Shift+F").clicked() {
@@ -1094,10 +1279,10 @@ pub fn show(
                 ui.close_menu();
             }
         }
-    });
+    }));
 
     if let Some(at) = view.enter_at {
-        let quiet = sess.last_output.lock().unwrap().elapsed() >= std::time::Duration::from_millis(120);
+        let quiet = sess.last_output.lock().elapsed() >= std::time::Duration::from_millis(120);
         let waited = at.elapsed();
         if !guard || (quiet && waited >= std::time::Duration::from_millis(120)) || waited >= std::time::Duration::from_millis(900) {
             view.enter_at = None;
@@ -1144,7 +1329,8 @@ pub fn show(
                         out.copied = selected_text.clone();
                         continue;
                     }
-                    if key == Key::Enter && !modifiers.any() {
+                    let enter = key == Key::Enter || (modifiers.ctrl && !modifiers.shift && !modifiers.alt && matches!(key, Key::J | Key::M));
+                    if enter {
                         if guard && view.enter_at.is_none() {
                             view.enter_at = Some(std::time::Instant::now());
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
@@ -1180,7 +1366,7 @@ pub fn show(
                 }
                 egui::Event::Cut => buf.push(0x18),
                 egui::Event::Paste(s) => {
-                    let mut s = s.replace("\x1b[200~", "").replace("\x1b[201~", "").replace("\r\n", "\r").replace('\n', "\r");
+                    let mut s = clean_paste(&s);
                     let reasons = if guard { crate::danger::check(&s.replace('\r', "\n")) } else { vec![] };
                     if !reasons.is_empty() {
                         let mut send = vec![];
@@ -1299,6 +1485,62 @@ mod tests {
 
     fn chars(s: &str) -> Vec<char> {
         s.chars().collect()
+    }
+
+    #[test]
+    fn survives_shrinking_while_a_full_screen_program_runs() {
+        for after in ["$ ls\r\nabc\r\n", "\x1b[K$ ", "\x1b[M", "\x1b[L", "\x1b[P", "\x1b[J$ "] {
+            for (r, c) in [(12u16, 80u16), (24, 40), (12, 40), (2, 10)] {
+                let mut p = parser(24, 80, 1000);
+                for i in 0..30 {
+                    p.process(format!("line {i} of some earlier output\r\n").as_bytes());
+                }
+                p.process(b"user@web:~$ vim notes.txt and a long command line that goes past column forty\x1b[?1049h\x1b[2J\x1b[Htext");
+                let (r, c) = size(r, c);
+                p.set_size(r, c);
+                p.process(b"\x1b[?1049l");
+                p.process(after.as_bytes());
+                assert!(!p.screen().contents().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn selection_follows_the_text() {
+        let mut p = parser(5, 20, 10);
+        for i in 0..9 {
+            p.process(format!("line {i}\r\n").as_bytes());
+        }
+        let row = p.callbacks().0 + p.screen().scrollback_len();
+        let text = text_between(&mut p, (row, 0), (row + 1, 6));
+        for i in 9..14 {
+            p.process(format!("line {i}\r\n").as_bytes());
+        }
+        assert_eq!(text_between(&mut p, (row, 0), (row + 1, 6)), text);
+        assert_eq!(text, "line 5\nline 6");
+        for i in 14..60 {
+            p.process(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(p.callbacks().0 > 0);
+        let end = p.callbacks().0 + p.screen().scrollback_len() + 4;
+        assert!(text_between(&mut p, (0, 0), (end, 20)).ends_with("line 59\n"));
+    }
+
+    #[test]
+    fn pasted_text_cannot_end_paste_mode() {
+        let out = clean_paste("x\x1b[20\x1b[201~1~\r\nrm -rf /\n\ttab");
+        assert!(!out.contains('\x1b'));
+        assert_eq!(out, "x[20[201~1~\rrm -rf /\r\ttab");
+    }
+
+    #[test]
+    fn port_search_is_fast_on_long_lines() {
+        let line = "http://example.com/path:8080 ".repeat(70);
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            listen_ports(&line);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]

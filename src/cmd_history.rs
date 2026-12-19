@@ -74,6 +74,13 @@ impl History {
         self.entries.iter().rev().filter(|e| host_id.is_none_or(|h| e.host_id == h) && (q.is_empty() || e.command.to_lowercase().contains(&q))).collect()
     }
 
+    pub fn rename_host(&mut self, from: &str, to: &str) {
+        for e in self.entries.iter_mut().filter(|e| e.host_id == from) {
+            e.host_id = to.to_string();
+        }
+        self.touch();
+    }
+
     pub fn forget(&mut self, host_id: Option<&str>, command: Option<&str>) {
         self.entries.retain(|e| !(host_id.is_none_or(|h| e.host_id == h) && command.is_none_or(|c| e.command == c)));
         self.touch();

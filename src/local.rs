@@ -5,7 +5,8 @@ use portable_pty::{CommandBuilder, PtySize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -171,7 +172,7 @@ fn launch(spec: &LocalSpec, exe: &str) -> Result<Launch> {
     }
 }
 
-pub fn spawn(spec: LocalSpec, exe: String, scrollback: usize, repaint: impl Fn() + Send + Sync + 'static) -> Arc<TermSession> {
+pub fn spawn(spec: LocalSpec, exe: String, scrollback: usize, carry: Option<crate::term::Parser>, repaint: impl Fn() + Send + Sync + 'static) -> Arc<TermSession> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let host = Host {
         id: format!("local-{}", uuid::Uuid::new_v4().simple()),
@@ -184,7 +185,7 @@ pub fn spawn(spec: LocalSpec, exe: String, scrollback: usize, repaint: impl Fn()
     let sess = Arc::new(TermSession {
         id: crate::ssh::next_session_id(),
         host,
-        parser: Mutex::new(vt100::Parser::new(32, 120, scrollback)),
+        parser: Mutex::new(carry.unwrap_or_else(|| crate::term::parser(32, 120, scrollback))),
         tx,
         state: Mutex::new(SessState::Connecting),
         by_agent: false,
@@ -199,8 +200,8 @@ pub fn spawn(spec: LocalSpec, exe: String, scrollback: usize, repaint: impl Fn()
     let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(repaint);
     std::thread::spawn(move || {
         if let Err(e) = run(&s, &spec, &exe, rx, repaint.clone()) {
-            s.parser.lock().unwrap().process(format!("\x1b[31m{e}\x1b[0m\r\n").as_bytes());
-            *s.state.lock().unwrap() = SessState::Closed(e.to_string());
+            s.feed(format!("\x1b[31m{e}\x1b[0m\r\n").as_bytes());
+            *s.state.lock() = SessState::Closed(e.to_string());
             repaint();
         }
     });
@@ -212,8 +213,8 @@ fn run(s: &Arc<TermSession>, spec: &LocalSpec, exe: &str, mut rx: tokio::sync::m
         bail!("The folder {} does not exist", spec.cwd.display());
     }
     let l = launch(spec, exe)?;
-    let (rows, cols) = s.parser.lock().unwrap().screen().size();
-    let pair = portable_pty::native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| anyhow!("Could not open a terminal: {e}"))?;
+    let (rows, cols) = s.parser.lock().screen().size();
+    let pair = portable_pty::native_pty_system().openpty(PtySize { rows: rows.get(), cols: cols.get(), pixel_width: 0, pixel_height: 0 }).map_err(|e| anyhow!("Could not open a terminal: {e}"))?;
     let mut cmd = CommandBuilder::new(&l.program);
     cmd.args(&l.args);
     cmd.cwd(&spec.cwd);
@@ -226,7 +227,7 @@ fn run(s: &Arc<TermSession>, spec: &LocalSpec, exe: &str, mut rx: tokio::sync::m
     let mut writer = pair.master.take_writer().map_err(|e| anyhow!("{e}"))?;
     let master = Arc::new(Mutex::new(Some(pair.master)));
     let mut killer = child.clone_killer();
-    *s.state.lock().unwrap() = SessState::Connected;
+    *s.state.lock() = SessState::Connected;
     repaint();
 
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -234,15 +235,15 @@ fn run(s: &Arc<TermSession>, spec: &LocalSpec, exe: &str, mut rx: tokio::sync::m
     std::thread::spawn(move || {
         let status = child.wait();
         std::thread::sleep(Duration::from_millis(300));
-        m2.lock().unwrap().take();
+        m2.lock().take();
         let why = match status {
             _ if stopped2.load(Ordering::Relaxed) => format!("{title} stopped"),
             Ok(st) if st.success() => format!("{title} finished"),
             Ok(st) => format!("{title} exited with code {}", st.exit_code()),
             Err(e) => format!("{title} stopped: {e}"),
         };
-        s2.parser.lock().unwrap().process(format!("\r\n\x1b[90m[{why}. Press Enter or click Reconnect to start it again]\x1b[0m\r\n").as_bytes());
-        *s2.state.lock().unwrap() = SessState::Closed(why);
+        s2.feed(format!("\r\n\x1b[90m[{why}. Press Enter or click Reconnect to start it again]\x1b[0m\r\n").as_bytes());
+        *s2.state.lock() = SessState::Closed(why);
         r2();
     });
 
@@ -256,7 +257,7 @@ fn run(s: &Arc<TermSession>, spec: &LocalSpec, exe: &str, mut rx: tokio::sync::m
                     }
                 }
                 TermCmd::Resize(c, r) => {
-                    if let Some(m) = m3.lock().unwrap().as_ref() {
+                    if let Some(m) = m3.lock().as_ref() {
                         let _ = m.resize(PtySize { rows: r, cols: c, pixel_width: 0, pixel_height: 0 });
                     }
                 }
@@ -274,7 +275,7 @@ fn run(s: &Arc<TermSession>, spec: &LocalSpec, exe: &str, mut rx: tokio::sync::m
             while start.elapsed() < Duration::from_secs(20) {
                 std::thread::sleep(Duration::from_millis(100));
                 let got = s3.output_bytes.load(Ordering::Relaxed) > 0;
-                if got && s3.last_output.lock().unwrap().elapsed() > Duration::from_millis(1500) {
+                if got && s3.last_output.lock().elapsed() > Duration::from_millis(1500) {
                     break;
                 }
             }
@@ -290,16 +291,12 @@ fn run(s: &Arc<TermSession>, spec: &LocalSpec, exe: &str, mut rx: tokio::sync::m
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        let reply = {
-            let mut p = s.parser.lock().unwrap();
-            p.process(&buf[..n]);
-            crate::term::replies(&buf[..n], p.screen())
-        };
+        let reply = s.feed(&buf[..n]);
         if !reply.is_empty() {
             s.send(reply);
         }
         s.output_bytes.fetch_add(n as u64, Ordering::Relaxed);
-        *s.last_output.lock().unwrap() = Instant::now();
+        *s.last_output.lock() = Instant::now();
         repaint();
     }
     Ok(())
@@ -332,7 +329,7 @@ mod tests {
     fn runs_a_program_in_a_pty() {
         let custom = if cfg!(windows) { "cmd /C echo burrow-pty-ok" } else { "sh -c 'echo burrow-pty-ok'" };
         let spec = LocalSpec { kind: AgentKind::Custom, cwd: std::env::temp_dir(), prompt: String::new(), custom: custom.into() };
-        let s = spawn(spec, "burrow".into(), 100, || {});
+        let s = spawn(spec, "burrow".into(), 100, None, || {});
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) && !matches!(s.state(), SessState::Closed(_)) {
             std::thread::sleep(Duration::from_millis(50));
