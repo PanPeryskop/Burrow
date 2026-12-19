@@ -13,7 +13,7 @@ pub const FILE_LIMIT: u64 = 2_000_000;
 pub const KEEP_DAYS: i64 = 14;
 pub const CONFLICT: &str = "Changed since: ";
 const REMOTE_DIR: &str = "$HOME/.cache/burrow-undo";
-const SECTIONS: [&str; 6] = ["hosts", "keys", "snippets", "forwards", "known_hosts", "apps"];
+const SECTIONS: [&str; 7] = ["hosts", "keys", "snippets", "forwards", "known_hosts", "apps", "backups"];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -49,7 +49,12 @@ pub enum Step {
     Mode { path: String, mode: String },
     Modes { path: String, list: String },
     RemoveEmptyDirs { path: String },
-    RemoveNew { dir: String, before: Vec<String> },
+    RemoveNew {
+        dir: String,
+        before: Vec<String>,
+        #[serde(default)]
+        created: Option<Vec<String>>,
+    },
     AuthorizedKey { key: String },
     Release { app_id: String, release: String },
     Env { app_id: String },
@@ -133,6 +138,7 @@ fn section_noun(s: &str) -> &'static str {
         "snippets" => "snippet",
         "forwards" => "tunnel",
         "known_hosts" => "server identity",
+        "backups" => "backup",
         _ => "app",
     }
 }
@@ -327,7 +333,8 @@ fn items(v: &Value, section: &str) -> Vec<(String, Value)> {
 
 pub fn sections_for(tool: &str) -> &'static [&'static str] {
     match tool {
-        "add_host" | "update_host" | "delete_host" => &["hosts", "forwards"],
+        "add_host" | "update_host" => &["hosts", "forwards"],
+        "delete_host" => &["hosts", "forwards", "apps", "backups"],
         "save_snippet" | "delete_snippet" => &["snippets"],
         "generate_key" | "delete_key" => &["keys", "hosts"],
         "install_key_on_host" => &["hosts"],
@@ -563,15 +570,18 @@ impl<'a> Undoer<'a> {
                 let cmd = format!(
                     "p={p}; a=\"{REMOTE_DIR}/{archive}\"; d=$(dirname -- \"$p\"); \
                      if [ {e} = 1 ] && [ ! -f \"$a\" ]; then echo 'The backup copy is no longer on the server' >&2; exit 1; fi; \
-                     rm -rf -- \"$p\" || exit 1; \
-                     if [ {e} = 1 ]; then mkdir -p -- \"$d\" && tar -xzf \"$a\" -C \"$d\" && rm -f -- \"$a\"; fi",
+                     if [ {e} = 0 ]; then rm -rf -- \"$p\"; exit $?; fi; \
+                     b=$(basename -- \"$p\"); mkdir -p -- \"$d\" && t=$(mktemp -d \"$d/.burrow-undo.XXXXXX\") || exit 1; \
+                     if ! tar -xzf \"$a\" -C \"$t\" || {{ [ ! -e \"$t/$b\" ] && [ ! -L \"$t/$b\" ]; }}; then rm -rf -- \"$t\"; echo 'The backup copy could not be unpacked, nothing was changed' >&2; exit 1; fi; \
+                     if [ -e \"$p\" ] || [ -L \"$p\" ]; then mv -- \"$p\" \"$t/.burrow-old\" || {{ rm -rf -- \"$t\"; exit 1; }}; fi; \
+                     if mv -- \"$t/$b\" \"$p\"; then rm -rf -- \"$t\" \"$a\"; else [ -e \"$t/.burrow-old\" ] && mv -- \"$t/.burrow-old\" \"$p\"; exit 1; fi",
                     p = q(path),
                     e = if *existed { 1 } else { 0 }
                 );
                 sh(&c.handle, &cmd).await?;
             }
             Step::File { path, old, new, mode } => {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                use tokio::io::AsyncReadExt;
                 let c = self.conn().await?;
                 if !self.force {
                     let expected = load_blob(self.session, new)?;
@@ -591,9 +601,7 @@ impl<'a> Undoer<'a> {
                 match old {
                     Some(b) => {
                         let data = load_blob(self.session, b)?;
-                        let mut f = c.sftp.create(path.clone()).await.map_err(|e| anyhow!("Cannot write {path}: {e}"))?;
-                        f.write_all(&data).await?;
-                        f.shutdown().await?;
+                        ssh::write_remote(&c, path, &data).await?;
                         if let Some(m) = mode {
                             let _ = sh(&c.handle, &format!("chmod {:o} -- {}", m & 0o7777, q(path))).await;
                         }
@@ -627,11 +635,12 @@ impl<'a> Undoer<'a> {
                     bail!("{path} is not empty any more, so it was kept");
                 }
             }
-            Step::RemoveNew { dir, before } => {
+            Step::RemoveNew { dir, before, created } => {
+                let Some(created) = created else { bail!("Burrow did not note which files were unpacked into {dir}, so remove them by hand") };
                 let c = self.conn().await?;
                 for e in ssh::list_dir(&c.sftp, dir).await? {
-                    if !before.contains(&e.name) {
-                        ssh::remove_recursive(&c.sftp, &ssh::join_remote(dir, &e.name)).await?;
+                    if created.contains(&e.name) && !before.contains(&e.name) {
+                        ssh::remove_tree(&c, &ssh::join_remote(dir, &e.name)).await?;
                     }
                 }
             }
@@ -666,11 +675,14 @@ pub async fn undo_change(session: &str, change: &Change, force: bool) -> Result<
     if !change.undoable() {
         bail!("{}", if change.reason.is_empty() { "This change can't be undone" } else { &change.reason });
     }
-    let mut vault = Vault::try_load()?;
-    if !change.vault.is_empty() {
-        vault_undo(&mut vault, &change.vault, force)?;
-        vault.save()?;
-    }
+    let vault = if change.vault.is_empty() {
+        Vault::try_load()?
+    } else {
+        Vault::change(|v| {
+            vault_undo(v, &change.vault, force)?;
+            Ok(v.clone())
+        })?
+    };
     let host = vault.host_by_id(&change.host_id).cloned();
     let mut u = Undoer::new(session, host, vault, force);
     for s in change.steps.iter().rev() {

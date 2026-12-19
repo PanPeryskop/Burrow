@@ -4,7 +4,8 @@ use crate::undo::{self, Change, Session, Status};
 use egui::{Color32, RichText, Sense, Vec2};
 use egui_phosphor::regular as icon;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -56,7 +57,7 @@ fn reload(st: &mut ChangesState) {
 fn start(app: &App, session: String, ids: Vec<String>, force: bool) {
     let run = app.pages.changes.run.clone();
     {
-        let mut r = run.lock().unwrap();
+        let mut r = run.lock();
         if r.busy.is_some() {
             return;
         }
@@ -78,7 +79,7 @@ fn start(app: &App, session: String, ids: Vec<String>, force: bool) {
                 Err(e) => {
                     let msg = format!("{e:#}");
                     if msg.starts_with(undo::CONFLICT) {
-                        run.lock().unwrap().conflict = Some((session.clone(), ids[i..].to_vec(), msg.trim_start_matches(undo::CONFLICT).to_string()));
+                        run.lock().conflict = Some((session.clone(), ids[i..].to_vec(), msg.trim_start_matches(undo::CONFLICT).to_string()));
                     } else {
                         undo::set_status(&session, cid, Status { undone: false, error: msg.clone(), at: crate::model::now() });
                         outcome = Some((format!("Undo stopped: {msg}"), false));
@@ -87,7 +88,7 @@ fn start(app: &App, session: String, ids: Vec<String>, force: bool) {
                 }
             }
         }
-        let mut r = run.lock().unwrap();
+        let mut r = run.lock();
         r.busy = None;
         r.finished = true;
         if r.conflict.is_none() {
@@ -137,14 +138,14 @@ fn tool_icon(tool: &str) -> &'static str {
 }
 
 pub fn changes_page(app: &mut App, ui: &mut egui::Ui) {
-    let finished = std::mem::take(&mut app.pages.changes.run.lock().unwrap().finished);
+    let finished = std::mem::take(&mut app.pages.changes.run.lock().finished);
     let stale = app.pages.changes.loaded.is_none_or(|t| t.elapsed() > Duration::from_secs(3));
     if stale || finished {
         reload(&mut app.pages.changes);
     }
     ui.ctx().request_repaint_after(Duration::from_secs(3));
     let (busy, message, conflict) = {
-        let r = app.pages.changes.run.lock().unwrap();
+        let r = app.pages.changes.run.lock();
         (r.busy.clone(), r.message.clone(), r.conflict.clone())
     };
     let mut undo_req: Option<(String, Vec<String>)> = None;
@@ -152,13 +153,7 @@ pub fn changes_page(app: &mut App, ui: &mut egui::Ui) {
     let mut diff_req: Option<(String, Change)> = None;
     let mut toggle: Option<(String, bool)> = None;
 
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new("Agent changes").strong().size(20.0).color(pal::TEXT()));
-            ui.label(RichText::new(format!("What AI agents changed through Burrow, one session per connection. Undo a single change or a whole session. Backups are kept for {} days.", undo::KEEP_DAYS)).color(pal::MUTED()));
-        });
-    });
-    ui.add_space(10.0);
+    crate::pages::head(app, ui, &format!("What AI agents changed through Burrow, one session per connection. Undo a single change or a whole session. Backups are kept for {} days.", undo::KEEP_DAYS), |_, _| {});
     if let Some(b) = &busy {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -180,7 +175,7 @@ pub fn changes_page(app: &mut App, ui: &mut egui::Ui) {
                     ui.label(RichText::new(icon::CLOCK_COUNTER_CLOCKWISE).size(34.0).color(pal::MUTED()));
                     ui.add_space(6.0);
                     ui.label(RichText::new("No agent changes yet").strong().size(15.0).color(pal::TEXT()));
-                    ui.label(RichText::new("When an assistant changes files, hosts or apps through Burrow, you'll see it here and can undo it.").color(pal::MUTED()));
+                    ui.label(RichText::new("When an assistant changes files, servers or apps through Burrow, you'll see it here and can undo it.").color(pal::MUTED()));
                 });
                 ui.add_space(18.0);
             });
@@ -309,7 +304,7 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
             });
         });
         if let Some(go) = answer {
-            app.pages.changes.run.lock().unwrap().conflict = None;
+            app.pages.changes.run.lock().conflict = None;
             if go {
                 start(app, sid, ids, true);
             }
@@ -348,7 +343,7 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(true)
-            .default_size([760.0, 520.0])
+            .default_size([760.0_f32.min(ctx.screen_rect().width() - 60.0), 520.0_f32.min(ctx.screen_rect().height() * 0.8)])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -395,9 +390,16 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
     }
 }
 
+pub fn modal_open(ctx: &egui::Context) -> bool {
+    let shown: Option<u64> = ctx.data(|d| d.get_temp(egui::Id::new("modal-shown")));
+    shown.is_some_and(|at| ctx.cumulative_pass_nr() <= at + 1)
+}
+
 pub fn modal(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let screen = ctx.screen_rect();
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("modal-shown"), pass));
     egui::Area::new(egui::Id::new((id, "backdrop"))).order(egui::Order::Middle).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
-        let screen = ctx.screen_rect();
         ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(130));
         ui.allocate_rect(screen, Sense::click());
     });
@@ -406,8 +408,10 @@ pub fn modal(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut egui::Ui)) {
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
-        .fixed_size([480.0, 0.0])
+        .fixed_size([480.0_f32.min(screen.width() - 40.0), 0.0])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(egui::Frame::window(&ctx.style()).inner_margin(18.0).corner_radius(12.0))
-        .show(ctx, add);
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt((id, "scroll")).max_height(screen.height() * 0.85 - 36.0).min_scrolled_height(screen.height() * 0.85 - 36.0).auto_shrink([false, true]).show(ui, add);
+        });
 }

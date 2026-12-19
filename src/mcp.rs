@@ -70,7 +70,7 @@ fn defs() -> Vec<ToolDef> {
     update["host"] = s(HOST);
     vec![
         // ---- vault ----
-        ToolDef { name: "list_hosts", desc: "List saved servers (hosts) with id, label, address, user, group and tags. Passwords are never shown.", props: json!({"query": s("Optional text to filter by name, address, group or tag"), "group": s("Only this group")}), required: &[], need: Read },
+        ToolDef { name: "list_hosts", desc: "List saved servers (hosts) with id, label, address, user, group and tags. production=true means the user approves every change there. Passwords are never shown.", props: json!({"query": s("Optional text to filter by name, address, group or tag"), "group": s("Only this group")}), required: &[], need: Read },
         ToolDef { name: "get_host", desc: "Show one saved host's settings.", props: json!({"host": s(HOST)}), required: &["host"], need: Read },
         ToolDef { name: "add_host", desc: "Save a new server in the vault.", props: host_fields(true), required: &["address"], need: VaultEdit },
         ToolDef { name: "update_host", desc: "Change a saved host. Only the fields you pass are changed.", props: update, required: &["host"], need: VaultEdit },
@@ -141,7 +141,6 @@ fn defs() -> Vec<ToolDef> {
     ]
 }
 
-/// (name, description) for the Agents page.
 pub fn tool_list() -> Vec<(&'static str, &'static str)> {
     defs().into_iter().map(|d| (d.name, d.desc)).collect()
 }
@@ -167,7 +166,7 @@ fn tools_json() -> Value {
 pub fn serve() {
     crate::ssh::quiet_everywhere();
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need: Need::Read, rec: crate::undo::Recorder::new() };
+    let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need: Need::Read, rec: crate::undo::Recorder::new(), repeat: HashMap::new() };
     let helper = std::env::var_os("BURROW_AI_HELPER").is_some();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -197,7 +196,7 @@ pub fn serve() {
                     "protocolVersion": ver,
                     "capabilities": {"tools": {"listChanged": false}},
                     "serverInfo": {"name": "burrow", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Burrow manages SSH servers saved by the user. Start with list_hosts. Use run_command for one-off commands, the file tools for SFTP, and app_* tools to work in visible terminal tabs while the Burrow window is open. Respect permission errors: the user controls them in the app's AI Agents page."
+                    "instructions": "Burrow manages SSH servers saved by the user. Start with list_hosts. Use run_command for one-off commands, the file tools for SFTP, and app_* tools to work in visible terminal tabs while the Burrow window is open. Respect permission errors: the user controls them in the app under Agents > Access."
                 })))
             }
             "notifications/initialized" | "initialized" => None,
@@ -308,7 +307,7 @@ fn host_json(h: &Host, v: &Vault) -> Value {
         "group": h.group, "tags": h.tags, "notes": h.notes, "favorite": h.favorite,
         "has_password": !h.password.is_empty(),
         "key": v.keys.iter().find(|k| k.id == h.key_id).map(|k| k.name.clone()),
-        "agent_access": h.agent_access, "agent_read_only": h.agent_read_only, "last_connected": h.last_connected,
+        "agent_access": h.agent_access, "agent_read_only": h.agent_read_only, "production": h.production, "last_connected": h.last_connected,
         "startup_snippet": h.startup_snippet,
     })
 }
@@ -338,16 +337,35 @@ struct Mcp {
     jobs: HashMap<String, Arc<Job>>,
     need: Need,
     rec: crate::undo::Recorder,
+    repeat: HashMap<String, std::time::Instant>,
+}
+
+fn port_of(a: &Value, k: &str) -> Result<Option<u16>> {
+    match &a[k] {
+        Value::Null => Ok(None),
+        v => v.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0).map(Some).ok_or_else(|| anyhow!("{k} must be a number from 1 to 65535")),
+    }
+}
+
+fn touches_production(name: &str, need: Need, a: &Value) -> bool {
+    match name {
+        "server_overview" | "download" | "app_notify" | "app_close_terminal" | "app_start_tunnel" | "app_stop_tunnel" | "app_open_file_browser" => false,
+        "app_open_terminal" => a["command"].as_str().is_some_and(|c| !c.is_empty()),
+        _ => need != Need::Read && tracked(name, need, a) || matches!(name, "app_send_input" | "app_run_in_terminal"),
+    }
+}
+
+fn never_repeats(name: &str) -> bool {
+    name.starts_with("delete_") || matches!(name, "app_remove" | "forget_known_host" | "update_host")
 }
 
 fn is_risky(name: &str, a: &Value) -> bool {
     let flag = |k: &str| a[k].as_bool().unwrap_or(false);
     match name {
-        "delete_host" | "delete_path" | "delete_key" | "delete_snippet" | "delete_port_forward" | "forget_known_host" | "update_host" | "install_key_on_host" | "run_command_on_many" | "move_path" | "set_permissions" | "app_remove" | "app_rollback" | "expose_app" | "set_app_env" => true,
+        "delete_host" | "delete_path" | "delete_key" | "delete_snippet" | "delete_port_forward" | "forget_known_host" | "update_host" | "install_key_on_host" | "run_command_on_many" | "move_path" | "set_permissions" | "app_remove" | "app_rollback" | "expose_app" | "set_app_env" | "add_host" | "save_snippet" | "save_port_forward" | "write_file" | "upload" | "copy_path" | "extract" => true,
         "deploy_app" => !flag("plan"),
         "prepare_server" => !flag("check_only"),
         "sync_folder" => flag("delete"),
-        "write_file" => !flag("append"),
         "run_snippet" => a["hosts"].as_array().is_some_and(|h| h.len() > 1) || !danger_reasons(name, a).is_empty(),
         "run_command" | "app_run_in_terminal" | "app_send_input" | "app_open_terminal" => !danger_reasons(name, a).is_empty(),
         _ => false,
@@ -364,35 +382,38 @@ fn needs_confirm(level: ConfirmLevel, need: Need, name: &str, a: &Value) -> bool
     }
 }
 
+fn visible(text: &str) -> String {
+    let hidden = |c: char| (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+    text.replace("\r\n", "\n").chars().map(|c| if hidden(c) { format!("<{:02X}>", c as u32) } else { c.to_string() }).collect()
+}
+
 fn approval_details(a: &Value) -> String {
-    let mut shown = a.clone();
-    if let Some(m) = shown.as_object_mut() {
-        for (k, v) in m.iter_mut() {
-            match k.as_str() {
-                "password" => *v = json!("••••••"),
-                "env" | "set" => {
-                    if let Some(o) = v.as_object_mut() {
-                        for val in o.values_mut() {
-                            *val = json!("••••••");
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(t) = v.as_str().filter(|t| t.chars().count() > 1500) {
-                        *v = json!(format!("{}… ({} characters)", t.chars().take(1500).collect::<String>(), t.chars().count()));
-                    }
-                }
-            }
+    let mut out = vec![];
+    for (k, v) in a.as_object().into_iter().flatten() {
+        let text = match (k.as_str(), v) {
+            ("password", _) => "(hidden)".to_string(),
+            ("env" | "set", Value::Object(o)) => o.keys().map(|k| format!("{k} = (hidden)")).collect::<Vec<_>>().join("\n"),
+            (_, Value::String(s)) => visible(s),
+            (_, other) => visible(&other.to_string()),
+        };
+        let lines = text.lines().count();
+        if lines > 1 {
+            out.push(format!("{k} ({lines} lines, {} characters):\n{text}", text.chars().count()));
+        } else {
+            out.push(format!("{k}: {text}"));
         }
     }
-    serde_json::to_string_pretty(&shown).unwrap_or_default()
+    out.join("\n")
 }
 
 fn commands_in(name: &str, a: &Value) -> Vec<String> {
     let mut v = vec![];
     match name {
-        "run_command" | "run_command_on_many" | "app_run_in_terminal" | "app_open_terminal" => v.extend(a["command"].as_str().map(String::from)),
-        "app_send_input" => v.extend(a["text"].as_str().map(String::from)),
+        "run_command" | "run_command_on_many" | "app_run_in_terminal" | "app_open_terminal" => {
+            v.extend(a["command"].as_str().map(String::from));
+            v.extend(a["stdin"].as_str().map(String::from));
+        }
+        "app_send_input" => v.push(format!("{}{}", a["typed_before"].as_str().unwrap_or(""), a["text"].as_str().unwrap_or(""))),
         "run_snippet" => {
             if let Some(sn) = a["snippet"].as_str().and_then(|r| Vault::load().find_snippet(r).cloned()) {
                 v.push(snippet_command(&sn, a).unwrap_or(sn.command));
@@ -431,21 +452,45 @@ fn danger_reasons(name: &str, a: &Value) -> Vec<&'static str> {
     out
 }
 
-fn ask_user(name: &str, a: &Value) -> Result<()> {
-    let warning = danger_reasons(name, a).join(" · ");
-    let r = tokio::task::block_in_place(|| bridge_call("approve", json!({"tool": name, "summary": summarize(name, a), "details": approval_details(a), "warning": warning})))
+struct Asking {
+    warning: String,
+    hosts: String,
+    production: bool,
+    repeat: bool,
+}
+
+fn ask_user(name: &str, a: &Value, ask: &Asking) -> Result<bool> {
+    let details = json!({"tool": name, "summary": visible(&summarize(name, a)), "details": approval_details(a), "warning": ask.warning, "hosts": ask.hosts, "production": ask.production, "repeat": ask.repeat});
+    let r = tokio::task::block_in_place(|| bridge_call("approve", details))
         .map_err(|_| anyhow!("The user wants to approve this action in Burrow, but the Burrow window is not open. Ask them to open it and try again."))?;
+    if r["late"].as_bool() == Some(true) {
+        bail!("The user did not answer in time, so nothing was done. Ask them to look at the Burrow window and try again.");
+    }
     if r["approved"].as_bool() != Some(true) {
         bail!("The user declined this action in Burrow.");
     }
-    Ok(())
+    Ok(r["repeat"].as_bool() == Some(true))
+}
+
+fn limited(v: &Vault, h: &Host) -> Host {
+    let mut l = h.clone();
+    model::limit_like(&v.hosts, &mut l);
+    l
+}
+
+fn twins(v: &Vault, h: &Host, fingerprint: Option<&str>) -> Vec<Host> {
+    let own = |k: &&model::KnownHost| k.port == h.port && k.host.eq_ignore_ascii_case(h.address.trim());
+    let mut prints: Vec<&str> = v.known_hosts.iter().filter(own).map(|k| k.fingerprint.as_str()).collect();
+    prints.extend(fingerprint);
+    let same: Vec<&model::KnownHost> = v.known_hosts.iter().filter(|k| !k.fingerprint.is_empty() && prints.contains(&k.fingerprint.as_str())).collect();
+    v.hosts.iter().filter(|x| x.id != h.id && same.iter().any(|k| k.port == x.port && k.host.eq_ignore_ascii_case(x.address.trim()))).cloned().collect()
 }
 
 impl Mcp {
     fn check(&self, v: &Vault, need: Need) -> Result<()> {
         let a = &v.settings.agent;
         if !a.enabled {
-            bail!("The user has turned AI agent access off in Burrow (AI Agents page).");
+            bail!("The user has turned AI agent access off in Burrow (Agents > Access).");
         }
         let (ok, what) = match need {
             Need::Read => (true, ""),
@@ -466,49 +511,140 @@ impl Mcp {
             let names: Vec<String> = v.hosts.iter().map(|h| h.display_name()).collect();
             anyhow!("No saved host matches “{r}”. Saved hosts: {}", if names.is_empty() { "none".into() } else { names.join(", ") })
         })?;
-        if !h.agent_access {
-            bail!("The user has blocked agents from using “{}”.", h.display_name());
-        }
-        if h.agent_read_only && self.need != Need::Read {
-            bail!("The user lets agents only look at “{}” (read only): listing and reading files work, changes and commands don't.", h.display_name());
+        self.may_use(&h, &limited(v, &h))?;
+        for t in twins(v, &h, None) {
+            self.may_use(&h, &t)?;
         }
         Ok(h)
     }
 
-    fn remember(&self, host: &Host, known: Option<model::KnownHost>, kind: &str) {
-        let mut v = Vault::load();
-        if let Some(k) = known {
-            if !v.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
-                v.known_hosts.push(k);
+    fn may_use(&self, h: &Host, limits: &Host) -> Result<()> {
+        if !limits.agent_access {
+            bail!("The user has blocked agents from using “{}”.", h.display_name());
+        }
+        if limits.agent_read_only && self.need != Need::Read {
+            bail!("The user lets agents only look at “{}” (read only): listing and reading files work, changes and commands don't.", h.display_name());
+        }
+        Ok(())
+    }
+
+    fn may_edit_rule(&self, v: &Vault, f: &PortForward) -> Result<()> {
+        match v.host_by_id(&f.host_id) {
+            Some(h) => self.host(v, &h.id).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    fn targets(&self, v: &Vault, name: &str, a: &Value) -> Vec<Host> {
+        let mut refs = str_list(a, "hosts");
+        refs.extend(opt(a, "host"));
+        if let Some(app) = a["app"].as_str().or(if name == "deploy_app" { a["name"].as_str() } else { None }).and_then(|r| v.find_app(r)) {
+            refs.push(app.host_id.clone());
+        }
+        if let Some(g) = opt(a, "group").filter(|_| name == "run_command_on_many") {
+            refs.extend(v.hosts.iter().filter(|h| h.group.eq_ignore_ascii_case(&g)).map(|h| h.id.clone()));
+        }
+        if let Some(id) = a["session_id"].as_u64() {
+            let list = tokio::task::block_in_place(|| bridge_call("list_sessions", json!({}))).unwrap_or_default();
+            refs.extend(list.as_array().into_iter().flatten().filter(|s| s["session_id"].as_u64() == Some(id)).filter_map(|s| s["host_id"].as_str().map(String::from)));
+        }
+        let mut out: Vec<Host> = vec![];
+        for h in refs.iter().filter_map(|r| v.find_host(r)) {
+            if !out.iter().any(|x| x.id == h.id) {
+                let mut l = limited(v, h);
+                l.production |= twins(v, h, None).iter().any(|t| t.production);
+                out.push(l);
             }
         }
-        v.record_history(host, kind, true);
-        let _ = v.save();
+        out
+    }
+
+    fn local_warning(&self, v: &Vault, name: &str, a: &Value) -> Result<Option<String>> {
+        let path = match name {
+            "upload" | "sync_folder" | "download" => opt(a, "local_path"),
+            "deploy_app" => opt(a, "local_path"),
+            _ => None,
+        };
+        let Some(path) = path.filter(|p| !p.is_empty()) else { return Ok(None) };
+        match model::local_access(std::path::Path::new(&path), &model::agent_folders(v), dirs::home_dir().as_deref()) {
+            model::LocalAccess::Allowed => Ok(None),
+            model::LocalAccess::Ask(why) => Ok(Some(why)),
+            model::LocalAccess::Never(why) => bail!("{why}"),
+        }
+    }
+
+    fn confirm(&mut self, v: &Vault, need: Need, name: &str, a: &Value) -> Result<bool> {
+        let outside = self.local_warning(v, name, a)?;
+        let typing = name == "app_send_input" && (a["enter"].as_bool() == Some(true) || a["keys"].as_array().is_some_and(|k| k.iter().any(|k| k.as_str().is_some_and(|k| k.eq_ignore_ascii_case("enter")))));
+        let mut seen = a.clone();
+        if typing {
+            let line = tokio::task::block_in_place(|| bridge_call("read_terminal", json!({"session_id": a["session_id"]}))).ok().and_then(|r| r["input_line"].as_str().map(crate::danger::strip_prompt));
+            seen["typed_before"] = json!(line.unwrap_or_default());
+        }
+        let hosts = self.targets(v, name, a);
+        let production = hosts.iter().any(|h| h.production) && touches_production(name, need, a);
+        let mut reasons: Vec<String> = danger_reasons(name, &seen).into_iter().map(String::from).collect();
+        let key = format!("{name}|{}", hosts.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(","));
+        let repeat = reasons.is_empty() && outside.is_none() && !never_repeats(name) && !hosts.is_empty();
+        self.repeat.retain(|_, until| *until > std::time::Instant::now());
+        let wanted = needs_confirm(v.settings.agent.confirm, need, name, &seen) || production || outside.is_some();
+        if !wanted || (repeat && self.repeat.contains_key(&key)) {
+            return Ok(false);
+        }
+        reasons.extend(outside);
+        let ask = Asking { warning: reasons.join(" · "), hosts: hosts.iter().map(|h| h.display_name()).collect::<Vec<_>>().join(", "), production, repeat };
+        if ask_user(name, a, &ask)? && repeat {
+            self.repeat.insert(key, std::time::Instant::now() + Duration::from_secs(crate::shared::REPEAT_MINUTES * 60));
+        }
+        Ok(true)
+    }
+
+    fn remember(&self, host: &Host, known: Option<model::KnownHost>, kind: &str) {
+        let _ = Vault::change(|v| {
+            if let Some(k) = known {
+                if !v.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
+                    v.known_hosts.push(k);
+                }
+            }
+            v.record_history(host, kind, true);
+            Ok(())
+        });
+    }
+
+    fn refuse_twin(&self, v: &Vault, host: &Host, known: &Option<model::KnownHost>) -> Result<()> {
+        for t in twins(v, host, known.as_ref().map(|k| k.fingerprint.as_str())) {
+            self.may_use(&t, &t).map_err(|e| anyhow!("{e} “{}” is the same server: it has the same identity key.", host.display_name()))?;
+        }
+        Ok(())
     }
 
     async fn ssh(&mut self, host: &Host, v: &Vault) -> Result<Arc<SshHandle>> {
-        if let Some(h) = self.conns.get(&host.id) {
+        let key = ssh::login_key(host);
+        if let Some(h) = self.conns.get(&key) {
             if !h.is_closed() {
                 return Ok(h.clone());
             }
         }
         let c = ssh::connect(host, v).await?;
+        self.refuse_twin(v, host, &c.new_known)?;
         self.remember(host, c.new_known, "Agent command");
         let h = Arc::new(c.handle);
-        self.conns.insert(host.id.clone(), h.clone());
+        self.conns.insert(key, h.clone());
         Ok(h)
     }
 
     async fn sftp(&mut self, host: &Host, v: &Vault) -> Result<Arc<SftpConn>> {
-        if let Some(c) = self.sftps.get(&host.id) {
+        let key = ssh::login_key(host);
+        if let Some(c) = self.sftps.get(&key) {
             if !c.handle.is_closed() {
                 return Ok(c.clone());
             }
         }
         let (c, known) = ssh::open_sftp(host, v).await?;
+        self.refuse_twin(v, host, &known)?;
         self.remember(host, known, "Agent files");
         let c = Arc::new(c);
-        self.sftps.insert(host.id.clone(), c.clone());
+        self.sftps.insert(key, c.clone());
         Ok(c)
     }
 
@@ -527,11 +663,12 @@ impl Mcp {
 
     async fn call(&mut self, name: &str, a: &Value) -> Result<Value> {
         let def = defs().into_iter().find(|d| d.name == name).ok_or_else(|| anyhow!("Unknown tool {name}"))?;
-        let v = Vault::try_load()?;
+        let mut v = Vault::try_load()?;
         self.check(&v, def.need)?;
         self.need = def.need;
-        if needs_confirm(v.settings.agent.confirm, def.need, name, a) {
-            ask_user(name, a)?;
+        if self.confirm(&v, def.need, name, a)? {
+            v = Vault::try_load()?;
+            self.check(&v, def.need)?;
         }
         if !tracked(name, def.need, a) {
             return self.dispatch(name, a, v).await;
@@ -540,6 +677,7 @@ impl Mcp {
         let mut change = crate::undo::Change { id: model::new_id(), at: model::now(), tool: name.into(), summary: summarize(name, a), ..Default::default() };
         self.capture(&mut change, name, a, &v).await;
         let r = self.dispatch(name, a, v).await;
+        self.note_created(&mut change).await;
         let after = Vault::load();
         if !after.broken {
             let target_app = a["app"].as_str().or(a["name"].as_str()).map(|t| t.trim().to_lowercase());
@@ -559,7 +697,22 @@ impl Mcp {
         r
     }
 
+    async fn note_created(&mut self, change: &mut crate::undo::Change) {
+        let v = Vault::load();
+        let Some(host) = v.host_by_id(&change.host_id).cloned() else { return };
+        for step in &mut change.steps {
+            if let crate::undo::Step::RemoveNew { dir, before, created } = step {
+                if let Ok(c) = self.sftp(&host, &v).await {
+                    if let Ok(now) = ssh::list_dir(&c.sftp, dir).await {
+                        *created = Some(now.into_iter().map(|e| e.name).filter(|n| !before.contains(n)).collect());
+                    }
+                }
+            }
+        }
+    }
+
     async fn dispatch(&mut self, name: &str, a: &Value, mut v: Vault) -> Result<Value> {
+        let base = v.clone();
         let secrets = v.settings.agent.allow_secrets;
         match name {
             "list_hosts" => {
@@ -594,8 +747,8 @@ impl Mcp {
                 if let Some(x) = opt(a, "label") {
                     h.label = x;
                 }
-                if let Some(x) = a["port"].as_u64() {
-                    h.port = x as u16;
+                if let Some(x) = port_of(a, "port")? {
+                    h.port = x;
                 }
                 if let Some(x) = opt(a, "username") {
                     h.username = x;
@@ -638,18 +791,22 @@ impl Mcp {
                 if h.label.is_empty() {
                     h.label = h.address.clone();
                 }
+                let limits = limited(&v, &h);
+                if !limits.agent_access || limits.agent_read_only && !h.agent_read_only {
+                    bail!("The user has already saved this address and limited what agents may do on it, so an agent can't point another entry at it.");
+                }
+                h.production = limits.production;
                 match v.hosts.iter_mut().find(|x| x.id == h.id) {
                     Some(x) => *x = h.clone(),
                     None => v.hosts.push(h.clone()),
                 }
-                v.save()?;
+                v.save_over(&base)?;
                 Ok(json!({"saved": host_json(&h, &v)}))
             }
             "delete_host" => {
                 let h = self.host(&v, arg(a, "host")?)?;
-                v.hosts.retain(|x| x.id != h.id);
-                v.forwards.retain(|f| f.host_id != h.id);
-                v.save()?;
+                v.remove_host(&h.id);
+                v.save_over(&base)?;
                 Ok(json!({"deleted": h.display_name()}))
             }
             "list_snippets" => Ok(json!(v.snippets.iter().map(|s| json!({"id": s.id, "name": s.name, "command": s.command, "description": s.description})).collect::<Vec<_>>())),
@@ -675,13 +832,13 @@ impl Mcp {
                     }
                     None => v.snippets.push(Snippet { name: nm.clone(), command: cmd, description: desc, ..Default::default() }),
                 }
-                v.save()?;
+                v.save_over(&base)?;
                 Ok(json!({"saved": nm}))
             }
             "delete_snippet" => {
                 let s = v.find_snippet(arg(a, "snippet")?).cloned().ok_or_else(|| anyhow!("No such snippet"))?;
                 v.snippets.retain(|x| x.id != s.id);
-                v.save()?;
+                v.save_over(&base)?;
                 Ok(json!({"deleted": s.name}))
             }
             "list_keys" => Ok(json!(v.keys.iter().map(|k| {
@@ -694,7 +851,7 @@ impl Mcp {
                 let k = ssh::generate_key(arg(a, "name")?, &opt(a, "type").unwrap_or_else(|| "ed25519".into()))?;
                 let out = json!({"name": k.name, "public_key": k.public_key, "fingerprint": k.fingerprint});
                 v.keys.push(k);
-                v.save()?;
+                v.save_over(&base)?;
                 Ok(out)
             }
             "get_public_key" => {
@@ -710,11 +867,12 @@ impl Mcp {
                     bail!("Install failed: {}", r.stderr.trim());
                 }
                 if a["use_for_login"].as_bool().unwrap_or(true) {
-                    let mut v2 = Vault::try_load()?;
-                    if let Some(x) = v2.hosts.iter_mut().find(|x| x.id == h.id) {
-                        x.key_id = k.id.clone();
-                    }
-                    v2.save()?;
+                    Vault::change(|v| {
+                        if let Some(x) = v.hosts.iter_mut().find(|x| x.id == h.id) {
+                            x.key_id = k.id.clone();
+                        }
+                        Ok(())
+                    })?;
                 }
                 Ok(json!(format!("Key {} installed on {}", k.name, h.display_name())))
             }
@@ -724,7 +882,7 @@ impl Mcp {
                 for h in v.hosts.iter_mut().filter(|h| h.key_id == k.id) {
                     h.key_id.clear();
                 }
-                v.save()?;
+                v.save_over(&base)?;
                 Ok(json!({"deleted": k.name}))
             }
             "list_port_forwards" => Ok(json!(v.forwards.iter().map(|f| json!({"id": f.id, "name": f.name, "host": v.host_by_id(&f.host_id).map(|h| h.display_name()), "kind": f.kind.label(), "rule": f.describe(), "auto_start": f.auto_start})).collect::<Vec<_>>())),
@@ -732,6 +890,7 @@ impl Mcp {
                 let nm = arg(a, "name")?.to_string();
                 let h = self.host(&v, arg(a, "host")?)?;
                 let mut f = v.forwards.iter().find(|f| f.name.eq_ignore_ascii_case(&nm)).cloned().unwrap_or_default();
+                self.may_edit_rule(&v, &f)?;
                 f.name = nm;
                 f.host_id = h.id.clone();
                 f.kind = if opt(a, "kind").map(|k| k.to_lowercase().starts_with('d')).unwrap_or(false) { ForwardKind::Dynamic } else { ForwardKind::Local };
@@ -741,12 +900,12 @@ impl Mcp {
                 if !is_loopback(&f.bind_address) {
                     bail!("Agents may only create tunnels that listen on this computer (127.0.0.1 or localhost). Ask the user to set other listen addresses in the app.");
                 }
-                f.bind_port = a["bind_port"].as_u64().ok_or_else(|| anyhow!("bind_port is required"))? as u16;
+                f.bind_port = port_of(a, "bind_port")?.ok_or_else(|| anyhow!("bind_port is required"))?;
                 if let Some(x) = opt(a, "dest_host") {
                     f.dest_host = x;
                 }
-                if let Some(x) = a["dest_port"].as_u64() {
-                    f.dest_port = x as u16;
+                if let Some(x) = port_of(a, "dest_port")? {
+                    f.dest_port = x;
                 }
                 if let Some(x) = a["auto_start"].as_bool() {
                     f.auto_start = x;
@@ -756,22 +915,26 @@ impl Mcp {
                     Some(x) => *x = f,
                     None => v.forwards.push(f),
                 }
-                v.save()?;
+                v.save_over(&base)?;
                 Ok(json!({"saved": d, "hint": "Start it with app_start_tunnel (the app must be open)."}))
             }
             "delete_port_forward" => {
                 let f: PortForward = v.find_forward(arg(a, "forward")?).cloned().ok_or_else(|| anyhow!("No such rule"))?;
+                self.may_edit_rule(&v, &f)?;
                 v.forwards.retain(|x| x.id != f.id);
-                v.save()?;
+                v.save_over(&base)?;
                 Ok(json!({"deleted": f.name}))
             }
             "list_known_hosts" => Ok(serde_json::to_value(&v.known_hosts)?),
             "forget_known_host" => {
                 let addr = arg(a, "address")?.to_string();
-                let port = a["port"].as_u64().unwrap_or(22) as u16;
+                let port = port_of(a, "port")?.unwrap_or(22);
+                for h in v.hosts.iter().filter(|h| h.port == port && h.address.trim().eq_ignore_ascii_case(&addr)) {
+                    self.may_use(h, &limited(&v, h))?;
+                }
                 let before = v.known_hosts.len();
                 v.known_hosts.retain(|k| !(k.host.eq_ignore_ascii_case(&addr) && k.port == port));
-                v.save()?;
+                v.save_over(&base)?;
                 Ok(json!({"removed": before - v.known_hosts.len()}))
             }
             "connection_history" => {
@@ -803,8 +966,8 @@ fn check_session_access(v: &Vault, a: &Value, need: Need, call: &dyn Fn(&'static
         .and_then(|l| l.iter().find(|s| s["session_id"].as_u64() == Some(id)))
         .ok_or_else(|| anyhow!("No open terminal with id {id}. Use app_list_terminals."))?;
     match s["host_id"].as_str().and_then(|hid| v.host_by_id(hid)) {
-        Some(h) if h.agent_access && h.agent_read_only && need != Need::Read => bail!("The user lets agents only look at “{}” (read only).", h.display_name()),
-        Some(h) if h.agent_access => Ok(()),
+        Some(h) if limited(v, h).agent_access && limited(v, h).agent_read_only && need != Need::Read => bail!("The user lets agents only look at “{}” (read only).", h.display_name()),
+        Some(h) if limited(v, h).agent_access => Ok(()),
         Some(h) => bail!("The user has blocked agents from using “{}”.", h.display_name()),
         None => bail!("This terminal is on a host that isn't saved in the vault; agents can only use terminals on saved hosts."),
     }
@@ -872,8 +1035,8 @@ impl Mcp {
                     bail!("local_path is required the first time you deploy “{nm}”");
                 }
                 guard_data_dir(std::path::Path::new(&app.local_path))?;
-                if let Some(x) = a["port"].as_u64() {
-                    app.port = x as u16;
+                if let Some(x) = port_of(a, "port")? {
+                    app.port = x;
                 }
                 if let Some(k) = opt(a, "kind") {
                     app.kind = AppKind::parse(&k);
@@ -906,12 +1069,13 @@ impl Mcp {
                     p["note"] = json!("Nothing was changed. Call deploy_app again without plan to deploy.");
                     return Ok(p);
                 }
-                let mut v2 = Vault::try_load()?;
-                match v2.apps.iter_mut().find(|x| x.id == app.id) {
-                    Some(x) => *x = app.clone(),
-                    None => v2.apps.push(app.clone()),
-                }
-                v2.save()?;
+                let v2 = Vault::change(|v| {
+                    match v.apps.iter_mut().find(|x| x.id == app.id) {
+                        Some(x) => *x = app.clone(),
+                        None => v.apps.push(app.clone()),
+                    }
+                    Ok(v.clone())
+                })?;
                 let job = deploy::spawn(&rt, &format!("Deploy {}", app.name), |job| deploy::deploy(job, host, v2, app));
                 self.jobs.insert(job.id.clone(), job.clone());
                 Ok(wait_job(&job, wait).await)
@@ -939,9 +1103,10 @@ impl Mcp {
             "app_remove" => {
                 let (app, host) = self.app_and_host(v, a)?;
                 let r = deploy::remove(&host, v, &app, a["delete_files"].as_bool().unwrap_or(false)).await?;
-                let mut v2 = Vault::try_load()?;
-                v2.apps.retain(|x| x.id != app.id);
-                v2.save()?;
+                Vault::change(|v| {
+                    v.apps.retain(|x| x.id != app.id);
+                    Ok(())
+                })?;
                 Ok(r)
             }
             "set_app_env" => {
@@ -958,11 +1123,12 @@ impl Mcp {
                 let unset = str_list(a, "unset");
                 app.env.retain(|(k, _)| !unset.contains(k));
                 deploy::check_env(&app.env)?;
-                let mut v2 = Vault::try_load()?;
-                if let Some(x) = v2.apps.iter_mut().find(|x| x.id == app.id) {
-                    x.env = app.env.clone();
-                }
-                v2.save()?;
+                Vault::change(|v| {
+                    if let Some(x) = v.apps.iter_mut().find(|x| x.id == app.id) {
+                        x.env = app.env.clone();
+                    }
+                    Ok(())
+                })?;
                 let mut r = deploy::apply_env(&host, v, &app).await?;
                 r["variables"] = json!(app.env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
                 Ok(r)
@@ -972,11 +1138,12 @@ impl Mcp {
                 if let Some(d) = opt(a, "domain").filter(|d| !d.trim().is_empty()) {
                     app.domain = d.trim().to_string();
                     deploy::check_domain(&app.domain)?;
-                    let mut v2 = Vault::try_load()?;
-                    if let Some(x) = v2.apps.iter_mut().find(|x| x.id == app.id) {
-                        x.domain = app.domain.clone();
-                    }
-                    v2.save()?;
+                    Vault::change(|v| {
+                        if let Some(x) = v.apps.iter_mut().find(|x| x.id == app.id) {
+                            x.domain = app.domain.clone();
+                        }
+                        Ok(())
+                    })?;
                 }
                 let open_port = a["open_port"].as_bool().unwrap_or(false);
                 let vc = v.clone();
@@ -1117,7 +1284,7 @@ impl Mcp {
                     let dir = ssh::parent_remote(arg(a, "archive")?);
                     let conn = self.sftp(&h, v).await?;
                     let before = ssh::list_dir(&conn.sftp, &dir).await?.into_iter().map(|e| e.name).collect();
-                    c.steps.push(Step::RemoveNew { dir, before });
+                    c.steps.push(Step::RemoveNew { dir, before, created: None });
                     c.note = "Files the archive overwrote are not brought back.".into();
                 }
                 "set_permissions" => {
@@ -1173,7 +1340,7 @@ impl Mcp {
         match name {
             "test_connection" => {
                 let h = self.host(v, arg(a, "host")?)?;
-                self.conns.remove(&h.id);
+                self.conns.remove(&ssh::login_key(&h));
                 let t = std::time::Instant::now();
                 let r = self.sh(&h, v, "echo ok; uname -sr 2>/dev/null; whoami", 20).await?;
                 Ok(json!({"ok": true, "ms": t.elapsed().as_millis() as u64, "output": r.stdout.trim()}))
@@ -1319,7 +1486,6 @@ impl Mcp {
                 Ok(Value::String(String::from_utf8_lossy(&data).to_string()))
             }
             "write_file" => {
-                use tokio::io::AsyncWriteExt;
                 let h = self.host(v, arg(a, "host")?)?;
                 let c = self.sftp(&h, v).await?;
                 let path = arg(a, "path")?.to_string();
@@ -1331,9 +1497,7 @@ impl Mcp {
                     data = c.sftp.read(path.clone()).await.map_err(|e| anyhow!("Cannot append to {path}: {e}"))?;
                 }
                 data.extend_from_slice(content.as_bytes());
-                let mut f = c.sftp.create(path.clone()).await.map_err(|e| anyhow!("Cannot write {path}: {e}"))?;
-                f.write_all(&data).await?;
-                f.shutdown().await?;
+                ssh::write_remote(&c, &path, &data).await?;
                 Ok(json!({"written": path, "bytes": data.len()}))
             }
             "upload" => {
@@ -1378,11 +1542,11 @@ impl Mcp {
             "delete_path" => {
                 let h = self.host(v, arg(a, "host")?)?;
                 let p = arg(a, "path")?;
-                if matches!(p.trim(), "/" | "~" | "") {
+                if !crate::undo::safe_target(p) {
                     bail!("Refusing to delete {p}");
                 }
                 let c = self.sftp(&h, v).await?;
-                ssh::remove_recursive(&c.sftp, p).await?;
+                ssh::remove_tree(&c, p).await?;
                 Ok(json!({"deleted": p}))
             }
             "move_path" => {
@@ -1419,7 +1583,7 @@ impl Mcp {
             "set_permissions" => {
                 let h = self.host(v, arg(a, "host")?)?;
                 let mode = arg(a, "mode")?;
-                if u32::from_str_radix(mode, 8).is_err() {
+                if mode.len() > 4 || u32::from_str_radix(mode, 8).is_err() || mode.starts_with('+') {
                     bail!("mode must be octal like 755");
                 }
                 let r = if a["recursive"].as_bool().unwrap_or(false) { "-R " } else { "" };
@@ -1484,7 +1648,8 @@ impl Mcp {
             "app_start_tunnel" => {
                 let f = v.find_forward(arg(&a, "forward")?).cloned().ok_or_else(|| anyhow!("No such rule"))?;
                 if let Some(h) = v.host_by_id(&f.host_id) {
-                    if !h.agent_access || h.agent_read_only {
+                    let l = limited(v, h);
+                    if !l.agent_access || l.agent_read_only {
                         bail!("The user has blocked agents from starting tunnels on “{}”.", h.display_name());
                     }
                 }
@@ -1504,5 +1669,65 @@ impl Mcp {
             "app_notify" => call("notify", json!({"message": arg(&a, "message")?})),
             _ => Err(anyhow!("Unknown tool {name}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mcp(need: Need) -> Mcp {
+        Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need, rec: crate::undo::Recorder::new(), repeat: HashMap::new() }
+    }
+
+    #[test]
+    fn a_blocked_server_cannot_be_reached_through_a_second_entry() {
+        let host = |id: &str, address: &str, access: bool| Host { id: id.into(), label: id.into(), address: address.into(), agent_access: access, ..Default::default() };
+        let mut v = Vault { hosts: vec![host("bank", "bank.example", false), host("copy", "BANK.example", true), host("by-ip", "10.0.0.5", true), host("free", "free.example", true)], ..Default::default() };
+        let known = |h: &str, f: &str| model::KnownHost { host: h.into(), port: 22, fingerprint: f.into(), ..Default::default() };
+        v.known_hosts = vec![known("bank.example", "SHA256:a"), known("10.0.0.5", "SHA256:a"), known("free.example", "SHA256:b")];
+        let m = mcp(Need::Read);
+        for blocked in ["bank", "copy", "by-ip"] {
+            assert!(m.host(&v, blocked).is_err(), "{blocked}");
+        }
+        assert!(m.host(&v, "free").is_ok());
+        assert!(m.refuse_twin(&v, &host("new", "other.example", true), &Some(known("other.example", "SHA256:a"))).is_err());
+        assert!(m.refuse_twin(&v, &host("new", "other.example", true), &Some(known("other.example", "SHA256:c"))).is_ok());
+        v.hosts[0].agent_access = true;
+        v.hosts[0].agent_read_only = true;
+        assert!(m.host(&v, "by-ip").is_ok());
+        assert!(mcp(Need::Exec).host(&v, "by-ip").is_err());
+    }
+
+    #[test]
+    fn ports_are_checked() {
+        assert_eq!(port_of(&json!({"port": 2222}), "port").unwrap(), Some(2222));
+        assert_eq!(port_of(&json!({}), "port").unwrap(), None);
+        for bad in [json!(0), json!(65558), json!(-1), json!("22")] {
+            assert!(port_of(&json!({"port": bad}), "port").is_err());
+        }
+    }
+
+    #[test]
+    fn approvals_show_everything() {
+        let long = format!("echo start{}\nrm -rf /srv", " ".repeat(5000));
+        let d = approval_details(&json!({"command": long, "password": "hunter2", "env": {"KEY": "hunter2"}, "path": "a\u{202E}b\u{1b}[2J"}));
+        assert!(d.contains("rm -rf /srv") && d.contains("2 lines"));
+        assert!(!d.contains("hunter2"));
+        assert!(d.contains("<202E>") && d.contains("<1B>"));
+    }
+
+    #[test]
+    fn asks_about_the_right_things() {
+        let ask = |name: &str, a: Value| needs_confirm(ConfirmLevel::default(), Need::Exec, name, &a) || needs_confirm(ConfirmLevel::Risky, Need::Exec, name, &a);
+        assert!(ask("run_command", json!({"command": "rm -rf /srv"})));
+        assert!(ask("run_command", json!({"command": "bash", "stdin": "rm -rf /srv"})));
+        assert!(ask("app_send_input", json!({"typed_before": "rm -rf ", "text": "/srv"})));
+        assert!(ask("upload", json!({})));
+        assert!(!ask("run_command", json!({"command": "uptime"})));
+        assert!(touches_production("run_command", Need::Exec, &json!({"command": "uptime"})));
+        assert!(!touches_production("read_file", Need::Read, &json!({})));
+        assert!(!touches_production("app_open_terminal", Need::App, &json!({})));
+        assert_eq!(model::AgentSettings::default().confirm, ConfirmLevel::Risky);
     }
 }

@@ -73,10 +73,8 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
     let mut note: Option<(String, bool)> = None;
     let mut show = None;
     let mut stop = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.label(RichText::new("Agent chat").strong().size(20.0).color(pal::TEXT()));
-        ui.label(RichText::new("Run Claude Code or Codex in a tab right here. It gets Burrow's tools, so it can work on your servers while you watch every step.").color(pal::MUTED()));
-        ui.add_space(10.0);
+    crate::pages::head(app, ui, "Run Claude Code or Codex in a tab right here. It gets Burrow's tools, so it can work on your servers while you watch every step.", |_, _| {});
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -91,8 +89,10 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
             let chat = &mut app.vault.settings.agent_chat;
             let mut changed = false;
             ui.horizontal(|ui| {
+                let gaps = ui.spacing().item_spacing.x * (KINDS.len() - 1) as f32;
+                let width = ((ui.available_width() - gaps) / KINDS.len() as f32).min(190.0);
                 for kind in KINDS {
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(190.0, 58.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
                     let selected = chat.kind == kind;
                     ui.painter().rect_filled(rect, 8.0, if selected { pal::CARD_HOVER() } else if resp.hovered() { pal::CARD() } else { pal::PANEL2() });
                     if selected {
@@ -168,7 +168,9 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                     model::ConfirmLevel::Risky => "Burrow asks you before risky agent actions",
                     model::ConfirmLevel::Changes => "Burrow asks you before every change",
                 };
-                ui.label(RichText::new(asks).size(12.0).color(pal::MUTED()));
+                let off = app.vault.settings.agent.confirm == model::ConfirmLevel::Off;
+                let asks = if off { format!("{}  {asks}", egui_phosphor::regular::WARNING) } else { asks.to_string() };
+                ui.label(RichText::new(asks).size(12.5).color(if off { pal::DANGER() } else { pal::MUTED() }));
                 if ui.link(RichText::new("Change permissions").size(12.0)).clicked() {
                     app.page = Page::Agents;
                 }
@@ -176,7 +178,7 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
             ui.label(RichText::new("Burrow's tools are added to this session automatically. Drop files on the agent's tab to paste their paths.").size(12.0).color(pal::MUTED()));
         });
         ui.add_space(10.0);
-        let running: Vec<Arc<TermSession>> = app.shared.sessions.lock().unwrap().iter().filter(|s| s.local.is_some()).cloned().collect();
+        let running: Vec<Arc<TermSession>> = app.shared.sessions.lock().iter().filter(|s| s.local.is_some()).cloned().collect();
         if !running.is_empty() {
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -274,9 +276,9 @@ fn start_side_agent(app: &mut App, s: &Arc<TermSession>) {
     };
     let chat = &app.vault.settings.agent_chat;
     let kind = if chat.kind == AgentKind::Custom && chat.custom_command.trim().is_empty() { AgentKind::ClaudeCode } else { chat.kind };
-    let a = app.shared.open_local(LocalSpec { kind, cwd: dir, prompt: String::new(), custom: chat.custom_command.clone() });
+    let a = app.shared.open_local(LocalSpec { kind, cwd: dir, prompt: String::new(), custom: chat.custom_command.clone() }, None);
     app.side_agents.insert(s.id, a.id);
-    app.side_views.insert(a.id, TermView { focus_next: true, ..Default::default() });
+    app.side_views.insert(a.id, TermView::focused());
 }
 
 pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
@@ -291,13 +293,13 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         ui.add_space(8.0);
         match &host {
             None => {
-                ui.label(RichText::new("Save this server as a host first; agents only work on saved hosts.").size(12.0).color(pal::WARN()));
+                ui.label(RichText::new("Save this server first; agents only work on saved servers.").size(12.0).color(pal::WARN()));
             }
             Some(h) if !h.agent_access => {
-                ui.label(RichText::new("Agents are blocked on this host. Allow them on the AI Agents page.").size(12.0).color(pal::WARN()));
+                ui.label(RichText::new("Agents are blocked on this server. Allow them under Agents > Access.").size(12.0).color(pal::WARN()));
             }
             Some(h) if h.agent_read_only => {
-                ui.label(RichText::new("This host is read only for agents: it can look, but not run commands.").size(12.0).color(pal::WARN()));
+                ui.label(RichText::new("This server is read only for agents: they can look, but not run commands.").size(12.0).color(pal::WARN()));
             }
             _ => {}
         }

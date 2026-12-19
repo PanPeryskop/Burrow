@@ -1,7 +1,8 @@
 use crate::model::{AgentKind, AiSettings, Host, Vault};
 use anyhow::{anyhow, bail, Result};
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const KINDS: [AgentKind; 2] = [AgentKind::ClaudeCode, AgentKind::Codex];
@@ -48,12 +49,35 @@ pub struct AiState {
 
 impl AiState {
     pub fn busy(&self) -> bool {
-        let j = self.job.lock().unwrap();
+        let j = self.job.lock();
         j.started.is_some() && j.result.is_none()
     }
 }
 
-const SECRET_KEYS: &[&str] = &["password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "api-key", "access_key", "private_key", "client_secret", "authorization", "bearer", "credential"];
+const SECRET_RULES: &[&str] = &[
+    r#"(?i)((?:[a-z0-9_.\-]*(?:password|passwd|passphrase|passwort|haslo|pwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|encryption[_-]?key|auth[_-]?key)[a-z0-9_\-]*|[a-z0-9_]*(?:_pass|_pw|requirepass|masterauth))["']?\s*(?:=>|[:=])\s*)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s"',;&|]+)"#,
+    r#"(?i)(\bauthorization["']?\s*[:=]?\s*["']?(?:(?:bearer|basic|token|digest)\s+)?)([^\s"']+)"#,
+    r#"(?i)(\bbearer\s+)([a-z0-9._~+/=\-]{6,})"#,
+    r#"([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s/:@"']*:)([^\s@/"']+)(@)"#,
+    r#"(?i)(\s--?(?:password|passwd|pass|passphrase|secret|token|api-?key|auth|access-token|secret-key|requirepass)[=\s]\s*)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s"';&|]+)"#,
+    r#"(\bsshpass\s+-p\s*)("[^"]*"|'[^']*'|\S+)"#,
+    r#"(\b(?:mysql|mysqldump|mysqladmin|mysqlimport|mariadb|mariadb-dump|mariadb-admin)\b[^|;&]*?\s-p)("[^"]*"|'[^']*'|[^\s"'][^\s]*)"#,
+    r#"(\bredis-cli\b[^|;&]*?\s-a\s*)("[^"]*"|'[^']*'|\S+)"#,
+    r#"(\b(?:curl|http|https|wget)\b[^|;&]*?\s(?:-u|--user|-a|--auth|--proxy-user)[=\s]\s*["']?[^\s:"']+:)([^\s"']+)"#,
+    r#"(\bhtpasswd\s+(?:-\S+\s+)*-\w*b\w*\s+(?:-\S+\s+)*(?:\S+\s+)?\S+\s+)("[^"]*"|'[^']*'|\S+)"#,
+    r#"(\b(?:echo|printf)\s+(?:-\w+\s+)*)("[^"]*"|'[^']*'|[^\s|]+)(\s*\|\s*(?:sudo\s+)?(?:chpasswd|passwd|sudo\s+-S|docker\s+login|podman\s+login|gh\s+auth|cryptsetup))"#,
+    r#"(?i)(\bidentified\s+(?:with\s+\S+\s+)?by\s+)("[^"]*"|'[^']*')"#,
+    r#"(?i)(\b(?:with\s+)?password\s+)("[^"]+"|'[^']+')"#,
+    r#"(\b(?:docker|podman)\s+login\b[^|;&]*?\s-p\s*)("[^"]*"|'[^']*'|\S+)"#,
+    r#"(\bpass:)([^\s"']+)"#,
+    r#"(?i)([?&](?:key|sig|signature|code|auth|sv|token)=)([^\s&"']+)"#,
+];
+
+fn secret_rules() -> &'static [regex_lite::Regex] {
+    static RULES: std::sync::OnceLock<Vec<regex_lite::Regex>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| SECRET_RULES.iter().filter_map(|r| regex_lite::Regex::new(r).ok()).collect())
+}
+
 const SECRET_PREFIXES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-", "sk_live_", "sk_test_", "rk_live_", "xoxb-", "xoxp-", "xoxa-", "AKIA", "ASIA", "AIza", "eyJ"];
 
 fn looks_secret_word(w: &str) -> bool {
@@ -62,57 +86,27 @@ fn looks_secret_word(w: &str) -> bool {
 }
 
 fn redact_line(line: &str) -> String {
-    let low = line.to_ascii_lowercase();
+    let mut text = line.to_string();
+    for rule in secret_rules() {
+        text = rule
+            .replace_all(&text, |c: &regex_lite::Captures| {
+                let after = c.get(3).map_or("", |m| m.as_str());
+                format!("{}[hidden]{after}", &c[1])
+            })
+            .into_owned();
+    }
     let mut out = String::new();
-    let mut cut = None;
-    for k in SECRET_KEYS {
-        if let Some(p) = low.find(k) {
-            let after = &line[p + k.len()..];
-            let sep = after.char_indices().find(|(_, c)| !c.is_whitespace() && *c != '"' && *c != '\'');
-            if let Some((i, c)) = sep {
-                if c == '=' || c == ':' {
-                    let start = p + k.len() + i + 1;
-                    cut = Some(cut.map_or(start, |x: usize| x.min(start)));
-                } else if (*k == "bearer" || *k == "authorization") && c.is_ascii_alphanumeric() {
-                    let start = p + k.len() + i;
-                    cut = Some(cut.map_or(start, |x: usize| x.min(start)));
-                }
-            }
+    let mut piece = String::new();
+    for ch in text.chars() {
+        if ch.is_whitespace() || matches!(ch, '/' | '@' | ':' | '=' | '?' | '&' | ',' | ';' | '"' | '\'' | '(' | ')') {
+            out.push_str(if looks_secret_word(&piece) { "[hidden]" } else { &piece });
+            piece.clear();
+            out.push(ch);
+        } else {
+            piece.push(ch);
         }
     }
-    let line = match cut {
-        Some(start) if !line[start..].trim().is_empty() => {
-            let rest = &line[start..];
-            let lead = rest.len() - rest.trim_start().len();
-            let word_end = |from: usize| rest[from..].find(|c: char| c.is_whitespace()).map(|e| from + e).unwrap_or(rest.len());
-            let mut value_end = word_end(lead);
-            let scheme = rest[lead..value_end].to_ascii_lowercase();
-            if matches!(scheme.as_str(), "bearer" | "basic" | "token" | "digest") {
-                let next = rest[value_end..].len() - rest[value_end..].trim_start().len() + value_end;
-                if next < rest.len() {
-                    value_end = word_end(next);
-                }
-            }
-            format!("{}{}[hidden]{}", &line[..start], &rest[..lead], &rest[value_end..])
-        }
-        _ => line.to_string(),
-    };
-    for (i, w) in line.split(' ').enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        let mut piece = String::new();
-        for ch in w.chars() {
-            if matches!(ch, '/' | '@' | ':' | '=' | '?' | '&' | ',' | ';') {
-                out.push_str(if looks_secret_word(&piece) { "[hidden]" } else { &piece });
-                piece.clear();
-                out.push(ch);
-            } else {
-                piece.push(ch);
-            }
-        }
-        out.push_str(if looks_secret_word(&piece) { "[hidden]" } else { &piece });
-    }
+    out.push_str(if looks_secret_word(&piece) { "[hidden]" } else { &piece });
     out
 }
 
@@ -304,19 +298,19 @@ pub struct Request {
 pub fn start(state: &AiState, rt: &tokio::runtime::Handle, ctx: &egui::Context, req: Request) {
     let Request { settings, host, vault, screen, ask } = req;
     {
-        let mut j = state.job.lock().unwrap();
+        let mut j = state.job.lock();
         *j = Job { ask: Some(ask.clone()), started: Some(Instant::now()), result: None };
     }
     let (job, os_cache, rt, ctx) = (state.job.clone(), state.os.clone(), rt.clone(), ctx.clone());
     std::thread::spawn(move || {
         let os = {
-            let known = os_cache.lock().unwrap().get(&host.id).cloned();
+            let known = os_cache.lock().get(&host.id).cloned();
             match known {
                 Some(o) => o,
                 None => {
                     let o = detect_os(&rt, &host, &vault);
                     if !o.is_empty() {
-                        os_cache.lock().unwrap().insert(host.id.clone(), o.clone());
+                        os_cache.lock().insert(host.id.clone(), o.clone());
                     }
                     o
                 }
@@ -324,7 +318,7 @@ pub fn start(state: &AiState, rt: &tokio::runtime::Handle, ctx: &egui::Context, 
         };
         let p = prompt(&ask, &host.display_name(), &os, &screen);
         let res = run(&settings, &p).map(|r| parse(&r)).map_err(|e| e.to_string());
-        let mut j = job.lock().unwrap();
+        let mut j = job.lock();
         if j.ask.as_ref() == Some(&ask) {
             j.result = Some(res);
         }
@@ -348,6 +342,7 @@ pub fn panel(app: &mut crate::app::App, ui: &mut egui::Ui, s: &Arc<crate::ssh::T
         if ui.button("Open settings").clicked() {
             app.active = 0;
             app.page = crate::app::Page::Settings;
+            app.pages.settings_tab = 3;
         }
         return;
     }
@@ -392,7 +387,7 @@ pub fn panel(app: &mut crate::app::App, ui: &mut egui::Ui, s: &Arc<crate::ssh::T
     ui.label(RichText::new("Enter to send · Shift+Enter for a new line").size(11.0).color(pal::MUTED()));
     ui.add_space(10.0);
     let (title, started, result) = {
-        let j = app.ai.job.lock().unwrap();
+        let j = app.ai.job.lock();
         (j.ask.as_ref().map(|a| a.title()), j.started, j.result.clone())
     };
     let mut insert: Option<String> = None;
@@ -474,6 +469,38 @@ mod tests {
         assert_eq!(r, "a\n[private key hidden]\nb");
         assert_eq!(redact("ls -la /var/www"), "ls -la /var/www");
         assert_eq!(redact("password reset done"), "password reset done");
+    }
+
+    #[test]
+    fn hides_every_kind_of_secret() {
+        assert_eq!(secret_rules().len(), SECRET_RULES.len());
+        for line in [
+            "DB_PASS=hunter2 node app.js",
+            "mysql -u root -phunter2 shop",
+            "mysqldump --password=hunter2 shop",
+            "psql postgres://app:hunter2@db.local/shop",
+            "curl -u admin:hunter2 https://x.example",
+            "myapp --password hunter2",
+            "sshpass -p hunter2 ssh root@web",
+            "sshpass -p 'hunter2' ssh root@web",
+            "API_TOKEN=first SECRET_KEY=hunter2",
+            "redis-cli -h db -a hunter2 ping",
+            "export PASSWORD=\"my hunter2 phrase\"",
+            "echo 'bob:hunter2' | sudo chpasswd",
+            "echo hunter2 | sudo -S id",
+            "htpasswd -cb /etc/x bob hunter2",
+            "CREATE USER 'bob' IDENTIFIED BY 'hunter2'",
+            "ALTER USER app WITH PASSWORD 'hunter2'",
+            "docker login -u bob -p hunter2 ghcr.io",
+            "requirepass: hunter2",
+            "{\"client_secret\": \"hunter2\"}",
+        ] {
+            let r = redact(line);
+            assert!(!r.contains("hunter2"), "{line} -> {r}");
+        }
+        for line in ["ls -la /var/www", "ssh -p 2222 root@web", "mkdir -p /srv/app", "docker run -p 80:80 nginx", "curl https://example.com:8443/a", "tar -xzf a.tar.gz && echo done", "mysql -u root -p shop"] {
+            assert_eq!(redact(line), line);
+        }
     }
 
     #[test]

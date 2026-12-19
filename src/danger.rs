@@ -1,4 +1,34 @@
-const WRAPPERS: &[&str] = &["sudo", "doas", "env", "nohup", "time", "nice", "ionice", "command", "exec", "builtin", "timeout", "stdbuf", "xargs", "watch"];
+const WRAPPERS: &[(&str, &str)] = &[
+    ("sudo", "ugpCcDRrtTU"),
+    ("doas", "uC"),
+    ("env", "uCS"),
+    ("nohup", ""),
+    ("time", "fo"),
+    ("nice", "n"),
+    ("ionice", "cnpt"),
+    ("command", ""),
+    ("exec", "a"),
+    ("builtin", ""),
+    ("timeout", "sk"),
+    ("stdbuf", "ioe"),
+    ("xargs", "nPIdLsaE"),
+    ("watch", "n"),
+    ("setsid", ""),
+    ("busybox", ""),
+    ("chroot", ""),
+    ("if", ""),
+    ("then", ""),
+    ("else", ""),
+    ("elif", ""),
+    ("while", ""),
+    ("until", ""),
+    ("do", ""),
+    ("!", ""),
+    ("{", ""),
+];
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
+const KEY_FILES: &[&str] = &["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers", "/etc/fstab", "/etc/ssh/sshd_config", "/etc/crontab", "/etc/hosts", "/etc/resolv.conf"];
+const MAX_DEPTH: usize = 6;
 
 fn split_segments(line: &str) -> Vec<String> {
     let mut out = vec![];
@@ -59,16 +89,20 @@ fn words(segment: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if WRAPPERS.contains(&base.as_str()) {
+        if let Some((_, with_value)) = WRAPPERS.iter().find(|(n, _)| *n == base) {
             i += 1;
-            while i < w.len() && (w[i].starts_with('-') || (base == "timeout" && w[i].chars().next().is_some_and(|c| c.is_ascii_digit()))) {
+            while i < w.len() && w[i].starts_with('-') && w[i].len() > 1 {
+                let takes_next = !w[i].starts_with("--") && w[i].chars().last().is_some_and(|c| with_value.contains(c)) || matches!(w[i].as_str(), "--user" | "--group" | "--chdir" | "--signal" | "--adjustment" | "--unset");
+                i += if takes_next { 2 } else { 1 };
+            }
+            if (base == "timeout" && w.get(i).is_some_and(|x| x.starts_with(|c: char| c.is_ascii_digit()))) || base == "chroot" {
                 i += 1;
             }
             continue;
         }
         break;
     }
-    let mut rest: Vec<String> = w.into_iter().skip(i).collect();
+    let mut rest: Vec<String> = w.into_iter().skip(i).map(|x| x.trim_start_matches('\\').to_string()).collect();
     if let Some(first) = rest.first_mut() {
         *first = first.rsplit('/').next().unwrap_or(first).to_string();
     }
@@ -89,6 +123,72 @@ fn wide_target(args: &[String]) -> bool {
         matches!(t, "" | "/" | "~" | "*" | "." | ".." | "/*" | "~/*" | "$HOME" | "${HOME}")
             || matches!(t, "/etc" | "/usr" | "/var" | "/home" | "/root" | "/boot" | "/bin" | "/sbin" | "/lib" | "/opt" | "/srv")
     })
+}
+
+fn without_options(args: &[String], with_value: &[&str]) -> Vec<String> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].starts_with('-') && args[i].len() > 1 {
+            i += if with_value.contains(&args[i].as_str()) { 2 } else { 1 };
+        } else {
+            out.push(args[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+fn after_options(args: &[String], with_value: &[&str]) -> usize {
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') && args[i].len() > 1 {
+        i += if with_value.contains(&args[i].as_str()) { 2 } else { 1 };
+    }
+    i
+}
+
+fn hidden_commands(cmd: &str, args: &[String]) -> Vec<String> {
+    const SSH_VALUES: &[&str] = &["-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"];
+    const DOCKER_VALUES: &[&str] = &["-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--detach-keys"];
+    let joined = |from: usize| args.get(from..).unwrap_or(&[]).iter().map(|a| shell_words::quote(a).into_owned()).collect::<Vec<_>>().join(" ");
+    let mut out = vec![];
+    if SHELLS.contains(&cmd) || cmd == "su" || cmd == "runuser" {
+        for (i, a) in args.iter().enumerate() {
+            let short = a.starts_with('-') && !a.starts_with("--") && a.ends_with('c');
+            if short || a == "--command" {
+                out.extend(args.get(i + 1).cloned());
+            } else if let Some(c) = a.strip_prefix("--command=") {
+                out.push(c.to_string());
+            }
+        }
+    }
+    match cmd {
+        "eval" => out.push(args.join(" ")),
+        "ssh" => {
+            let host = after_options(args, SSH_VALUES);
+            let start = host + 1 + after_options(args.get(host + 1..).unwrap_or(&[]), SSH_VALUES);
+            out.push(args.get(start..).unwrap_or(&[]).join(" "));
+        }
+        "docker" | "podman" | "kubectl" => {
+            if let Some(p) = args.iter().position(|a| a == "exec") {
+                let rest = &args[p + 1..];
+                match rest.iter().position(|a| a == "--") {
+                    Some(d) => out.push(joined(p + 2 + d)),
+                    None => out.push(joined(p + 1 + after_options(rest, DOCKER_VALUES) + 1)),
+                }
+            }
+        }
+        "find" => {
+            for (i, a) in args.iter().enumerate() {
+                if matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    out.push(joined(i + 1));
+                }
+            }
+        }
+        _ => {}
+    }
+    out.retain(|c| !c.trim().is_empty());
+    out
 }
 
 fn check_words(w: &[String], out: &mut Vec<&'static str>) {
@@ -160,20 +260,22 @@ fn check_words(w: &[String], out: &mut Vec<&'static str>) {
         "kill" if args.iter().any(|a| a == "1" || a == "-1") => add("Stops every process or the system itself"),
         "killall" | "pkill" => add("Stops every process with that name"),
         "docker" | "podman" => {
-            let rest: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).map(|a| a.to_lowercase()).collect();
+            let values = ["-f", "--file", "-p", "--project-name", "--project-directory", "--env-file", "--profile", "-H", "--host", "--context", "--filter"];
+            let values = if args.iter().any(|a| a == "compose") { &values[..] } else { &values[7..] };
+            let rest: Vec<String> = without_options(args, values).iter().map(|a| a.to_lowercase()).collect();
             let joined = rest.join(" ");
-            if joined.contains("system prune") || joined.contains("volume prune") || joined.contains("volume rm") || joined.starts_with("rm") && (flags.contains('f') || flags.contains('v')) || joined.contains("image prune") && flags.contains('a') {
+            if joined.contains("system prune") || joined.contains("volume prune") || joined.contains("volume rm") || joined.contains("volume remove") || (joined.starts_with("rm") || joined.starts_with("container rm")) && (flags.contains('f') || flags.contains('v')) || joined.contains("image prune") && flags.contains('a') {
                 add("Deletes Docker containers, images or data volumes");
             }
             if joined.starts_with("compose down") && (flags.contains('v') || has_long(args, &["--volumes"])) {
                 add("Deletes Docker containers, images or data volumes");
             }
         }
-        "docker-compose" if sub == "down" && (flags.contains('v') || has_long(args, &["--volumes"])) => add("Deletes Docker containers, images or data volumes"),
+        "docker-compose" if args.iter().any(|a| a == "down") && (flags.contains('v') || has_long(args, &["--volumes"])) => add("Deletes Docker containers, images or data volumes"),
         "kubectl" if matches!(sub.as_str(), "delete" | "drain") => add("Deletes or empties Kubernetes resources"),
         "helm" if matches!(sub.as_str(), "uninstall" | "delete") => add("Deletes Kubernetes resources"),
         "terraform" | "tofu" if sub == "destroy" => add("Destroys infrastructure"),
-        "git" => match sub.as_str() {
+        "git" => match without_options(args, &["-C", "-c", "--git-dir", "--work-tree"]).first().map(|s| s.as_str()).unwrap_or("") {
             "push" if flags.contains('f') || has_long(args, &["--force", "--mirror"]) || args.iter().any(|a| a.starts_with('+')) => add("Overwrites history on the remote"),
             "reset" if has_long(args, &["--hard"]) => add("Throws away uncommitted changes"),
             "clean" if flags.contains('f') => add("Deletes files git doesn't track"),
@@ -184,6 +286,11 @@ fn check_words(w: &[String], out: &mut Vec<&'static str>) {
         "mysqladmin" if sub == "drop" => add("Deletes a database"),
         "redis-cli" if args.iter().any(|a| a.eq_ignore_ascii_case("flushall") || a.eq_ignore_ascii_case("flushdb")) => add("Deletes everything in Redis"),
         "mv" if wide_target(&args[..args.len().saturating_sub(1)]) || args.last().is_some_and(|a| a == "/dev/null") => add("Moves a whole system folder or throws files away"),
+        "truncate" if args.iter().any(|a| a == "-s0" || a == "--size=0" || a == "0") => add("Empties files"),
+        "tee" if !flags.contains('a') && args.iter().any(|a| KEY_FILES.contains(&a.as_str())) => add("Overwrites an important system file"),
+        "cp" | "mv" | "ln" | "install" if args.last().is_some_and(|a| KEY_FILES.contains(&a.as_str())) => add("Overwrites an important system file"),
+        "pm2" if matches!(sub.as_str(), "delete" | "del" | "kill") => add("Stops and removes running apps"),
+        "lvresize" | "lvreduce" if flags.contains('L') || flags.contains('r') => add("Changes disk volumes"),
         "history" if flags.contains('c') => add("Clears the command history"),
         _ => {}
     }
@@ -203,6 +310,13 @@ fn check_text(line: &str, out: &mut Vec<&'static str>) {
     for dev in ["/dev/sd", "/dev/nvme", "/dev/vd", "/dev/xvd", "/dev/hd", "/dev/mmcblk"] {
         if squashed.contains(&format!(">{dev}")) || squashed.contains(&format!("> {dev}")) {
             add("Writes straight onto a disk");
+        }
+    }
+    for part in squashed.split('>').skip(1) {
+        let target = part.trim_start_matches(['|', '&']).trim_start();
+        let file = target.split([' ', ';', '&', '|', ')']).next().unwrap_or("").trim_matches(['"', '\'']);
+        if KEY_FILES.contains(&file) && !squashed.contains(&format!(">> {file}")) && !squashed.contains(&format!(">>{file}")) {
+            add("Overwrites an important system file");
         }
     }
     for kw in ["drop database", "drop schema", "drop table", "drop user", "truncate table"] {
@@ -243,13 +357,56 @@ fn check_text(line: &str, out: &mut Vec<&'static str>) {
     }
 }
 
-pub fn check(line: &str) -> Vec<&'static str> {
+fn empties_file(segment: &str) -> bool {
+    let t = segment.trim();
+    let t = t.strip_prefix(':').or_else(|| t.strip_prefix("true ")).or_else(|| t.strip_prefix("cat /dev/null")).unwrap_or(t).trim_start();
+    t.strip_prefix('>').is_some_and(|f| !f.starts_with('>') && !f.trim().is_empty() && !f.trim().starts_with("/dev/"))
+}
+
+fn inside_quotes(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
     let mut out = vec![];
+    let (mut single, mut double) = (false, false);
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if !single => i += 1,
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '$' if double && chars.get(i + 1) == Some(&'(') => out.push(chars[i + 2..].iter().collect()),
+            '`' if double => out.push(chars[i + 1..].iter().collect()),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn check_into(line: &str, depth: usize, out: &mut Vec<&'static str>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
     for seg in split_segments(line) {
         let w = words(seg.trim());
-        check_words(&w, &mut out);
+        check_words(&w, out);
+        if empties_file(&seg) && !out.contains(&"Empties files") {
+            out.push("Empties files");
+        }
+        if let Some(cmd) = w.first() {
+            for inner in hidden_commands(cmd, &w[1..]) {
+                check_into(&inner, depth + 1, out);
+            }
+        }
     }
-    check_text(line, &mut out);
+    for inner in inside_quotes(line).into_iter().take(4) {
+        check_into(inner.split([')', '`']).next().unwrap_or(""), depth + 1, out);
+    }
+    check_text(line, out);
+}
+
+pub fn check(line: &str) -> Vec<&'static str> {
+    let mut out = vec![];
+    check_into(line, 0, &mut out);
     out
 }
 
@@ -317,6 +474,31 @@ mod tests {
             "timeout 10 rm -rf data",
             "ls; rm -rf logs",
             "echo $(rm -rf x)",
+            "sudo -u postgres dropdb shop",
+            "nice -n 10 rm -rf /srv/data",
+            "bash -c 'rm -rf /srv/data'",
+            "sudo sh -c \"rm -rf /srv/data\"",
+            "bash -lc 'cd /srv && rm -rf data'",
+            "su - postgres -c 'dropdb shop'",
+            "eval rm -rf /srv",
+            "ssh web-2 rm -rf /srv/data",
+            "ssh -p 2222 root@web 'systemctl stop nginx'",
+            "docker compose -f prod.yml down -v",
+            "docker exec -it web sh -c 'rm -rf /data'",
+            "docker container rm -f web",
+            "kubectl exec web -- rm -rf /data",
+            "truncate -s 0 /var/log/app.log",
+            "> /srv/app/config.json",
+            ": > important.txt",
+            "echo x > /etc/passwd",
+            "echo x | sudo tee /etc/sudoers",
+            "git -C /srv/app reset --hard",
+            "xargs -n 1 rm -rf",
+            "if true; then rm -rf build; fi",
+            "echo \"$(rm -rf x)\"",
+            "\\rm -rf x",
+            "find . -name x -exec sh -c 'rm -rf {}' +",
+            "pm2 delete all",
         ] {
             assert!(risky(s), "should warn: {s}");
         }
@@ -344,6 +526,18 @@ mod tests {
             "curl https://example.com -o page.html",
             "tail -f /var/log/syslog",
             "cat notes.txt | grep truncate",
+            "sudo -u deploy git pull",
+            "bash -c 'ls -la'",
+            "ssh web-2 uptime",
+            "docker exec -it web sh",
+            "docker compose -f prod.yml up -d",
+            "echo hello > notes.txt",
+            "echo '127.0.0.1 x' >> /etc/hosts",
+            "echo x | sudo tee -a /etc/hosts",
+            "cat /etc/passwd > users.txt",
+            "git -C /srv/app pull",
+            "ls 2>/dev/null",
+            "cat file 2>&1",
         ] {
             assert!(!risky(s), "should not warn: {s} -> {:?}", check(s));
         }
