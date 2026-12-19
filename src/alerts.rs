@@ -1,6 +1,7 @@
 use crate::model::{AlertSettings, Host, Vault};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,19 +35,22 @@ pub fn parse_status(host: &Host, out: &str, a: &AlertSettings) -> Vec<Problem> {
     let id = &host.id;
     let mut v = vec![];
     for line in out.lines() {
-        let parts: Vec<&str> = line.splitn(3, '|').collect();
-        match parts.as_slice() {
-            ["disk", mount, pct] if a.disk => {
+        let (kind, rest) = line.split_once('|').unwrap_or((line, ""));
+        match kind {
+            "disk" if a.disk => {
+                let Some((mount, pct)) = rest.rsplit_once('|') else { continue };
                 if let Ok(p) = pct.trim().parse::<u32>() {
                     if p >= a.disk_percent {
                         v.push(Problem { key: format!("disk:{id}:{mount}"), text: format!("{name}: disk {mount} is {p}% full") });
                     }
                 }
             }
-            ["failed", unit] if a.services => {
+            "failed" if a.services => {
+                let unit = rest;
                 v.push(Problem { key: format!("failed:{id}:{unit}"), text: format!("{name}: {unit} failed") });
             }
-            ["docker", cname, status] if a.services => {
+            "docker" if a.services => {
+                let Some((cname, status)) = rest.split_once('|') else { continue };
                 let code = status.strip_prefix("Exited (").and_then(|r| r.split(')').next()).and_then(|c| c.parse::<i32>().ok());
                 if status.starts_with("Restarting") {
                     v.push(Problem { key: format!("docker:{id}:{cname}"), text: format!("{name}: container {cname} keeps restarting") });
@@ -54,8 +58,8 @@ pub fn parse_status(host: &Host, out: &str, a: &AlertSettings) -> Vec<Problem> {
                     v.push(Problem { key: format!("docker:{id}:{cname}"), text: format!("{name}: container {cname} stopped with an error") });
                 }
             }
-            ["pm2", json] if a.services => {
-                if let Ok(list) = crate::services::parse_pm2(json) {
+            "pm2" if a.services => {
+                if let Ok(list) = crate::services::parse_pm2(rest) {
                     for s in list.into_iter().filter(|s| s.failed) {
                         v.push(Problem { key: format!("pm2:{id}:{}", s.name), text: format!("{name}: pm2 app {} is {}", s.name, s.status) });
                     }
@@ -161,7 +165,8 @@ pub fn start(rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Watcher {
                 _ = tokio::time::sleep(Duration::from_secs(30)) => false,
                 _ = w2.kick.notified() => true,
             };
-            let Some(v) = w2.vault.lock().unwrap().clone() else { continue };
+            crate::job::drop_idle_links();
+            let Some(v) = w2.vault.lock().clone() else { continue };
             let a = v.settings.alerts.clone();
             if !a.enabled {
                 continue;
@@ -171,7 +176,7 @@ pub fn start(rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Watcher {
                 continue;
             }
             last = Some(Instant::now());
-            w2.status.lock().unwrap().checking = true;
+            w2.status.lock().checking = true;
             ctx.request_repaint();
             let certs = certs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(12 * 3600));
             let mut now = check_all(&v, certs).await;
@@ -200,7 +205,7 @@ pub fn start(rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Watcher {
                 let _ = std::fs::write(seen_path(), j);
             }
             {
-                let mut s = w2.status.lock().unwrap();
+                let mut s = w2.status.lock();
                 s.checking = false;
                 s.problems = now;
                 s.last = Some(chrono::Local::now().format("%H:%M").to_string());
@@ -249,36 +254,11 @@ $n = [Windows.UI.Notifications.ToastNotification]::new($x)
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn turns_status_into_problems() {
-        let host = Host { id: "h".into(), label: "web".into(), ..Default::default() };
-        let a = AlertSettings::default();
-        let out = "disk|/|93\ndisk|/data|40\nfailed|nginx.service\ndocker|db|Exited (1) 2 hours ago\ndocker|old|Exited (0) 3 days ago\ndocker|cache|Restarting (1) 5 seconds ago\npm2|[]\n";
-        let p = parse_status(&host, out, &a);
-        let texts: Vec<&str> = p.iter().map(|x| x.text.as_str()).collect();
-        assert_eq!(texts, ["web: disk / is 93% full", "web: nginx.service failed", "web: container db stopped with an error", "web: container cache keeps restarting"]);
-        let quiet = AlertSettings { disk: false, services: false, ..Default::default() };
-        assert!(parse_status(&host, out, &quiet).is_empty());
-    }
-
-    #[test]
-    fn tells_new_problems_and_recoveries() {
-        let p = |k: &str| Problem { key: k.into(), text: format!("{k} does not answer") };
-        let (fresh, back) = news(&[p("down:a"), p("disk:b:/")], &[p("disk:b:/"), p("failed:c:x")]);
-        assert_eq!(fresh, [p("failed:c:x")]);
-        assert_eq!(back, [p("down:a")]);
-    }
-}
-
 pub fn card(app: &mut crate::app::App, ui: &mut egui::Ui) {
     use crate::ui::{self as kit, pal};
     use egui::RichText;
     let (checking, last, problems) = {
-        let s = app.alerts.status.lock().unwrap();
+        let s = app.alerts.status.lock();
         (s.checking, s.last.clone(), s.problems.clone())
     };
     let mut changed = false;
@@ -364,7 +344,32 @@ pub fn card(app: &mut crate::app::App, ui: &mut egui::Ui) {
         app.save();
     }
     if check_now || (changed && app.vault.settings.alerts.enabled && last.is_none() && !checking) {
-        *app.alerts.vault.lock().unwrap() = Some(app.vault.clone());
+        *app.alerts.vault.lock() = Some(app.vault.clone());
         app.alerts.kick.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turns_status_into_problems() {
+        let host = Host { id: "h".into(), label: "web".into(), ..Default::default() };
+        let a = AlertSettings::default();
+        let out = "disk|/|93\ndisk|/data|40\nfailed|nginx.service\ndocker|db|Exited (1) 2 hours ago\ndocker|old|Exited (0) 3 days ago\ndocker|cache|Restarting (1) 5 seconds ago\npm2|[]\n";
+        let p = parse_status(&host, out, &a);
+        let texts: Vec<&str> = p.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(texts, ["web: disk / is 93% full", "web: nginx.service failed", "web: container db stopped with an error", "web: container cache keeps restarting"]);
+        let quiet = AlertSettings { disk: false, services: false, ..Default::default() };
+        assert!(parse_status(&host, out, &quiet).is_empty());
+    }
+
+    #[test]
+    fn tells_new_problems_and_recoveries() {
+        let p = |k: &str| Problem { key: k.into(), text: format!("{k} does not answer") };
+        let (fresh, back) = news(&[p("down:a"), p("disk:b:/")], &[p("disk:b:/"), p("failed:c:x")]);
+        assert_eq!(fresh, [p("failed:c:x")]);
+        assert_eq!(back, [p("down:a")]);
     }
 }

@@ -54,7 +54,7 @@ pub fn open(app: &mut App, host: &Host) {
 }
 
 fn running_port(app: &App, host_id: &str, dest: &str, port: u16) -> Option<u16> {
-    app.shared.forwards.lock().unwrap().iter().find(|f| f.forward.host_id == host_id && f.forward.dest_port == port && f.forward.dest_host == dest && f.running.load(Ordering::Relaxed)).map(|f| f.forward.bind_port)
+    app.shared.forwards.lock().iter().find(|f| f.forward.host_id == host_id && f.forward.dest_port == port && f.forward.dest_host == dest && f.running.load(Ordering::Relaxed)).map(|f| f.forward.bind_port)
 }
 
 fn tunnel(app: &mut App, host: &Host, f: &Found, dest: String) {
@@ -121,7 +121,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     });
                 });
                 let dest = if f.container.is_empty() { Some("127.0.0.1".to_string()) } else { None };
-                let local = app.shared.forwards.lock().unwrap().iter().find(|x| x.forward.host_id == v.host.id && x.forward.dest_port == port(f.kind) && x.running.load(Ordering::Relaxed) && (dest.as_deref().is_none_or(|d| d == x.forward.dest_host)) && x.forward.name.starts_with(&f.db)).map(|x| x.forward.bind_port);
+                let local = app.shared.forwards.lock().iter().find(|x| x.forward.host_id == v.host.id && x.forward.dest_port == port(f.kind) && x.running.load(Ordering::Relaxed) && (dest.as_deref().is_none_or(|d| d == x.forward.dest_host)) && x.forward.name.starts_with(&f.db)).map(|x| x.forward.bind_port);
                 if let Some(p) = local {
                     let u = url(f, p);
                     ui.horizontal(|ui| {
@@ -130,7 +130,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                             ui.ctx().copy_text(u.clone());
                         }
                     });
-                    ui.label(RichText::new("Use the database's own password. The tunnel stays open while Burrow runs; stop it under Port forwarding.").size(11.0).color(pal::MUTED()));
+                    ui.label(RichText::new("Use the database's own password. The tunnel stays open while Burrow runs; stop it under Servers > Tunnels.").size(11.0).color(pal::MUTED()));
                 }
             });
             ui.add_space(4.0);

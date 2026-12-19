@@ -3,7 +3,8 @@ use crate::ssh::{self, SshHandle};
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -383,17 +384,18 @@ pub struct Hub {
 
 impl Hub {
     async fn conn(conns: &Arc<Mutex<HashMap<String, Arc<SshHandle>>>>, host: &Host, vault: &Vault) -> Result<Arc<SshHandle>> {
-        if let Some(c) = conns.lock().unwrap().get(&host.id).filter(|c| !c.is_closed()).cloned() {
+        let key = ssh::login_key(host);
+        if let Some(c) = conns.lock().get(&key).filter(|c| !c.is_closed()).cloned() {
             return Ok(c);
         }
-        let c = Arc::new(ssh::connect(host, vault).await?.handle);
-        conns.lock().unwrap().insert(host.id.clone(), c.clone());
+        let c = crate::job::connect(host, vault).await?.handle;
+        conns.lock().insert(key, c.clone());
         Ok(c)
     }
 
     pub fn refresh(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context, host: Host, vault: Vault, kinds: Vec<Kind>) {
         {
-            let mut all = self.hosts.lock().unwrap();
+            let mut all = self.hosts.lock();
             let st = all.entry(host.id.clone()).or_default();
             if st.loading {
                 return;
@@ -407,7 +409,7 @@ impl Hub {
                 Ok::<Listing, anyhow::Error>(fetch(&c, &kinds).await)
             }
             .await;
-            let mut all = me.hosts.lock().unwrap();
+            let mut all = me.hosts.lock();
             let st = all.entry(host.id.clone()).or_default();
             st.loading = false;
             st.at = Some(Instant::now());
@@ -428,7 +430,7 @@ impl Hub {
                     st.error = None;
                 }
                 Err(e) => {
-                    me.conns.lock().unwrap().remove(&host.id);
+                    me.conns.lock().remove(&ssh::login_key(&host));
                     st.error = Some(e.to_string());
                 }
             }
@@ -438,7 +440,7 @@ impl Hub {
 
     pub fn load_logs(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context, host: Host, vault: Vault, kind: Kind, name: String) {
         {
-            let mut all = self.hosts.lock().unwrap();
+            let mut all = self.hosts.lock();
             let st = all.entry(host.id.clone()).or_default();
             st.logs_loading = true;
             if st.logs.as_ref().is_none_or(|l| l.0 != kind || l.1 != name) {
@@ -452,7 +454,7 @@ impl Hub {
                 logs(&c, kind, &name, 200).await
             }
             .await;
-            let mut all = me.hosts.lock().unwrap();
+            let mut all = me.hosts.lock();
             let st = all.entry(host.id.clone()).or_default();
             st.logs_loading = false;
             if st.logs.as_ref().is_some_and(|l| l.0 == kind && l.1 == name) {
@@ -465,7 +467,7 @@ impl Hub {
     pub fn act(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context, host: Host, vault: Vault, job: (Kind, String, &'static str)) {
         let (kind, name, what) = job;
         {
-            let mut all = self.hosts.lock().unwrap();
+            let mut all = self.hosts.lock();
             let st = all.entry(host.id.clone()).or_default();
             st.busy = Some(format!("{what} {name}"));
             st.message = None;
@@ -479,7 +481,7 @@ impl Hub {
             }
             .await;
             {
-                let mut all = me.hosts.lock().unwrap();
+                let mut all = me.hosts.lock();
                 let st = all.entry(host.id.clone()).or_default();
                 st.busy = None;
                 st.message = Some(match res {

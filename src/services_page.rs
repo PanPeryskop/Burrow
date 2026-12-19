@@ -218,8 +218,7 @@ fn logs_box(ui: &mut egui::Ui, text: &str, height: f32, fill: bool) {
 pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     let hosts: Vec<Host> = app.vault.hosts.clone();
     if hosts.is_empty() {
-        ui.label(RichText::new("Services").strong().size(20.0).color(pal::TEXT()));
-        ui.label(RichText::new("Add a host first, then see what pm2, Docker and systemd run on it.").color(pal::MUTED()));
+        crate::pages::head(app, ui, "Add a server first, then see what pm2, Docker and systemd run on it.", |_, _| {});
         return;
     }
     if !hosts.iter().any(|h| h.id == app.pages.services.host) {
@@ -227,7 +226,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     }
     let host = hosts.iter().find(|h| h.id == app.pages.services.host).cloned().unwrap_or_else(|| hosts[0].clone());
     let (listing, loading, error, at, logs, logs_loading, busy, message) = {
-        let all = app.pages.services.hub.hosts.lock().unwrap();
+        let all = app.pages.services.hub.hosts.lock();
         match all.get(&host.id) {
             Some(s) => (s.listing.clone(), s.loading, s.error.clone(), s.at, s.logs.clone(), s.logs_loading, s.busy.clone(), s.message.clone()),
             None => (None, false, None, None, None, false, None, None),
@@ -245,13 +244,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.ctx().request_repaint_after(Duration::from_secs(1));
 
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new("Services").strong().size(20.0).color(pal::TEXT()));
-            ui.label(RichText::new("What pm2, Docker and systemd run on a server. Nothing is installed on it: Burrow just asks over SSH.").color(pal::MUTED()));
-        });
-    });
-    ui.add_space(10.0);
+    crate::pages::head(app, ui, "What pm2, Docker and systemd run on a server. Nothing is installed on it: Burrow just asks over SSH.", |_, _| {});
     let mut pick = host.id.clone();
     let mut refresh = false;
     ui.horizontal(|ui| {
@@ -263,10 +256,12 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
         if ui.add_enabled(!loading, egui::Button::new(format!("{}  Refresh", icon::ARROW_CLOCKWISE))).clicked() {
             refresh = true;
         }
-        if loading {
-            ui.spinner();
-        } else {
-            ui.label(RichText::new(format!("Updated {}", ago(at))).size(12.0).color(pal::MUTED()));
+        if at.is_some() {
+            let text = if loading { "Updating...".to_string() } else { format!("Updated {}", ago(at)) };
+            ui.label(RichText::new(text).size(12.0).color(pal::MUTED()));
+        }
+        if host.production {
+            kit::prod_badge(ui);
         }
         if let Some(b) = &busy {
             ui.label(RichText::new(format!("{b}…")).size(12.5).color(pal::ACCENT()));
@@ -279,14 +274,14 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     if refresh {
-        app.pages.services.hub.hosts.lock().unwrap().entry(host.id.clone()).or_default().error = None;
+        app.pages.services.hub.hosts.lock().entry(host.id.clone()).or_default().error = None;
         request(app, &host, ALL.to_vec());
     }
     if let Some(e) = &error {
         ui.add_space(6.0);
         ui.label(RichText::new(format!("Could not reach {}: {e}", host.display_name())).color(pal::DANGER()));
         if ui.button("Try again").clicked() {
-            app.pages.services.hub.hosts.lock().unwrap().entry(host.id.clone()).or_default().error = None;
+            app.pages.services.hub.hosts.lock().entry(host.id.clone()).or_default().error = None;
         }
         return;
     }
@@ -388,7 +383,15 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let usage = kind != Kind::Systemd;
-                let fixed = if usage { [90.0, 64.0, 90.0, 74.0, 420.0] } else { [90.0, 0.0, 0.0, 0.0, 290.0] };
+                let narrow = ui.available_width() < 1000.0;
+                let mut fixed = if usage { [90.0, 64.0, 90.0, 74.0, 420.0] } else { [90.0, 0.0, 0.0, 0.0, 290.0] };
+                if narrow {
+                    fixed[4] = if usage { 270.0 } else { 140.0 };
+                    if ui.available_width() < 820.0 {
+                        fixed[3] = 0.0;
+                    }
+                }
+                let label = |ic: &str, text: &str| if narrow { ic.to_string() } else { format!("{ic}  {text}") };
                 let name_w = (ui.available_width() - fixed.iter().sum::<f32>() - 40.0).max(160.0);
                 let cell = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
                     ui.allocate_ui_with_layout(Vec2::new(w, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -438,27 +441,29 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                             cell(ui, fixed[2], &mut |ui| {
                                 ui.label(RichText::new(s.mem.filter(|m| *m > 0).map(human_bytes).unwrap_or_else(|| "-".into())).monospace().size(12.5));
                             });
-                            cell(ui, fixed[3], &mut |ui| {
-                                let many = s.restarts.is_some_and(|r| r > 10);
-                                let t = if kind == Kind::Pm2 { s.restarts.map(|r| r.to_string()).unwrap_or_else(|| "-".into()) } else if s.uptime.is_empty() { "-".into() } else { s.uptime.clone() };
-                                let label = ui.label(RichText::new(t).monospace().size(12.5).color(if many { pal::WARN() } else { pal::TEXT() }));
-                                if many {
-                                    label.on_hover_text("Restarted many times: it may be crashing. Check its logs.");
-                                }
-                            });
+                            if fixed[3] > 0.0 {
+                                cell(ui, fixed[3], &mut |ui| {
+                                    let many = s.restarts.is_some_and(|r| r > 10);
+                                    let t = if kind == Kind::Pm2 { s.restarts.map(|r| r.to_string()).unwrap_or_else(|| "-".into()) } else if s.uptime.is_empty() { "-".into() } else { s.uptime.clone() };
+                                    let label = ui.label(RichText::new(t).monospace().size(12.5).color(if many { pal::WARN() } else { pal::TEXT() }));
+                                    if many {
+                                        label.on_hover_text("Restarted many times: it may be crashing. Check its logs.");
+                                    }
+                                });
+                            }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if s.running {
-                                if ui.add_enabled(busy.is_none(), egui::Button::new(format!("{}  Stop", icon::STOP))).clicked() {
+                                if ui.add_enabled(busy.is_none(), egui::Button::new(label(icon::STOP, "Stop"))).on_hover_text("Stop").clicked() {
                                     act = Some((kind, s.name.clone(), "stop"));
                                 }
-                            } else if ui.add_enabled(busy.is_none(), egui::Button::new(format!("{}  Start", icon::PLAY))).clicked() {
+                            } else if ui.add_enabled(busy.is_none(), egui::Button::new(label(icon::PLAY, "Start"))).on_hover_text("Start").clicked() {
                                 act = Some((kind, s.name.clone(), "start"));
                             }
-                            if ui.add_enabled(busy.is_none(), egui::Button::new(format!("{}  Restart", icon::ARROW_CLOCKWISE))).clicked() {
+                            if ui.add_enabled(busy.is_none(), egui::Button::new(label(icon::ARROW_CLOCKWISE, "Restart"))).on_hover_text("Restart").clicked() {
                                 act = Some((kind, s.name.clone(), "restart"));
                             }
-                            if ui.button(format!("{}  Logs", icon::SCROLL)).clicked() {
+                            if ui.button(label(icon::SCROLL, "Logs")).on_hover_text("Logs").clicked() {
                                 show_logs = Some((kind, s.name.clone()));
                             }
                             if let Some(c) = forward_button(ui, &shared, &forwards, pending_id.as_deref(), &host, kind, s) {
@@ -471,7 +476,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     if close_logs {
-        app.pages.services.hub.hosts.lock().unwrap().entry(host.id.clone()).or_default().logs = None;
+        app.pages.services.hub.hosts.lock().entry(host.id.clone()).or_default().logs = None;
     }
     if let Some((k, n)) = show_logs {
         app.pages.services.logs_at = Some(Instant::now());
@@ -488,7 +493,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
 pub fn running_tab(app: &mut App, ui: &mut egui::Ui, s: &crate::ssh::TermSession) {
     let host = app.vault.host_by_id(&s.host.id).cloned().unwrap_or_else(|| s.host.clone());
     let (listing, loading, error, at, logs, busy, message) = {
-        let all = app.pages.services.hub.hosts.lock().unwrap();
+        let all = app.pages.services.hub.hosts.lock();
         match all.get(&host.id) {
             Some(st) => (st.listing.clone(), st.loading, st.error.clone(), st.at, st.logs.clone(), st.busy.clone(), st.message.clone()),
             None => (None, false, None, None, None, None, None),
@@ -525,7 +530,7 @@ pub fn running_tab(app: &mut App, ui: &mut egui::Ui, s: &crate::ssh::TermSession
     if let Some(e) = &error {
         ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
         if ui.button("Try again").clicked() {
-            app.pages.services.hub.hosts.lock().unwrap().entry(host.id.clone()).or_default().error = None;
+            app.pages.services.hub.hosts.lock().entry(host.id.clone()).or_default().error = None;
         }
         return;
     }
@@ -650,7 +655,7 @@ pub fn running_tab(app: &mut App, ui: &mut egui::Ui, s: &crate::ssh::TermSession
 }
 
 pub fn has_running(app: &App, host_id: &str) -> bool {
-    let all = app.pages.services.hub.hosts.lock().unwrap();
+    let all = app.pages.services.hub.hosts.lock();
     all.get(host_id).and_then(|s| s.listing.as_ref()).is_some_and(|l| [Kind::Pm2, Kind::Docker].iter().any(|k| matches!(l.get(*k), Some(Ok(v)) if !v.is_empty())))
 }
 

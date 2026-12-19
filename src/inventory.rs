@@ -217,6 +217,14 @@ pub fn save(host_id: &str, list: &[Snapshot]) -> Result<()> {
     Ok(())
 }
 
+pub fn rename(from: &str, to: &str) {
+    if let (Some(a), Some(b)) = (path(from), path(to)) {
+        if a.exists() && !b.exists() {
+            let _ = std::fs::rename(a, b);
+        }
+    }
+}
+
 pub fn forget(host_id: &str) {
     if let Some(p) = path(host_id) {
         let _ = std::fs::remove_file(p);

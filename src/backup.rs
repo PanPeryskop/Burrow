@@ -9,7 +9,8 @@ use egui_phosphor::regular as icon;
 use russh::ChannelMsg;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
@@ -30,11 +31,13 @@ pub struct Finished {
 #[derive(Default)]
 pub struct BackupState {
     pub running: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub stop: Arc<tokio::sync::watch::Sender<String>>,
     pub done: Arc<Mutex<Vec<Finished>>>,
     pub edit: Option<BackupJob>,
     pub found: Job<Vec<Found>>,
     pub restore: Option<(BackupJob, Vec<(PathBuf, u64, String)>, Option<PathBuf>)>,
     pub restoring: Job<String>,
+    pub no_safety_copy: bool,
     pub checked_at: Option<Instant>,
     pub delete: Option<String>,
 }
@@ -54,7 +57,13 @@ pub fn root(v: &Vault) -> PathBuf {
     if !d.is_empty() {
         return PathBuf::from(d);
     }
-    dirs::document_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir).join("Burrow backups")
+    let old = dirs::document_dir().map(|d| d.join("Burrow backups")).filter(|d| d.is_dir());
+    old.unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join("Burrow backups"))
+}
+
+fn cloud_folder(p: &Path) -> Option<&'static str> {
+    let t = p.to_string_lossy().to_lowercase();
+    [("onedrive", "OneDrive"), ("dropbox", "Dropbox"), ("google drive", "Google Drive"), ("googledrive", "Google Drive"), ("my drive", "Google Drive"), ("icloud", "iCloud"), ("clouddocs", "iCloud")].into_iter().find(|(k, _)| t.contains(k)).map(|(_, n)| n)
 }
 
 pub fn folder(v: &Vault, j: &BackupJob) -> PathBuf {
@@ -163,17 +172,50 @@ fn tail(err: &[u8]) -> String {
     lines[lines.len().saturating_sub(3)..].join("\n")
 }
 
-async fn dump_to(h: &SshHandle, cmd: &str, out: &Path, gzip: bool) -> Result<u64> {
+fn verify(path: &Path, kind: BackupKind) -> Result<()> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let bad = |e: std::io::Error| anyhow!("The copy is damaged and was not kept: {e}");
+    match kind {
+        BackupKind::Postgres => {
+            let mut magic = [0u8; 5];
+            file.read_exact(&mut magic).map_err(bad)?;
+            if &magic != b"PGDMP" {
+                bail!("The server sent something that is not a PostgreSQL copy");
+            }
+        }
+        BackupKind::Mysql => {
+            std::io::copy(&mut flate2::read::GzDecoder::new(file), &mut std::io::sink()).map_err(bad)?;
+        }
+        BackupKind::Folder => {
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+            for e in tar.entries().map_err(bad)? {
+                e.map_err(bad)?;
+            }
+            std::io::copy(&mut tar.into_inner(), &mut std::io::sink()).map_err(bad)?;
+        }
+    }
+    Ok(())
+}
+
+async fn dump_to(h: &SshHandle, cmd: &str, out: &Path, kind: BackupKind) -> Result<u64> {
     let mut ch = h.channel_open_session().await?;
     ch.exec(true, cmd).await?;
-    let file = std::fs::File::create(out).map_err(|e| anyhow!("Cannot write {}: {e}", out.display()))?;
+    let file = crate::secure::private_options().write(true).create(true).truncate(true).open(out).map_err(|e| anyhow!("Cannot write {}: {e}", out.display()))?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
     let writer = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut sink: Box<dyn Write + Send> = if gzip { Box::new(flate2::write::GzEncoder::new(file, flate2::Compression::default())) } else { Box::new(file) };
-        while let Some(chunk) = rx.blocking_recv() {
-            sink.write_all(&chunk)?;
+        let mut file = file;
+        if kind == BackupKind::Mysql {
+            let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            while let Some(chunk) = rx.blocking_recv() {
+                gz.write_all(&chunk)?;
+            }
+            file = gz.finish()?;
+        } else {
+            while let Some(chunk) = rx.blocking_recv() {
+                file.write_all(&chunk)?;
+            }
         }
-        sink.flush()?;
+        file.sync_all()?;
         Ok(())
     });
     let (mut n, mut err, mut code) = (0u64, Vec::new(), None);
@@ -207,12 +249,16 @@ async fn dump_to(h: &SshHandle, cmd: &str, out: &Path, gzip: bool) -> Result<u64
     if let Err(e) = r {
         return fail(e.to_string());
     }
-    if code != Some(0) {
+    if code != Some(0) && !(kind == BackupKind::Folder && code == Some(1)) {
         let t = tail(&err);
         return fail(if t.is_empty() { format!("The server stopped with exit code {}", code.map(|c| c.to_string()).unwrap_or("?".into())) } else { t });
     }
     if n == 0 {
         return fail("The server sent nothing".into());
+    }
+    let path = out.to_path_buf();
+    if let Err(e) = tokio::task::spawn_blocking(move || verify(&path, kind)).await? {
+        return fail(e.to_string());
     }
     Ok(n)
 }
@@ -286,33 +332,50 @@ pub fn files(dir: &Path) -> Vec<(PathBuf, u64, String)> {
 }
 
 pub fn prune(dir: &Path, keep: u32) {
-    for (p, _, _) in files(dir).into_iter().skip(keep.max(1) as usize) {
+    let (safety, normal): (Vec<_>, Vec<_>) = files(dir).into_iter().partition(|f| f.2.contains(SAFETY));
+    for (p, _, _) in normal.into_iter().skip(keep.max(1) as usize).chain(safety.into_iter().skip(3)) {
         let _ = std::fs::remove_file(p);
     }
 }
 
-pub async fn run(job: BackupJob, host: Host, vault: Vault) -> Result<String> {
-    let dir = folder(&vault, &job);
-    std::fs::create_dir_all(&dir).map_err(|e| anyhow!("Cannot create {}: {e}", dir.display()))?;
-    let cmd = dump_cmd(&job)?;
-    let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+const SAFETY: &str = "_before-restore";
+
+fn remove_unfinished(dir: &Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")) {
             let _ = std::fs::remove_file(e.path());
         }
     }
-    let part = dir.join(format!("{stamp}.{}.part", ext(job.kind)));
-    let fin = dir.join(format!("{stamp}.{}", ext(job.kind)));
-    let c = job::connect(&host, &vault).await?;
-    let n = dump_to(&c.handle, &cmd, &part, job.kind == BackupKind::Mysql).await?;
-    std::fs::rename(&part, &fin)?;
-    let size = std::fs::metadata(&fin).map(|m| m.len()).unwrap_or(n);
-    prune(&dir, job.keep);
-    Ok(format!("Saved {}", job::human(size)))
 }
 
-pub async fn restore(job: BackupJob, host: Host, vault: Vault, file: PathBuf) -> Result<String> {
+async fn copy_now(job: &BackupJob, host: &Host, vault: &Vault, mark: &str) -> Result<u64> {
+    let dir = folder(vault, job);
+    std::fs::create_dir_all(&dir).map_err(|e| anyhow!("Cannot create {}: {e}", dir.display()))?;
+    crate::secure::restrict_dir(&dir);
+    let cmd = dump_cmd(job)?;
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
+    remove_unfinished(&dir);
+    let fin = dir.join(format!("{stamp}{mark}.{}", ext(job.kind)));
+    let part = dir.join(format!("{stamp}{mark}.{}.part", ext(job.kind)));
+    let c = job::connect(host, vault).await?;
+    let n = dump_to(&c.handle, &cmd, &part, job.kind).await?;
+    std::fs::rename(&part, &fin)?;
+    prune(&dir, job.keep);
+    Ok(std::fs::metadata(&fin).map(|m| m.len()).unwrap_or(n))
+}
+
+pub async fn run(job: BackupJob, host: Host, vault: Vault) -> Result<String> {
+    let size = copy_now(&job, &host, &vault, "").await?;
+    Ok(format!("Saved and checked, {}", job::human(size)))
+}
+
+pub async fn restore(job: BackupJob, host: Host, vault: Vault, file: PathBuf, safety: bool) -> Result<String> {
     let cmd = restore_cmd(&job)?;
+    let (path, kind) = (file.clone(), job.kind);
+    tokio::task::spawn_blocking(move || verify(&path, kind)).await??;
+    if safety {
+        copy_now(&job, &host, &vault, SAFETY).await.map_err(|e| anyhow!("Nothing was restored, because the safety copy failed: {e}. Untick it to restore anyway."))?;
+    }
     let c = job::connect(&host, &vault).await?;
     feed_from(&c.handle, &cmd, &file, job.kind == BackupKind::Mysql).await?;
     Ok(format!("Restored {} from {}", job.target, file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()))
@@ -323,39 +386,52 @@ pub fn due(j: &BackupJob, now: chrono::NaiveDateTime) -> bool {
         return false;
     }
     match chrono::NaiveDateTime::parse_from_str(&j.last_at, "%Y-%m-%d %H:%M:%S") {
-        Ok(t) => (now - t).num_minutes() >= j.every_hours as i64 * 60 - 5,
+        Ok(t) => {
+            let passed = (now - t).num_minutes();
+            let wait = if j.last_ok { j.every_hours as i64 * 60 - 5 } else { 60 };
+            passed < 0 || passed >= wait
+        }
         Err(_) => true,
     }
 }
 
 pub fn start(app: &mut App, job: &BackupJob, scheduled: bool) {
     let st = &app.pages.backups;
-    if !st.running.lock().unwrap().insert(job.id.clone()) {
+    if !st.running.lock().insert(job.id.clone()) {
         return;
     }
     let Some(host) = app.vault.host_by_id(&job.host_id).cloned() else {
-        st.running.lock().unwrap().remove(&job.id);
+        st.running.lock().remove(&job.id);
         return;
     };
+    st.stop.send_replace(String::new());
+    let mut stopped = st.stop.subscribe();
     let (running, done, ctx, vault, job) = (st.running.clone(), st.done.clone(), app.shared.ctx.clone(), app.vault.clone(), job.clone());
     app.shared.rt.spawn(async move {
+        let dir = folder(&vault, &job);
         let work = run(job.clone(), host, vault);
         let work = async move { if scheduled { crate::ssh::quietly(work).await } else { work.await } };
-        let r = tokio::time::timeout(Duration::from_secs(6 * 3600), work).await.unwrap_or_else(|_| Err(anyhow!("Took longer than 6 hours")));
+        let r = tokio::select! {
+            r = tokio::time::timeout(Duration::from_secs(6 * 3600), work) => r.unwrap_or_else(|_| Err(anyhow!("Took longer than 6 hours"))),
+            _ = stopped.wait_for(|id| *id == job.id) => Err(anyhow!("Stopped by you")),
+        };
         let (ok, note) = match r {
             Ok(n) => (true, n),
-            Err(e) => (false, e.to_string()),
+            Err(e) => {
+                remove_unfinished(&dir);
+                (false, e.to_string())
+            }
         };
-        running.lock().unwrap().remove(&job.id);
-        done.lock().unwrap().push(Finished { id: job.id.clone(), ok, note, scheduled });
+        running.lock().remove(&job.id);
+        done.lock().push(Finished { id: job.id.clone(), ok, note, scheduled });
         ctx.request_repaint();
     });
 }
 
 pub fn tick(app: &mut App) {
-    let finished: Vec<Finished> = std::mem::take(&mut *app.pages.backups.done.lock().unwrap());
+    let finished: Vec<Finished> = std::mem::take(&mut *app.pages.backups.done.lock());
     for f in finished {
-        let name = app.vault.backups.iter().find(|j| j.id == f.id).map(|j| j.name.clone()).unwrap_or_default();
+        let (name, failed_before) = app.vault.backups.iter().find(|j| j.id == f.id).map(|j| (j.name.clone(), !j.last_ok && !j.last_at.is_empty())).unwrap_or_default();
         if let Some(j) = app.vault.backups.iter_mut().find(|j| j.id == f.id) {
             j.last_at = crate::model::now();
             j.last_ok = f.ok;
@@ -366,7 +442,7 @@ pub fn tick(app: &mut App) {
             if !f.scheduled {
                 app.toast(format!("Backup {name}: {}", f.note), true);
             }
-        } else {
+        } else if !(f.scheduled && failed_before) {
             app.toast(format!("Backup {name} failed: {}", f.note), false);
             if f.scheduled {
                 crate::alerts::notify(&format!("Burrow: backup {name} failed"), &f.note);
@@ -397,20 +473,13 @@ fn every_label(h: u32) -> String {
 }
 
 pub fn page(app: &mut App, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new("Backups").size(20.0).color(pal::TEXT()));
-            ui.label(RichText::new("Copies of your databases and folders, saved on this computer. Scheduled ones run while Burrow is open, and catch up when it starts.").color(pal::MUTED()));
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(kit::primary_button("+ New backup")).clicked() {
-                let host_id = app.vault.hosts.first().map(|h| h.id.clone()).unwrap_or_default();
-                app.pages.backups.edit = Some(BackupJob { host_id, ..Default::default() });
-                app.pages.backups.found.reset();
-            }
-        });
+    crate::pages::head(app, ui, "Copies of your databases and folders, saved on this computer. Scheduled ones run while Burrow is open, and catch up when it starts.", |app, ui| {
+        if ui.add(kit::primary_button("+ New backup")).clicked() {
+            let host_id = app.vault.hosts.first().map(|h| h.id.clone()).unwrap_or_default();
+            app.pages.backups.edit = Some(BackupJob { host_id, ..Default::default() });
+            app.pages.backups.found.reset();
+        }
     });
-    ui.add_space(6.0);
     let dir = root(&app.vault);
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{}  Saved in {}", icon::FOLDER, dir.display())).size(12.5).color(pal::MUTED()));
@@ -425,9 +494,14 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             crate::files::open_with_system(&dir.to_string_lossy());
         }
     });
+    if let Some(cloud) = cloud_folder(&dir) {
+        ui.label(RichText::new(format!("{}  These files are not encrypted and this folder is copied to {cloud}. Pick a folder outside it if the data is private.", icon::WARNING)).size(12.0).color(pal::WARN()));
+    } else {
+        ui.label(RichText::new("The files are not encrypted: anyone who can open this folder can read them.").size(12.0).color(pal::MUTED()));
+    }
     ui.add_space(10.0);
     editor(app, ui);
-    let running = app.pages.backups.running.lock().unwrap().clone();
+    let running = app.pages.backups.running.lock().clone();
     let mut go: Option<BackupJob> = None;
     let mut restore_of: Option<BackupJob> = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -442,6 +516,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                     let ic = if j.kind == BackupKind::Folder { icon::FOLDER } else { icon::DATABASE };
                     kit::avatar(ui, ic, pal::ACCENT(), 32.0);
                     ui.vertical(|ui| {
+                        ui.set_max_width((ui.available_width() - 430.0).max(140.0));
                         ui.label(RichText::new(&j.name).strong().color(pal::TEXT()));
                         let place = if j.container.is_empty() { String::new() } else { format!(" in container {}", j.container) };
                         ui.label(RichText::new(format!("{} {}{place} on {host} · {} · keeps {}", j.kind.label(), j.target, every_label(j.every_hours).to_lowercase(), j.keep)).size(12.0).color(pal::MUTED()));
@@ -449,6 +524,9 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(RichText::new("Backing up...").size(12.0).color(pal::ACCENT()));
+                                if ui.small_button("Stop").clicked() {
+                                    app.pages.backups.stop.send_replace(j.id.clone());
+                                }
                             });
                         } else if !j.last_at.is_empty() {
                             let (c, mark) = if j.last_ok { (pal::OK(), icon::CHECK_CIRCLE) } else { (pal::DANGER(), icon::WARNING) };
@@ -684,6 +762,10 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
             }
             None => {}
         }
+        let mut safety = !app.pages.backups.no_safety_copy;
+        if ui.add_enabled(!busy, egui::Checkbox::new(&mut safety, "First save a copy of what is there now")).changed() {
+            app.pages.backups.no_safety_copy = !safety;
+        }
         ui.horizontal(|ui| {
             if ui.add_enabled(pick.is_some() && !busy, egui::Button::new(RichText::new("Restore this copy").color(egui::Color32::WHITE)).fill(pal::DANGER())).clicked() {
                 go = true;
@@ -698,7 +780,7 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
     if go {
         if let (Some(file), Some(h)) = (pick.clone(), app.vault.host_by_id(&j.host_id).cloned()) {
             let (vault, job) = (app.vault.clone(), j.clone());
-            app.pages.backups.restoring.start(&app.shared.rt, &app.shared.ctx, restore(job, h, vault, file));
+            app.pages.backups.restoring.start(&app.shared.rt, &app.shared.ctx, restore(job, h, vault, file, !app.pages.backups.no_safety_copy));
         }
     }
     if open {
@@ -742,6 +824,14 @@ mod tests {
         let now = chrono::NaiveDateTime::parse_from_str("2026-12-02 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
         let mut j = BackupJob::default();
         assert!(due(&j, now));
+        j.every_hours = 168;
+        j.last_at = "2026-12-02 11:30:00".into();
+        assert!(!due(&j, now));
+        j.last_at = "2026-12-02 10:30:00".into();
+        assert!(due(&j, now), "a failed copy is tried again after an hour");
+        j.last_ok = true;
+        assert!(!due(&j, now));
+        j.every_hours = 24;
         j.last_at = "2026-12-01 12:30:00".into();
         assert!(!due(&j, now));
         j.last_at = "2026-12-01 11:00:00".into();

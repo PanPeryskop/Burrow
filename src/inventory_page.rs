@@ -4,7 +4,8 @@ use crate::model::Host;
 use crate::ui::{self as kit, pal};
 use egui::{RichText, Vec2};
 use egui_phosphor::regular as icon;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct InventoryState {
@@ -31,7 +32,7 @@ pub fn open_for(app: &mut App, host_id: &str) {
 fn start_scan(app: &App, host: &Host) {
     let scan = app.pages.inventory.scan.clone();
     {
-        let mut s = scan.lock().unwrap();
+        let mut s = scan.lock();
         if s.running.is_some() {
             return;
         }
@@ -40,7 +41,7 @@ fn start_scan(app: &App, host: &Host) {
     let (host, vault, ctx) = (host.clone(), app.vault.clone(), app.shared.ctx.clone());
     app.shared.rt.spawn(async move {
         let r = inventory::scan(&host, &vault).await.map(|_| ()).map_err(|e| e.to_string());
-        let mut s = scan.lock().unwrap();
+        let mut s = scan.lock();
         s.running = None;
         s.done = Some((host.id.clone(), r));
         ctx.request_repaint();
@@ -125,11 +126,9 @@ fn disk_bar(ui: &mut egui::Ui, mount: &str, used: u32, size: &str) {
 
 pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
     let hosts: Vec<Host> = app.vault.hosts.clone();
-    ui.label(RichText::new("Server state").strong().size(20.0).color(pal::TEXT()));
-    ui.label(RichText::new("A snapshot of what is on a server: services, open ports, scheduled tasks, users, packages, certificates and disks. Scan again later to see exactly what changed. Kept on this computer only.").color(pal::MUTED()));
-    ui.add_space(10.0);
+    crate::pages::head(app, ui, "A snapshot of what is on a server: services, open ports, scheduled tasks, users, packages, certificates and disks. Scan again later to see exactly what changed. Kept on this computer only.", |_, _| {});
     if hosts.is_empty() {
-        ui.label(RichText::new("Add a host first.").color(pal::MUTED()));
+        ui.label(RichText::new("Add a server first.").color(pal::MUTED()));
         return;
     }
     if !hosts.iter().any(|h| h.id == app.pages.inventory.host) {
@@ -137,7 +136,7 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
     }
     let host = hosts.iter().find(|h| h.id == app.pages.inventory.host).cloned().unwrap_or_else(|| hosts[0].clone());
     let (running, done) = {
-        let mut s = app.pages.inventory.scan.lock().unwrap();
+        let mut s = app.pages.inventory.scan.lock();
         (s.running.clone(), s.done.take())
     };
     if let Some((hid, r)) = done {

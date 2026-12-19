@@ -5,7 +5,8 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const WARN_DAYS: i64 = 14;
@@ -183,7 +184,7 @@ pub struct Watch {
 
 pub fn run(state: &Arc<Mutex<Watch>>, ctx: &egui::Context, domains: Vec<String>) {
     {
-        let mut w = state.lock().unwrap();
+        let mut w = state.lock();
         if w.checking {
             return;
         }
@@ -204,7 +205,7 @@ pub fn run(state: &Arc<Mutex<Watch>>, ctx: &egui::Context, domains: Vec<String>)
             .collect();
         let mut results: Vec<CertInfo> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
         results.sort_by_key(|r| (!r.needs_attention(), r.days_left().unwrap_or(i64::MAX)));
-        let mut w = state.lock().unwrap();
+        let mut w = state.lock();
         w.results = results;
         w.checking = false;
         w.at = Some(Instant::now());

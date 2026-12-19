@@ -110,7 +110,7 @@ pub fn parse_listing(path: &str, out: &str) -> Listing {
         let dir = dirs.contains(&name.as_str());
         l.items.push(Item { name, bytes: kb * 1024, dir });
     }
-    l.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    l.items.sort_by_key(|x| std::cmp::Reverse(x.bytes));
     l
 }
 
@@ -156,7 +156,7 @@ pub fn parse_hints(out: &str) -> Vec<Hint> {
             _ => {}
         }
     }
-    v.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    v.sort_by_key(|x| std::cmp::Reverse(x.bytes));
     v
 }
 
@@ -193,10 +193,8 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     let (rt, vault) = (app.shared.rt.clone(), app.vault.clone());
     let mut go: Option<String> = None;
     let mut files_at: Option<String> = None;
-    if let Some(r) = v.listing.result() {
-        if let Ok(l) = r {
-            v.shown = Some(l);
-        }
+    if let Some(Ok(l)) = v.listing.result() {
+        v.shown = Some(l);
     }
     if let Some(r) = v.action.result() {
         v.action.reset();
@@ -210,7 +208,8 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     egui::Window::new(format!("{}  Disk usage on {}", icon::HARD_DRIVES, v.host.display_name()))
         .open(&mut open)
         .pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center())
-        .default_size([760.0, 640.0])
+        .default_size([760.0_f32.min(ctx.screen_rect().width() * 0.85), 600.0_f32.min(ctx.screen_rect().height() * 0.78)])
+        .max_height(ctx.screen_rect().height() * 0.85)
         .min_width(480.0)
         .collapsible(false)
         .show(ctx, |ui| {
@@ -254,6 +253,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(RichText::new(format!("Measuring {}. On a big disk this can take a minute.", v.path)).color(pal::MUTED()));
+                    if ui.small_button("Stop").clicked() {
+                        v.listing.cancel();
+                    }
                 });
             }
             if let Some(Err(e)) = v.listing.result() {

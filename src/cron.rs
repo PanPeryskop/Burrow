@@ -292,6 +292,7 @@ pub const PRESETS: [(&str, &str); 8] = [
 pub struct Table {
     pub now: Option<NaiveDateTime>,
     pub zone: String,
+    pub raw: String,
     pub lines: Vec<Line>,
 }
 
@@ -299,6 +300,8 @@ pub struct CronView {
     pub host: Host,
     pub root: bool,
     pub table: Job<Table>,
+    pub raw: String,
+    pub saving: String,
     pub lines: Vec<Line>,
     pub loaded: bool,
     pub changed: bool,
@@ -320,7 +323,16 @@ fn parse_table(out: &str) -> Table {
     let (head, body) = out.split_once("@@@\n").unwrap_or((out, ""));
     let head = head.trim();
     let now = NaiveDateTime::parse_from_str(head.get(..16).unwrap_or(""), "%Y-%m-%d %H:%M").ok();
-    Table { now, zone: head.get(17..).unwrap_or("").trim().to_string(), lines: parse(body) }
+    Table { now, zone: head.get(17..).unwrap_or("").trim().to_string(), raw: body.to_string(), lines: parse(body) }
+}
+
+fn read_cmd(root: bool) -> String {
+    let w = who(root);
+    format!(
+        "{SUDO}export LC_ALL=C; E=$({w} -l 2>&1 >/dev/null); C=$?; \
+         if [ $C != 0 ] && ! printf '%s' \"$E\" | grep -qiE 'no crontab|no such file'; then printf 'Could not read the tasks: %s\\n' \"$E\" >&2; exit 9; fi; \
+         date '+%Y-%m-%d %H:%M %Z'; echo @@@; {w} -l 2>/dev/null; true"
+    )
 }
 
 fn load(v: &mut CronView, app: &App) {
@@ -328,19 +340,25 @@ fn load(v: &mut CronView, app: &App) {
     v.loaded = false;
     v.changed = false;
     v.table.start(&app.shared.rt, &app.shared.ctx, async move {
-        let out = job::sh(&h, &vault, &format!("{SUDO}date '+%Y-%m-%d %H:%M %Z'; echo @@@; {} -l 2>/dev/null; true", who(root)), 30).await?;
-        Ok(parse_table(&out.stdout))
+        Ok(parse_table(&job::sh_ok(&h, &vault, &read_cmd(root), 30).await?))
     });
 }
 
 pub fn open(app: &mut App, host: &Host) {
-    let mut v = CronView { host: host.clone(), root: false, table: Job::default(), lines: vec![], loaded: false, changed: false, save: Job::default(), run: Job::default(), edit: None, delete: None };
+    let mut v = CronView { host: host.clone(), root: false, table: Job::default(), raw: String::new(), saving: String::new(), lines: vec![], loaded: false, changed: false, save: Job::default(), run: Job::default(), edit: None, delete: None };
     load(&mut v, app);
     app.cron = Some(v);
 }
 
-async fn save(h: Host, vault: Vault, root: bool, text: String) -> Result<()> {
+async fn save(h: Host, vault: Vault, root: bool, before: String, text: String) -> Result<()> {
     let c = job::connect(&h, &vault).await?;
+    let r = ssh::exec(&c.handle, &read_cmd(root), Duration::from_secs(30), None).await?;
+    if r.exit_code != Some(0) {
+        bail!("{}", r.stderr.trim());
+    }
+    if parse_table(&r.stdout).raw.trim_end() != before.trim_end() {
+        bail!("The tasks were changed on the server in the meantime. Reload them and make your change again.");
+    }
     let w = who(root);
     let bak = if root { "~/.crontab-root.burrow-bak" } else { "~/.crontab.burrow-bak" };
     let cmd = format!("{SUDO}(umask 077; {w} -l > {bak} 2>/dev/null); {w} -");
@@ -356,14 +374,15 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     if !v.loaded {
         if let Some(Ok(t)) = v.table.result() {
             v.lines = t.lines;
+            v.raw = t.raw;
             v.loaded = true;
         }
     }
     if let Some(Ok(())) = v.save.result() {
-        if v.changed {
-            v.changed = false;
-            app.toast("Schedule saved", true);
-        }
+        v.save.reset();
+        v.raw = std::mem::take(&mut v.saving);
+        v.changed = render(&v.lines).trim_end() != v.raw.trim_end();
+        app.toast("Schedule saved", true);
     }
     let mut open = true;
     let now = v.table.result().and_then(|r| r.ok()).and_then(|t| t.now.map(|n| (n, t.zone)));
@@ -371,13 +390,16 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center())
-        .default_size([640.0, 480.0])
+        .default_size([640.0, 460.0_f32.min(ctx.screen_rect().height() * 0.75)])
+        .max_height(ctx.screen_rect().height() * 0.85)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let before = v.root;
                 if v.host.username.trim() != "root" {
-                    ui.selectable_value(&mut v.root, false, format!("{}'s tasks", v.host.username));
-                    ui.selectable_value(&mut v.root, true, "root's tasks");
+                    ui.add_enabled_ui(!v.changed && !v.save.running(), |ui| {
+                        ui.selectable_value(&mut v.root, false, format!("{}'s tasks", v.host.username)).on_disabled_hover_text("Save or reload first");
+                        ui.selectable_value(&mut v.root, true, "root's tasks").on_disabled_hover_text("Save or reload first");
+                    });
                 }
                 if before != v.root {
                     load(&mut v, app);
@@ -401,7 +423,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             if jobs.is_empty() {
                 ui.label(RichText::new("Nothing is scheduled here yet.").color(pal::MUTED()));
             }
-            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0_f32.min(ui.ctx().screen_rect().height() * 0.45)).auto_shrink([false, true]).show(ui, |ui| {
                 for i in jobs {
                     let Line::Job { on, when, command } = v.lines[i].clone() else { continue };
                     kit::card_frame().inner_margin(8.0).show(ui, |ui| {
@@ -452,6 +474,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Running...");
+                    if ui.small_button("Stop waiting").on_hover_text("The task may keep running on the server").clicked() {
+                        v.run.cancel();
+                    }
                 });
             }
             match v.run.result() {
@@ -470,7 +495,8 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 if ui.button(format!("{}  New task", icon::PLUS)).clicked() {
                     v.edit = Some((None, "0 3 * * *".into(), String::new()));
                 }
-                if ui.button(format!("{}  Reload", icon::ARROW_CLOCKWISE)).clicked() {
+                let reload = if v.changed { "Discard changes and reload" } else { "Reload" };
+                if ui.add_enabled(!v.save.running(), egui::Button::new(format!("{}  {reload}", icon::ARROW_CLOCKWISE))).clicked() {
                     load(&mut v, app);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -479,7 +505,8 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     }
                     if ui.add_enabled(v.changed && !v.save.running(), kit::primary_button("Save")).clicked() {
                         let (h, vault, root, text) = (v.host.clone(), app.vault.clone(), v.root, render(&v.lines));
-                        v.save.start(&app.shared.rt, &app.shared.ctx, save(h, vault, root, text));
+                        v.saving = text.clone();
+                        v.save.start(&app.shared.rt, &app.shared.ctx, save(h, vault, root, v.raw.clone(), text));
                     }
                     if v.changed {
                         ui.label(RichText::new("Not saved yet").size(12.0).color(pal::WARN()));
@@ -592,6 +619,13 @@ mod tests {
 
     fn at(s: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn keeps_the_text_it_read() {
+        let t = parse_table("2026-01-02 03:04 CET\n@@@\n0 3 * * * /srv/a.sh\n");
+        assert_eq!((t.raw.as_str(), t.zone.as_str(), t.lines.len()), ("0 3 * * * /srv/a.sh\n", "CET", 1));
+        assert!(read_cmd(true).contains("crontab -u root -l") && read_cmd(false).contains("exit 9"));
     }
 
     #[test]

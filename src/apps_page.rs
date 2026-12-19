@@ -1,6 +1,3 @@
-//! The Apps page (deploy projects, watch and manage them) and the Monitor page
-//! (CPU, memory and disk of every saved server).
-
 use crate::app::App;
 use crate::deploy::{self, Job};
 use crate::model::{AppDef, AppKind, Host};
@@ -8,7 +5,8 @@ use crate::ssh::{self, SshHandle};
 use crate::ui::{self as kit, pal};
 use egui::{Color32, RichText, Vec2};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -53,15 +51,13 @@ fn kind_icon(k: AppKind) -> &'static str {
 
 pub fn apps_page(app: &mut App, ui: &mut egui::Ui) {
     let rt = app.shared.rt.clone();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.label(RichText::new("Apps").size(20.0).color(pal::TEXT()));
-        ui.label(RichText::new("Deploy a project folder from this computer to a server. Burrow keeps it running, keeps old releases and rolls back a deploy that doesn't start.").color(pal::MUTED()));
-        ui.add_space(10.0);
+    crate::pages::head(app, ui, "Deploy a project folder from this computer to a server. Burrow keeps it running, keeps old releases and rolls back a deploy that doesn't start.", |app, ui| {
         if app.pages.apps.edit.is_none() && ui.add(kit::primary_button("+ New app")).clicked() {
             app.pages.apps.edit = Some(AppEdit { app: AppDef { host_id: app.vault.hosts.first().map(|h| h.id.clone()).unwrap_or_default(), ..Default::default() }, is_new: true, env_text: String::new() });
             app.pages.apps.plan = None;
         }
-        ui.add_space(10.0);
+    });
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if app.pages.apps.edit.is_some() {
             editor(app, ui, &rt);
             ui.add_space(12.0);
@@ -231,6 +227,33 @@ pub fn start_deploy(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle) {
     app.pages.apps.open_log = Some(a.id.clone());
 }
 
+pub fn busy(app: &App) -> Vec<String> {
+    app.pages.apps.jobs.values().filter(|j| !j.is_done()).map(|j| format!("{} is still running", j.title)).collect()
+}
+
+pub fn prepare(app: &mut App, id: &str) {
+    let Some(a) = app.vault.apps.iter().find(|a| a.id == id).cloned() else { return };
+    let rt = app.shared.rt.clone();
+    run_action(app, &a, &rt, "Prepare");
+}
+
+fn needs(a: &AppDef) -> Vec<&'static str> {
+    deploy::components_for(if a.kind == AppKind::Auto { a.detected_kind } else { a.kind }, !a.domain.trim().is_empty())
+}
+
+fn ask_prepare(app: &mut App, a: &AppDef) {
+    let Some(h) = host_of(app, a) else { return };
+    let parts = needs(a);
+    let mut text = format!("Burrow installs what is missing of: {}. It works as root and adds software sources of the makers of these programs to the server.", parts.join(", "));
+    if parts.contains(&"node") || parts.contains(&"docker") {
+        text.push_str(" Node.js and Docker are installed by running their official setup scripts from the internet as root.");
+    }
+    if parts.contains(&"docker") {
+        text.push_str(" Your login joins the docker group, which is as powerful as root.");
+    }
+    app.confirm = Some(crate::confirm::Ask::new("Prepare this server?", text, "Install", crate::confirm::Act::PrepareServer(a.id.clone())).items(crate::confirm::with_prod(&[h])));
+}
+
 /// Run a quick action as a job so the window never waits on the network.
 fn run_action(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle, what: &'static str) {
     let Some(host) = host_of(app, a) else { return };
@@ -255,7 +278,7 @@ fn run_action(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle, what: &'st
         "Roll back" => deploy::spawn(rt, &title, |job| deploy::rollback(job, host, vault, a2, None)),
         "Expose" => deploy::spawn(rt, &title, |job| deploy::expose(job, host, vault, a2, true)),
         _ => {
-            let comps: Vec<String> = deploy::components_for(if a.kind == AppKind::Auto { a.detected_kind } else { a.kind }, !a.domain.trim().is_empty()).into_iter().map(String::from).collect();
+            let comps: Vec<String> = needs(a).into_iter().map(String::from).collect();
             deploy::spawn(rt, &title, |job| deploy::prepare_server(job, host, vault, comps, false))
         }
     };
@@ -314,8 +337,11 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
                     action = Some("Remove");
                 }
             });
-            if busy {
+            if let Some(j) = job.as_ref().filter(|_| busy) {
                 ui.spinner();
+                if ui.add_enabled(j.can_stop(), egui::Button::new(format!("{}  Stop", egui_phosphor::regular::STOP))).on_hover_text("Stop before the new version goes live. The old one keeps running.").on_disabled_hover_text("Too late to stop, or stopping already").clicked() {
+                    j.stop();
+                }
             }
         });
         if let Some(j) = &job {
@@ -360,6 +386,7 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
             app.pages.apps.edit = Some(AppEdit { env_text: env_to_text(&a.env), app: a.clone(), is_new: false });
             app.pages.apps.plan = None;
         }
+        Some("Prepare") => ask_prepare(app, a),
         Some("Remove") => app.pages.apps.confirm_remove = Some((a.id.clone(), false)),
         Some(what) => run_action(app, a, rt, what),
         None => {}
@@ -434,19 +461,19 @@ fn refresh(app: &mut App) {
     let vault = app.vault.clone();
     let (stats, conns, busy, ctx) = (st.stats.clone(), st.conns.clone(), st.busy.clone(), app.shared.ctx.clone());
     {
-        let mut s = stats.lock().unwrap();
+        let mut s = stats.lock();
         for h in &hosts {
             s.entry(h.id.clone()).or_insert(Stat::Loading);
         }
     }
     for h in hosts {
-        if !busy.lock().unwrap().insert(h.id.clone()) {
+        if !busy.lock().insert(h.id.clone()) {
             continue;
         }
         let (stats, conns, busy, ctx, vault, events) = (stats.clone(), conns.clone(), busy.clone(), ctx.clone(), vault.clone(), app.shared.events.clone());
         app.shared.rt.spawn(async move {
             let res: anyhow::Result<Stat> = async {
-                let cached = conns.lock().unwrap().get(&h.id).filter(|x| !x.is_closed()).cloned();
+                let cached = conns.lock().get(&h.id).filter(|x| !x.is_closed()).cloned();
                 let handle = match cached {
                     Some(x) => x,
                     None => {
@@ -455,7 +482,7 @@ fn refresh(app: &mut App) {
                             let _ = events.send(ssh::AppEvent::Connected { host: h.clone(), known: conn.new_known.clone(), kind: "Monitor", by_agent: false });
                         }
                         let x = Arc::new(conn.handle);
-                        conns.lock().unwrap().insert(h.id.clone(), x.clone());
+                        conns.lock().insert(h.id.clone(), x.clone());
                         x
                     }
                 };
@@ -463,8 +490,8 @@ fn refresh(app: &mut App) {
                 parse_stats(&r.stdout).ok_or_else(|| anyhow::anyhow!("not a Linux server (no /proc)"))
             }
             .await;
-            stats.lock().unwrap().insert(h.id.clone(), res.unwrap_or_else(|e| Stat::Err(e.to_string())));
-            busy.lock().unwrap().remove(&h.id);
+            stats.lock().insert(h.id.clone(), res.unwrap_or_else(|e| Stat::Err(e.to_string())));
+            busy.lock().remove(&h.id);
             ctx.request_repaint();
         });
     }
@@ -473,13 +500,14 @@ fn refresh(app: &mut App) {
 fn bar(ui: &mut egui::Ui, label: &str, frac: f32, detail: String) {
     let frac = frac.clamp(0.0, 1.0);
     let color = if frac < 0.7 { pal::OK() } else if frac < 0.9 { pal::WARN() } else { pal::DANGER() };
-    ui.horizontal(|ui| {
-        ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(label).size(12.5).color(pal::MUTED())));
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 120.0, 8.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 4.0, pal::TOP());
-        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height())), 4.0, color);
-        ui.label(RichText::new(detail).size(12.0).color(pal::TEXT()));
-    });
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), egui::Sense::hover());
+    ui.painter().text(row.left_center(), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(12.5), pal::MUTED());
+    ui.painter().text(row.right_center(), egui::Align2::RIGHT_CENTER, detail, egui::FontId::proportional(12.0), pal::TEXT());
+    let rect = egui::Rect::from_min_max(egui::pos2(row.left() + 62.0, row.center().y - 3.5), egui::pos2(row.right() - 134.0, row.center().y + 3.5));
+    ui.painter().rect_filled(rect, 3.5, pal::TOP());
+    if frac > 0.0 {
+        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new((rect.width() * frac).max(7.0), rect.height())), 3.5, color);
+    }
 }
 
 pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
@@ -488,71 +516,75 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
         refresh(app);
     }
     ui.ctx().request_repaint_after(Duration::from_secs(1));
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Monitor").size(20.0).color(pal::TEXT()));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("\u{E036}  Refresh").clicked() {
-                app.pages.monitor.last = None;
-            }
-        });
+    crate::pages::head(app, ui, "Load, memory and disk of every saved server, refreshed every 15 seconds while this page is open.", |app, ui| {
+        if ui.button("\u{E036}  Refresh").clicked() {
+            app.pages.monitor.last = None;
+        }
     });
-    ui.label(RichText::new("Load, memory and disk of every saved server, refreshed every 15 seconds while this page is open.").color(pal::MUTED()));
-    ui.add_space(10.0);
-    crate::alerts::card(app, ui);
-    ui.add_space(10.0);
-    let stats = app.pages.monitor.stats.lock().unwrap().clone();
+    let stats = app.pages.monitor.stats.lock().clone();
     let hosts = app.vault.hosts.clone();
     let mut open_disk: Option<Host> = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let w = ui.available_width();
-        let cols = ((w + 12.0) / 380.0).floor().max(1.0);
-        let card_w = (w - 12.0 * (cols - 1.0)) / cols;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
-            for h in &hosts {
-                ui.allocate_ui_with_layout(Vec2::new(card_w, 150.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+        let cols = ((w + 12.0) / 340.0).floor().max(1.0);
+        let card_w = ((w - 12.0 * (cols - 1.0)) / cols).floor();
+        for row in hosts.chunks(cols as usize) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for h in row {
                     kit::card_frame().show(ui, |ui| {
-                        ui.set_width(card_w - 28.0);
-                        ui.horizontal(|ui| {
-                            kit::avatar(ui, &h.initials(), kit::host_color(h), 28.0);
-                            ui.label(RichText::new(h.display_name()).strong().color(pal::TEXT()));
-                        });
-                        ui.add_space(6.0);
-                        match stats.get(&h.id).cloned().unwrap_or(Stat::Loading) {
-                            Stat::Loading => {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(RichText::new("Connecting...").color(pal::MUTED()));
-                                });
-                            }
-                            Stat::Err(e) => {
-                                ui.label(RichText::new(e).size(12.5).color(pal::DANGER()));
-                            }
-                            Stat::Ok { load, cpus, mem, disk, uptime } => {
-                                let h_ = crate::files::human_size;
-                                bar(ui, "CPU", load / cpus.max(1) as f32, format!("{load:.2} / {cpus} cores"));
-                                bar(ui, "Memory", mem.1 as f32 / mem.0.max(1) as f32, format!("{} / {}", h_(mem.1), h_(mem.0)));
-                                bar(ui, "Disk", disk.1 as f32 / disk.0.max(1) as f32, format!("{} / {}", h_(disk.1), h_(disk.0)));
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(format!("Up {} days {} h", uptime / 86400, (uptime % 86400) / 3600)).size(12.0).color(pal::MUTED()));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let full = disk.1 as f32 / disk.0.max(1) as f32 > 0.8;
-                                        let text = RichText::new(format!("{}  What fills the disk", egui_phosphor::regular::HARD_DRIVES)).size(12.0);
-                                        if ui.add(egui::Button::new(if full { text.color(pal::WARN()) } else { text }).frame(false)).clicked() {
-                                            open_disk = Some(h.clone());
-                                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
+                            ui.spacing_mut().interact_size.y = 20.0;
+                            ui.set_width(card_w - 28.0);
+                            ui.set_min_height(125.0);
+                            ui.horizontal(|ui| {
+                                kit::avatar(ui, &h.initials(), kit::host_color(h), 28.0);
+                                ui.label(RichText::new(h.display_name()).strong().color(pal::TEXT()));
+                                if h.production {
+                                    kit::prod_badge(ui);
+                                }
+                            });
+                            ui.add_space(6.0);
+                            match stats.get(&h.id).cloned().unwrap_or(Stat::Loading) {
+                                Stat::Loading => {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(RichText::new("Connecting...").color(pal::MUTED()));
                                     });
-                                });
+                                }
+                                Stat::Err(e) => {
+                                    ui.label(RichText::new(e).size(12.5).color(pal::DANGER()));
+                                }
+                                Stat::Ok { load, cpus, mem, disk, uptime } => {
+                                    let h_ = crate::files::human_size;
+                                    bar(ui, "CPU", load / cpus.max(1) as f32, format!("{load:.2} / {cpus} cores"));
+                                    bar(ui, "Memory", mem.1 as f32 / mem.0.max(1) as f32, format!("{} / {}", h_(mem.1), h_(mem.0)));
+                                    bar(ui, "Disk", disk.1 as f32 / disk.0.max(1) as f32, format!("{} / {}", h_(disk.1), h_(disk.0)));
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("Up {} d {} h", uptime / 86400, (uptime % 86400) / 3600)).size(12.0).color(pal::MUTED()));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let full = disk.1 as f32 / disk.0.max(1) as f32 > 0.8;
+                                            let text = RichText::new(format!("{}  What fills the disk", egui_phosphor::regular::HARD_DRIVES)).size(12.0);
+                                            if ui.add(egui::Button::new(if full { text.color(pal::WARN()) } else { text }).frame(false)).clicked() {
+                                                open_disk = Some(h.clone());
+                                            }
+                                        });
+                                    });
+                                }
                             }
-                        }
+                        });
                     });
-                });
-            }
-        });
-        if hosts.is_empty() {
-            ui.label(RichText::new("Add a host first.").color(pal::MUTED()));
+                }
+            });
+            ui.add_space(6.0);
         }
-        ui.add_space(16.0);
+        if hosts.is_empty() {
+            ui.label(RichText::new("Add a server first.").color(pal::MUTED()));
+        }
+        ui.add_space(12.0);
+        crate::alerts::card(app, ui);
+        ui.add_space(12.0);
         certs_card(app, ui);
     });
     if let Some(h) = open_disk {
@@ -562,7 +594,7 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
 
 fn certs_card(app: &mut App, ui: &mut egui::Ui) {
     let (results, checking, at) = {
-        let w = app.certs.lock().unwrap();
+        let w = app.certs.lock();
         (w.results.clone(), w.checking, w.at)
     };
     let domains = crate::certs::domains(&app.vault);

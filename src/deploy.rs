@@ -16,7 +16,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // ---------- background jobs ----------
@@ -28,6 +29,8 @@ pub struct Job {
     pub started: String,
     log: Mutex<Vec<String>>,
     done: AtomicBool,
+    stop: AtomicBool,
+    committed: AtomicBool,
     result: Mutex<Option<std::result::Result<Value, String>>>,
 }
 
@@ -39,11 +42,13 @@ impl Job {
             started: now(),
             log: Mutex::new(vec![]),
             done: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            committed: AtomicBool::new(false),
             result: Mutex::new(None),
         })
     }
     pub fn log(&self, line: impl Into<String>) {
-        let mut l = self.log.lock().unwrap();
+        let mut l = self.log.lock();
         for part in line.into().lines() {
             l.push(part.to_string());
         }
@@ -53,17 +58,31 @@ impl Job {
         }
     }
     pub fn lines(&self) -> Vec<String> {
-        self.log.lock().unwrap().clone()
+        self.log.lock().clone()
     }
     pub fn tail(&self, n: usize) -> String {
-        let l = self.log.lock().unwrap();
+        let l = self.log.lock();
         l[l.len().saturating_sub(n)..].join("\n")
+    }
+    pub fn can_stop(&self) -> bool {
+        !self.is_done() && !self.committed.load(Ordering::SeqCst) && !self.stop.load(Ordering::SeqCst)
+    }
+    pub fn stop(&self) {
+        if self.can_stop() {
+            self.stop.store(true, Ordering::SeqCst);
+            self.log("Stopping...");
+        }
+    }
+    async fn stopped(&self) {
+        while self.committed.load(Ordering::SeqCst) || !self.stop.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
     pub fn is_done(&self) -> bool {
         self.done.load(Ordering::SeqCst)
     }
     pub fn result(&self) -> Option<std::result::Result<Value, String>> {
-        self.result.lock().unwrap().clone()
+        self.result.lock().clone()
     }
     pub fn summary(&self, lines: usize) -> Value {
         let mut v = json!({"job_id": self.id, "title": self.title, "started": self.started, "done": self.is_done(), "log": self.tail(lines)});
@@ -90,7 +109,7 @@ where
         if let Err(e) = &r {
             j.log(format!("FAILED: {e}"));
         }
-        *j.result.lock().unwrap() = Some(r.map_err(|e| format!("{e:#}")));
+        *j.result.lock() = Some(r.map_err(|e| format!("{e:#}")));
         j.done.store(true, Ordering::SeqCst);
     });
     job
@@ -106,7 +125,10 @@ async fn run(h: &SshHandle, cmd: &str, secs: u64) -> Result<ssh::ExecResult> {
 /// Run a step, log it, and fail with the command's error output if it fails.
 async fn step(h: &SshHandle, job: &Job, label: &str, cmd: &str, secs: u64) -> Result<String> {
     job.log(format!("> {label}"));
-    let r = run(h, cmd, secs).await?;
+    let r = tokio::select! {
+        r = run(h, cmd, secs) => r?,
+        _ = job.stopped() => bail!("Stopped before anything changed on the running app"),
+    };
     let out = format!("{}{}", r.stdout, r.stderr);
     let tail: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
     for l in &tail[tail.len().saturating_sub(15)..] {
@@ -137,6 +159,15 @@ async fn write_remote(sftp: &russh_sftp::client::SftpSession, path: &str, data: 
     f.write_all(data).await?;
     f.shutdown().await?;
     Ok(())
+}
+
+async fn write_secret(h: &SshHandle, sftp: &russh_sftp::client::SftpSession, path: &str, data: &[u8]) -> Result<()> {
+    let p = q(path);
+    let r = run(h, &format!("umask 077; touch -- {p} && chmod 600 -- {p}"), 20).await?;
+    if r.exit_code != Some(0) {
+        bail!("cannot write {path}: {}", r.stderr.trim());
+    }
+    write_remote(sftp, path, data).await
 }
 
 pub struct Session {
@@ -209,7 +240,7 @@ pub fn base_dir(app: &AppDef, home: &str) -> String {
 // ---------- local files: ignore rules, detection, packing ----------
 
 const DEFAULT_IGNORES: &[&str] = &[
-    ".git", "node_modules", ".venv", "venv", "__pycache__", "*.pyc", "target", ".env", ".env.local", ".DS_Store", "Thumbs.db", ".burrow", ".idea", ".vscode",
+    ".git", "node_modules", ".venv", "venv", "__pycache__", "*.pyc", "target", ".env", ".env.*", "!.env.example", "!.env.sample", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa", "id_ed25519", "id_ecdsa", ".aws", ".ssh", ".DS_Store", "Thumbs.db", ".burrow", ".idea", ".vscode",
 ];
 
 struct Rule {
@@ -245,6 +276,10 @@ impl Ignore {
             rules.push(Rule { pat: l.trim_start_matches('/').to_string(), dir_only, anchored, negate });
         }
         Ignore(rules)
+    }
+
+    pub fn ignored_path(&self, rel: &str) -> bool {
+        rel.match_indices('/').any(|(i, _)| self.ignored(&rel[..i], true)) || self.ignored(rel, false)
     }
 
     /// `rel` uses forward slashes, relative to the project root.
@@ -305,13 +340,33 @@ pub fn collect_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
             }
             if ft.is_dir() {
                 stack.push((e.path(), rel));
-            } else {
+            } else if !holds_login(&rel, &e.path()) {
                 out.push((rel, e.path()));
             }
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+fn holds_login(rel: &str, path: &Path) -> bool {
+    rel.rsplit('/').next() == Some(".npmrc") && std::fs::read_to_string(path).is_ok_and(|t| t.contains("_auth") || t.contains("_password"))
+}
+
+fn left_out(root: &Path) -> Vec<String> {
+    let secret = |n: &str| (n.starts_with(".env") && !n.ends_with(".example") && !n.ends_with(".sample")) || [".pem", ".key", ".p12", ".pfx"].iter().any(|e| n.ends_with(e)) || n == ".npmrc";
+    let ig = Ignore::load(root);
+    let mut v: Vec<String> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+        .filter(|(n, p)| secret(n) && (ig.ignored(n, false) || holds_login(n, p)))
+        .map(|(n, _)| n)
+        .collect();
+    v.sort();
+    v
 }
 
 fn has(files: &[(String, PathBuf)], rel: &str) -> bool {
@@ -340,14 +395,34 @@ pub fn detect_kind(files: &[(String, PathBuf)]) -> Result<AppKind> {
     bail!("Can't tell what kind of project this is (no package.json, requirements.txt, Dockerfile, compose file or index.html). Pass kind explicitly.")
 }
 
-fn pack(files: &[(String, PathBuf)]) -> Result<Vec<u8>> {
-    let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    let mut tar = tar::Builder::new(enc);
-    tar.mode(tar::HeaderMode::Deterministic);
-    for (rel, abs) in files {
-        tar.append_path_with_name(abs, rel).with_context(|| format!("packing {rel}"))?;
+const MAX_ARCHIVE: usize = 300 * 1024 * 1024;
+
+struct Capped(Vec<u8>);
+
+impl std::io::Write for Capped {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + b.len() > MAX_ARCHIVE {
+            return Err(std::io::Error::other(format!("the project is over {} even compressed. Add large folders to .burrowignore.", human(MAX_ARCHIVE as u64))));
+        }
+        self.0.extend_from_slice(b);
+        Ok(b.len())
     }
-    Ok(tar.into_inner()?.finish()?)
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn pack(files: Vec<(String, PathBuf)>) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let enc = flate2::write::GzEncoder::new(Capped(Vec::new()), flate2::Compression::default());
+        let mut tar = tar::Builder::new(enc);
+        tar.mode(tar::HeaderMode::Deterministic);
+        for (rel, abs) in &files {
+            tar.append_path_with_name(abs, rel).map_err(|e| anyhow!("packing {rel}: {}", e.into_inner().map(|i| i.to_string()).unwrap_or_else(|| "cannot read the file".into())))?;
+        }
+        Ok(tar.into_inner()?.finish()?.0)
+    })
+    .await?
 }
 
 fn human(n: u64) -> String {
@@ -513,7 +588,7 @@ fn caddy_site(app: &AppDef, kind: AppKind, base: &str, static_root: &str) -> Str
     if kind == AppKind::Static {
         let root = if static_root.is_empty() { format!("{base}/current") } else { format!("{base}/current/{static_root}") };
         let root = root.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("{addr} {{\n\troot * \"{root}\"\n\tencode gzip\n\ttry_files {{path}} /index.html\n\tfile_server\n}}\n")
+        format!("{addr} {{\n\troot * \"{root}\"\n\t@hidden {{\n\t\tpath */.*\n\t\tnot path /.well-known/*\n\t}}\n\trespond @hidden 404\n\tencode gzip\n\ttry_files {{path}} /index.html\n\tfile_server\n}}\n")
     } else {
         format!("{addr} {{\n\tencode gzip\n\treverse_proxy 127.0.0.1:{}\n}}\n", app.port)
     }
@@ -536,7 +611,23 @@ async fn write_caddy_site(s: &Session, job: &Job, app: &AppDef, site: &str) -> R
     Ok(())
 }
 
-async fn health(s: &Session, port: u16, path: &str, secs: u64) -> (bool, String) {
+async fn let_caddy_read(s: &Session, job: &Job, root: &str) -> Result<()> {
+    let cmd = format!(
+        "{SUDO} R=$(readlink -f -- {}); id caddy >/dev/null 2>&1 || exit 0; as() {{ $S runuser -u caddy -- \"$@\"; }}; p=''; IFS=/; \
+         for c in $R; do unset IFS; [ -n \"$c\" ] || continue; p=\"$p/$c\"; as test -x \"$p\" && continue; \
+           $S setfacl -m u:caddy:x \"$p\" 2>/dev/null; as test -x \"$p\" || $S chmod o+x \"$p\"; done; \
+         as test -r \"$R/index.html\" || {{ echo \"The web server can't read $R/index.html. Check that the file exists and its folders allow reading.\" >&2; exit 1; }}",
+        q(root)
+    );
+    step(&s.h, job, "Let the web server read the site", &cmd, 60).await?;
+    Ok(())
+}
+
+fn answers(code: u16, strict: bool) -> bool {
+    code >= 100 && code < if strict { 400 } else { 500 }
+}
+
+async fn health(s: &Session, port: u16, path: &str, secs: u64, strict: bool) -> (bool, String) {
     let url = q(&format!("http://127.0.0.1:{port}{path}"));
     let cmd = format!(
         "if command -v curl >/dev/null; then curl -s -o /dev/null -w '%{{http_code}}' --max-time 3 {url} || true; \
@@ -548,7 +639,7 @@ async fn health(s: &Session, port: u16, path: &str, secs: u64) -> (bool, String)
         if let Ok(r) = run(&s.h, &cmd, 10).await {
             last = r.stdout.trim().to_string();
             if let Ok(code) = last.parse::<u16>() {
-                if code > 0 && code < 500 {
+                if answers(code, strict) {
                     return (true, last);
                 }
             }
@@ -624,12 +715,16 @@ pub fn plan(app: &AppDef) -> Result<Value> {
     check_health_path(&app.health_path)?;
     check_env(&app.env)?;
     let files = collect_files(Path::new(&app.local_path))?;
+    let skipped = left_out(Path::new(&app.local_path));
     let p = plan_for(app, &files)?;
     let bytes: u64 = files.iter().filter_map(|(_, a)| std::fs::metadata(a).ok()).map(|m| m.len()).sum();
     let mut steps = vec![
         format!("Pack {} files ({}) from {}, skipping .git, node_modules, .env and anything in .gitignore/.burrowignore", files.len(), human(bytes), app.local_path),
         format!("Upload to ~/apps/{}/releases/<timestamp> and write shared/.env (PORT plus {} variable(s))", app.slug(), app.env.len()),
     ];
+    if !skipped.is_empty() {
+        steps.push(left_out_text(&skipped));
+    }
     if let Some(i) = &p.install {
         steps.push(format!("Install: {i}"));
     }
@@ -653,6 +748,72 @@ pub fn plan(app: &AppDef) -> Result<Value> {
     Ok(json!({"app": app.name, "kind": p.kind.label(), "files": files.len(), "size": human(bytes), "steps": steps}))
 }
 
+async fn build_release(job: &Job, s: &Session, app: &AppDef, p: &Plan, base: &str, release: &str, archive: &[u8]) -> Result<()> {
+    let rel_dir = format!("{base}/releases/{release}");
+    let qrel = q(&rel_dir);
+    step(&s.h, job, "Create release folder", &format!("mkdir -p {qrel} {}", qp(base, "/shared")), 30).await?;
+    let upload = format!("{base}/.incoming-{release}.tgz");
+    job.log("> Upload");
+    write_remote(&s.sftp, &upload, archive).await?;
+    step(&s.h, job, "Unpack", &format!("tar -xzf {u} -C {qrel} && rm -f {u}", u = q(&upload)), 120).await?;
+
+    job.log("> Write environment (.env)");
+    write_secret(&s.h, &s.sftp, &format!("{base}/shared/.env"), env_file(app).as_bytes()).await?;
+    run(&s.h, &format!("ln -sfn {env} {}", q(&format!("{rel_dir}/.env")), env = qp(base, "/shared/.env")), 20).await?;
+
+    let in_rel = |c: &str| format!("cd {qrel} && {c}");
+    let venv_path = format!("export PATH={}:\"$PATH\"", qp(base, "/shared/venv/bin"));
+    match p.kind {
+        AppKind::Python => {
+            step(&s.h, job, "Python environment", &format!("[ -x {} ] || python3 -m venv {}", qp(base, "/shared/venv/bin/python"), qp(base, "/shared/venv")), 300).await?;
+            if let Some(i) = &p.install {
+                step(&s.h, job, "Install dependencies", &in_rel(&format!("{venv_path} && {i}")), 900).await?;
+            }
+            if let Some(b) = &p.build {
+                step(&s.h, job, "Build", &in_rel(&format!("{venv_path} && {b}")), 900).await?;
+            }
+        }
+        AppKind::Compose => {
+            if p.compose_file.is_none() {
+                let gen = format!(
+                    "services:\n  app:\n    build: .\n    restart: unless-stopped\n    env_file: .env\n    ports:\n      - \"127.0.0.1:{0}:{0}\"\n",
+                    app.port
+                );
+                write_remote(&s.sftp, &format!("{rel_dir}/burrow.compose.yml"), gen.as_bytes()).await?;
+                job.log("Generated burrow.compose.yml from the Dockerfile (the container must listen on $PORT)");
+            }
+        }
+        _ => {
+            if let Some(i) = &p.install {
+                step(&s.h, job, "Install dependencies", &in_rel(i), 900).await?;
+            }
+            if let Some(b) = &p.build {
+                step(&s.h, job, "Build", &in_rel(b), 900).await?;
+            }
+        }
+    }
+
+    if matches!(p.kind, AppKind::Node | AppKind::Python) {
+        let eco = ecosystem(app, base, p.start.as_deref().unwrap_or("npm start"), p.kind == AppKind::Python);
+        write_secret(&s.h, &s.sftp, &format!("{base}/shared/ecosystem.config.cjs"), eco.as_bytes()).await?;
+    }
+    run(&s.h, &snapshot_config_cmd(base, &rel_dir), 20).await?;
+    if p.kind == AppKind::Static {
+        run(&s.h, &format!("rm -f -- {}", q(&format!("{rel_dir}/.env"))), 20).await?;
+        let root = if p.static_root.is_empty() { rel_dir.clone() } else { format!("{rel_dir}/{}", p.static_root) };
+        let_caddy_read(s, job, &root).await?;
+    }
+    Ok(())
+}
+
+fn left_out_text(names: &[String]) -> String {
+    format!("Not sent, because they may hold secrets: {}. If the app needs one, add a line like !{} to .burrowignore", names.join(", "), names[0])
+}
+
+fn strict(app: &AppDef, kind: AppKind) -> bool {
+    kind == AppKind::Static || !app.health_path.trim().is_empty()
+}
+
 pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Result<Value> {
     check_domain(&app.domain)?;
     check_remote_dir(&app.remote_dir)?;
@@ -661,11 +822,13 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
     let files = collect_files(Path::new(&app.local_path))?;
     let p = plan_for(&app, &files)?;
     job.log(format!("{} as {} on {}", app.name, p.kind.label(), host.display_name()));
-    let archive = pack(&files)?;
-    job.log(format!("Packed {} files into {}", files.len(), human(archive.len() as u64)));
-    if archive.len() > 300 * 1024 * 1024 {
-        bail!("The project is {} even compressed. Add large folders to .burrowignore.", human(archive.len() as u64));
+    let skipped = left_out(Path::new(&app.local_path));
+    if !skipped.is_empty() {
+        job.log(left_out_text(&skipped));
     }
+    let count = files.len();
+    let archive = pack(files).await?;
+    job.log(format!("Packed {count} files into {}", human(archive.len() as u64)));
 
     let s = open(&host, &vault).await?;
     let base = base_dir(&app, &s.home);
@@ -692,68 +855,33 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
     let qrel = q(&rel_dir);
     let previous = run(&s.h, &format!("readlink {} 2>/dev/null || true", qp(&base, "/current")), 20).await?.stdout.trim().to_string();
 
-    step(&s.h, &job, "Create release folder", &format!("mkdir -p {qrel} {}", qp(&base, "/shared")), 30).await?;
-    let upload = format!("{base}/.incoming-{release}.tgz");
-    job.log("> Upload");
-    write_remote(&s.sftp, &upload, &archive).await?;
-    step(&s.h, &job, "Unpack", &format!("tar -xzf {u} -C {qrel} && rm -f {u}", u = q(&upload)), 120).await?;
-
-    job.log("> Write environment (.env)");
-    write_remote(&s.sftp, &format!("{base}/shared/.env"), env_file(&app).as_bytes()).await?;
-    run(&s.h, &format!("chmod 600 {env} && ln -sfn {env} {}", q(&format!("{rel_dir}/.env")), env = qp(&base, "/shared/.env")), 20).await?;
-
-    let in_rel = |c: &str| format!("cd {qrel} && {c}");
-    let venv_path = format!("export PATH={}:\"$PATH\"", qp(&base, "/shared/venv/bin"));
-    match p.kind {
-        AppKind::Python => {
-            step(&s.h, &job, "Python environment", &format!("[ -x {} ] || python3 -m venv {}", qp(&base, "/shared/venv/bin/python"), qp(&base, "/shared/venv")), 300).await?;
-            if let Some(i) = &p.install {
-                step(&s.h, &job, "Install dependencies", &in_rel(&format!("{venv_path} && {i}")), 900).await?;
-            }
-            if let Some(b) = &p.build {
-                step(&s.h, &job, "Build", &in_rel(&format!("{venv_path} && {b}")), 900).await?;
-            }
+    let built = build_release(&job, &s, &app, &p, &base, &release, &archive).await;
+    if let Err(e) = built {
+        let _ = run(&s.h, &format!("rm -rf -- {qrel} {}", q(&format!("{base}/.incoming-{release}.tgz"))), 120).await;
+        if !previous.is_empty() {
+            let _ = run(&s.h, &restore_config_cmd(&base, &previous), 20).await;
         }
-        AppKind::Compose => {
-            if p.compose_file.is_none() {
-                let gen = format!(
-                    "services:\n  app:\n    build: .\n    restart: unless-stopped\n    env_file: .env\n    ports:\n      - \"127.0.0.1:{0}:{0}\"\n",
-                    app.port
-                );
-                write_remote(&s.sftp, &format!("{rel_dir}/burrow.compose.yml"), gen.as_bytes()).await?;
-                job.log("Generated burrow.compose.yml from the Dockerfile (the container must listen on $PORT)");
-            }
+        save_status(&host, &app, p.kind, None, &format!("failed {}", now()), s.new_known.clone());
+        return Err(e);
+    }
+    job.committed.store(true, Ordering::SeqCst);
+
+    let started: Result<()> = async {
+        step(&s.h, &job, "Switch to the new release", &switch_cmd(&base, &rel_dir), 30).await?;
+        if p.kind == AppKind::Static || !app.domain.trim().is_empty() {
+            write_caddy_site(&s, &job, &app, &caddy_site(&app, p.kind, &base, &p.static_root)).await?;
         }
-        _ => {
-            if let Some(i) = &p.install {
-                step(&s.h, &job, "Install dependencies", &in_rel(i), 900).await?;
-            }
-            if let Some(b) = &p.build {
-                step(&s.h, &job, "Build", &in_rel(b), 900).await?;
-            }
-        }
+        step(&s.h, &job, "Start", &start_cmd(&app, p.kind, &base, p.compose_file.as_deref()), 900).await?;
+        Ok(())
     }
-
-    if matches!(p.kind, AppKind::Node | AppKind::Python) {
-        let eco = ecosystem(&app, &base, p.start.as_deref().unwrap_or("npm start"), p.kind == AppKind::Python);
-        write_remote(&s.sftp, &format!("{base}/shared/ecosystem.config.cjs"), eco.as_bytes()).await?;
-    }
-    run(&s.h, &snapshot_config_cmd(&base, &rel_dir), 20).await?;
-
-    step(&s.h, &job, "Switch to the new release", &switch_cmd(&base, &rel_dir), 30).await?;
-    if p.kind == AppKind::Static || !app.domain.trim().is_empty() {
-        write_caddy_site(&s, &job, &app, &caddy_site(&app, p.kind, &base, &p.static_root)).await?;
-    }
-    let start = start_cmd(&app, p.kind, &base, p.compose_file.as_deref());
-    let started = step(&s.h, &job, "Start", &start, 900).await;
-
+    .await;
     // static sites behind a domain are served on 443 by Caddy, not on the port
     let check_port = !(p.kind == AppKind::Static && !app.domain.trim().is_empty());
     let (ok, code) = if started.is_err() {
         (false, "start failed".to_string())
     } else if check_port {
         job.log(format!("> Health check http://127.0.0.1:{}{}", app.port, health_path(&app)));
-        health(&s, app.port, health_path(&app), 45).await
+        health(&s, app.port, health_path(&app), 45, strict(&app, p.kind)).await
     } else {
         (true, "skipped".into())
     };
@@ -762,10 +890,13 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
         let logs = app_logs_raw(&s, &app, p.kind, 40).await;
         job.log("App logs:");
         job.log(logs.clone());
-        let mut msg = format!("The app did not come up on port {} (last answer: {code}).", app.port);
+        let mut msg = if started.is_err() { "The app did not start.".to_string() } else { format!("The app did not come up on port {} (last answer: {code}).", app.port) };
         if !previous.is_empty() && previous != rel_dir {
             job.log("> Rolling back to the previous release");
             let _ = run(&s.h, &format!("{} && rm -rf {qrel}; {}", switch_cmd(&base, &previous), restore_config_cmd(&base, &previous)), 60).await;
+            if p.kind == AppKind::Static || !app.domain.trim().is_empty() {
+                let _ = write_caddy_site(&s, &job, &app, &caddy_site(&app, p.kind, &base, &p.static_root)).await;
+            }
             let back = start_cmd(&app, p.kind, &base, compose_file_in_current(&s, &base).await.as_deref());
             let _ = run(&s.h, &back, 600).await;
             msg.push_str(&format!(" Rolled back to {}.", previous.rsplit('/').next().unwrap_or(&previous)));
@@ -792,22 +923,23 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
 }
 
 fn save_status(host: &Host, app: &AppDef, kind: AppKind, release: Option<&str>, status: &str, known: Option<model::KnownHost>) {
-    let mut v = Vault::load();
-    if let Some(k) = known {
-        if !v.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
-            v.known_hosts.push(k);
+    let _ = Vault::change(|v| {
+        if let Some(k) = known {
+            if !v.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
+                v.known_hosts.push(k);
+            }
         }
-    }
-    if let Some(a) = v.apps.iter_mut().find(|a| a.id == app.id) {
-        a.detected_kind = kind;
-        a.last_deploy = now();
-        a.last_status = status.to_string();
-        if let Some(r) = release {
-            a.current_release = r.to_string();
+        if let Some(a) = v.apps.iter_mut().find(|a| a.id == app.id) {
+            a.detected_kind = kind;
+            a.last_deploy = now();
+            a.last_status = status.to_string();
+            if let Some(r) = release {
+                a.current_release = r.to_string();
+            }
         }
-    }
-    v.record_history(host, "Deploy", true);
-    let _ = v.save();
+        v.record_history(host, "Deploy", true);
+        Ok(())
+    });
 }
 
 fn kind_of(app: &AppDef) -> AppKind {
@@ -839,7 +971,7 @@ pub async fn status(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
         AppKind::Compose => json!({"containers": run(&s.h, &format!("docker compose -p {slug} ps 2>&1"), 30).await?.stdout}),
         _ => json!({"server": "caddy"}),
     };
-    let (up, code) = health(&s, app.port, health_path(app), 4).await;
+    let (up, code) = health(&s, app.port, health_path(app), 4, strict(app, kind)).await;
     Ok(json!({"app": app.name, "kind": kind.label(), "host": host.display_name(), "folder": base, "current_release": current, "releases": releases,
         "process": process, "responding": up, "http_status": code, "domain": app.domain, "last_deploy": app.last_deploy, "last_status": app.last_status}))
 }
@@ -862,7 +994,7 @@ pub async fn restart(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> 
     if r.exit_code != Some(0) {
         bail!("restart failed: {}", r.stderr.trim());
     }
-    let (up, code) = health(&s, app.port, health_path(app), 30).await;
+    let (up, code) = health(&s, app.port, health_path(app), 30, strict(app, kind)).await;
     Ok(json!({"restarted": app.name, "responding": up, "http_status": code}))
 }
 
@@ -880,7 +1012,7 @@ pub async fn rollback(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, to: 
     step(&s.h, &job, &format!("Switch to {target}"), &format!("{} && {}", switch_cmd(&base, &target_dir), restore_config_cmd(&base, &target_dir)), 30).await?;
     let compose = if kind == AppKind::Compose { compose_file_in_current(&s, &base).await } else { None };
     step(&s.h, &job, "Restart", &start_cmd(&app, kind, &base, compose.as_deref()), 600).await?;
-    let (up, code) = health(&s, app.port, health_path(&app), 30).await;
+    let (up, code) = health(&s, app.port, health_path(&app), 30, strict(&app, kind)).await;
     save_status(&host, &app, kind, Some(&target), if up { "ok (rolled back)" } else { "rolled back, not responding" }, None);
     Ok(json!({"app": app.name, "now_running": target, "responding": up, "http_status": code}))
 }
@@ -915,8 +1047,7 @@ pub async fn apply_env(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value
     if run(&s.h, &format!("[ -d {} ]", qp(&base, "/current")), 20).await?.exit_code != Some(0) {
         return Ok(json!({"saved": true, "note": "Not deployed yet; the variables are used on the next deploy."}));
     }
-    write_remote(&s.sftp, &format!("{base}/shared/.env"), env_file(app).as_bytes()).await?;
-    run(&s.h, &format!("chmod 600 {}", qp(&base, "/shared/.env")), 20).await?;
+    write_secret(&s.h, &s.sftp, &format!("{base}/shared/.env"), env_file(app).as_bytes()).await?;
     let cmd = match kind {
         AppKind::Node | AppKind::Python => {
             let eco_path = format!("{base}/shared/ecosystem.config.cjs");
@@ -928,18 +1059,26 @@ pub async fn apply_env(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value
                 .and_then(|j| serde_json::from_str::<Value>(j.trim().trim_end_matches(';')).ok())
                 .and_then(|v| v["apps"][0]["burrow_start"].as_str().map(String::from))
                 .unwrap_or_else(|| "npm start".into());
-            write_remote(&s.sftp, &eco_path, ecosystem(app, &base, &start, kind == AppKind::Python).as_bytes()).await?;
+            write_secret(&s.h, &s.sftp, &eco_path, ecosystem(app, &base, &start, kind == AppKind::Python).as_bytes()).await?;
             start_cmd(app, kind, &base, None)
         }
-        AppKind::Compose => format!("cd {} && docker compose -p {} up -d", qp(&base, "/current"), app.slug()),
+        AppKind::Compose => {
+            let file = compose_file_in_current(&s, &base).await.unwrap_or_else(|| "burrow.compose.yml".into());
+            format!("cd {} && docker compose -p {} -f {} --env-file .env up -d", qp(&base, "/current"), app.slug(), q(&file))
+        }
         _ => "true".into(),
     };
     let current = run(&s.h, &format!("readlink {}", qp(&base, "/current")), 20).await?.stdout.trim().to_string();
     if !current.is_empty() {
         run(&s.h, &snapshot_config_cmd(&base, &current), 20).await?;
     }
-    run(&s.h, &cmd, 600).await?;
-    let (up, code) = health(&s, app.port, health_path(app), 30).await;
+    let r = run(&s.h, &cmd, 600).await?;
+    if r.exit_code != Some(0) {
+        let err = if r.stderr.trim().is_empty() { r.stdout } else { r.stderr };
+        let last: Vec<&str> = err.trim().lines().collect();
+        bail!("The variables are saved on the server, but the app did not restart: {}", last[last.len().saturating_sub(6)..].join("\n"));
+    }
+    let (up, code) = health(&s, app.port, health_path(app), 30, strict(app, kind)).await;
     Ok(json!({"saved": true, "restarted": app.name, "responding": up, "http_status": code}))
 }
 
@@ -1058,6 +1197,7 @@ pub async fn prepare_server(job: Arc<Job>, host: Host, vault: Vault, components:
 /// deleting remote files that no longer exist locally.
 pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str, delete: bool) -> Result<Value> {
     let files = collect_files(local)?;
+    let count = files.len();
     let s = open(host, vault).await?;
     let remote = remote.trim();
     let remote = if remote == "~" {
@@ -1095,30 +1235,43 @@ pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str,
     let mut bytes = 0u64;
     if !changed.is_empty() {
         // one archive for all changed files is far faster than file-by-file SFTP
-        let archive = pack(&changed)?;
+        let archive = pack(changed.clone()).await?;
         bytes = archive.len() as u64;
         write_remote(&s.sftp, &format!("{remote}/.burrow-sync.tgz"), &archive).await?;
-        let r = run(&s.h, &format!("cd {} && tar -xzmf .burrow-sync.tgz && rm -f .burrow-sync.tgz", q(&remote)), 300).await?;
+        let r = run(&s.h, &format!("cd {} && tar -xzmf .burrow-sync.tgz; C=$?; rm -f .burrow-sync.tgz; exit $C", q(&remote)), 300).await?;
         if r.exit_code != Some(0) {
             bail!("unpacking failed: {}", r.stderr.trim());
         }
     }
     let mut deleted = vec![];
+    let trash = format!("{}/.burrow-trash/{}", s.home, chrono::Local::now().format("%Y%m%d-%H%M%S"));
     if delete {
         let local_set: std::collections::HashSet<&str> = files.iter().map(|(r, _)| r.as_str()).collect();
         let ig = Ignore::load(local);
         for p in remote_files.keys() {
-            if !local_set.contains(p.as_str()) && !ig.ignored(p, false) && !p.starts_with(".burrow") {
+            if !local_set.contains(p.as_str()) && !ig.ignored_path(p) && !p.starts_with(".burrow") {
                 deleted.push(p.clone());
             }
         }
+        deleted.sort();
         for chunk in deleted.chunks(200) {
             let args: Vec<String> = chunk.iter().map(|p| q(p)).collect();
-            run(&s.h, &format!("cd {} && rm -f {}", q(&remote), args.join(" ")), 120).await?;
+            let cmd = format!("cd {} && T={} && for f in {}; do mkdir -p -- \"$T/$(dirname -- \"$f\")\" && mv -- \"./$f\" \"$T/$f\" || exit 1; done", q(&remote), q(&trash), args.join(" "));
+            let r = run(&s.h, &cmd, 120).await?;
+            if r.exit_code != Some(0) {
+                bail!("Uploaded {} file(s), but could not move the old ones to {trash}: {}", changed.len(), r.stderr.trim());
+            }
         }
+        let _ = run(&s.h, "find ~/.burrow-trash -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} +", 60).await;
     }
-    Ok(json!({"remote": remote, "files_checked": files.len(), "uploaded": changed.len(), "upload_size": human(bytes), "deleted": deleted.len(),
-        "uploaded_files": changed.iter().take(50).map(|(r, _)| r.clone()).collect::<Vec<_>>()}))
+    let mut out = json!({"remote": remote, "files_checked": count, "uploaded": changed.len(), "upload_size": human(bytes), "deleted": deleted.len(),
+        "uploaded_files": changed.iter().take(50).map(|(r, _)| r.clone()).collect::<Vec<_>>()});
+    if !deleted.is_empty() {
+        out["deleted_files"] = json!(deleted.iter().take(200).collect::<Vec<_>>());
+        out["moved_to"] = json!(trash);
+        out["note"] = json!("Deleted files were moved to moved_to on the server and are removed for good after 14 days.");
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1148,6 +1301,37 @@ mod tests {
         assert!(ig.ignored("build", true));
         assert!(!ig.ignored("src/build", true));
         assert!(!ig.ignored("src/main.rs", false));
+    }
+
+    #[test]
+    fn files_in_ignored_folders_are_left_alone() {
+        let dir = std::env::temp_dir().join(format!("burrow-ignore-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitignore"), "/uploads/\n*.log\n").unwrap();
+        let ig = Ignore::load(&dir);
+        for p in ["uploads/2024/cat.jpg", "node_modules/x/index.js", ".git/config", "a/b/app.log", ".env.production", "certs/site.pem"] {
+            assert!(ig.ignored_path(p), "{p}");
+        }
+        for p in ["index.html", "src/uploads.js", ".env.example"] {
+            assert!(!ig.ignored_path(p), "{p}");
+        }
+        std::fs::write(dir.join(".env.production"), "A=1").unwrap();
+        std::fs::write(dir.join(".npmrc"), "//registry.npmjs.org/:_authToken=x").unwrap();
+        std::fs::write(dir.join("index.html"), "x").unwrap();
+        let names = || collect_files(&dir).unwrap().into_iter().map(|f| f.0).collect::<Vec<_>>();
+        assert_eq!(names(), [".gitignore", "index.html"]);
+        assert_eq!(left_out(&dir), [".env.production", ".npmrc"]);
+        std::fs::write(dir.join(".burrowignore"), "!.env.production\n").unwrap();
+        std::fs::write(dir.join(".npmrc"), "legacy-peer-deps=true").unwrap();
+        assert!(names().contains(&".env.production".to_string()) && names().contains(&".npmrc".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn static_sites_hide_dotfiles_and_need_a_real_answer() {
+        let site = caddy_site(&AppDef { domain: "a.example.com".into(), ..Default::default() }, AppKind::Static, "/srv/a", "");
+        assert!(site.contains("path */.*") && site.contains("respond @hidden 404") && site.matches('{').count() == site.matches('}').count());
+        assert!(answers(404, false) && !answers(404, true) && !answers(403, true) && answers(301, true) && !answers(500, false) && !answers(0, false));
     }
 
     #[test]
