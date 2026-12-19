@@ -7,17 +7,38 @@ use sha2::Digest;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub const PORT: u16 = 47923;
-const MAGIC: &str = "burrow-sync-1";
+const MAGIC: &str = "burrow-sync-2";
+const MAGIC_ANY: &str = "burrow-sync-";
+const MAX_TRIES: u32 = 30;
+const TRIES_WINDOW: Duration = Duration::from_secs(600);
 const SALT: &[u8] = b"burrow-lan-sync-v1";
 const MAX_FRAME: u32 = 32 * 1024 * 1024;
 const LOCAL_SETTINGS: [&str; 7] = ["sync", "last_seen_version", "external_editor", "agent", "agent_chat", "alerts", "backup_dir"];
-const LOCAL_HOST_FIELDS: [&str; 2] = ["agent_access", "agent_read_only"];
+const REFERENCES: [(&str, &str, &str); 6] = [
+    ("hosts", "key_id", "keys"),
+    ("hosts", "jump_host", "hosts"),
+    ("hosts", "startup_snippet", "snippets"),
+    ("forwards", "host_id", "hosts"),
+    ("apps", "host_id", "hosts"),
+    ("backups", "host_id", "hosts"),
+];
+
+fn local_fields(c: &str) -> &'static [&'static str] {
+    match c {
+        "hosts" => &["agent_access", "agent_read_only", "last_connected", "connect_count"],
+        "apps" => &["local_path"],
+        "backups" => &["every_hours", "last_at", "last_ok", "last_note"],
+        _ => &[],
+    }
+}
+
 const MAX_PROBES: usize = 16;
 const FAR: &str = "1.1.1.1";
 const COMMON_NETS: [[u8; 3]; 19] = [
@@ -41,7 +62,7 @@ const COMMON_NETS: [[u8; 3]; 19] = [
     [10, 10, 10],
     [172, 16, 0],
 ];
-pub const COLLECTIONS: [&str; 7] = ["hosts", "keys", "snippets", "forwards", "apps", "known_hosts", "settings"];
+pub const COLLECTIONS: [&str; 8] = ["keys", "hosts", "snippets", "forwards", "apps", "backups", "known_hosts", "settings"];
 
 pub type Items = BTreeMap<String, BTreeMap<String, Value>>;
 pub type Hashes = BTreeMap<String, BTreeMap<String, String>>;
@@ -83,6 +104,7 @@ pub fn items_of(v: &Vault) -> Items {
     out.insert("snippets".into(), list(&v.snippets, |x| x.id.clone()));
     out.insert("forwards".into(), list(&v.forwards, |x| x.id.clone()));
     out.insert("apps".into(), list(&v.apps, |x| x.id.clone()));
+    out.insert("backups".into(), list(&v.backups, |x| x.id.clone()));
     out.insert("known_hosts".into(), list(&v.known_hosts, known_id));
     out.insert("settings".into(), [("settings".to_string(), shared_settings(&v.settings))].into_iter().collect());
     out
@@ -93,14 +115,23 @@ pub fn data_of(v: &Vault) -> SyncData {
     SyncData { saved_at, items: items_of(v), based_on: String::new() }
 }
 
-fn rebuild<T: Clone + DeserializeOwned>(cur: &[T], id: impl Fn(&T) -> String, new: Option<&BTreeMap<String, Value>>) -> Vec<T> {
-    let Some(new) = new else { return cur.to_vec() };
+fn rebuild<T: Clone + Serialize + DeserializeOwned>(c: &str, cur: &[T], id: impl Fn(&T) -> String, items: &Items) -> Vec<T> {
+    let Some(new) = items.get(c) else { return cur.to_vec() };
     let mut out = vec![];
     let mut used = HashSet::new();
     for x in cur {
         let k = id(x);
         if let Some(val) = new.get(&k) {
-            out.push(serde_json::from_value(val.clone()).unwrap_or_else(|_| x.clone()));
+            let mut val = val.clone();
+            if let (Value::Object(to), Ok(Value::Object(from))) = (&mut val, serde_json::to_value(x)) {
+                for f in local_fields(c) {
+                    let keep = from.get(*f).filter(|v| *f != "local_path" || v.as_str().is_some_and(|s| !s.is_empty()));
+                    if let Some(v) = keep {
+                        to.insert(f.to_string(), v.clone());
+                    }
+                }
+            }
+            out.push(serde_json::from_value(val).unwrap_or_else(|_| x.clone()));
             used.insert(k);
         }
     }
@@ -115,19 +146,21 @@ fn rebuild<T: Clone + DeserializeOwned>(cur: &[T], id: impl Fn(&T) -> String, ne
 }
 
 pub fn apply_items(v: &mut Vault, items: &Items) {
-    let agents: HashMap<String, (bool, bool)> = v.hosts.iter().map(|h| (h.id.clone(), (h.agent_access, h.agent_read_only))).collect();
-    v.hosts = rebuild(&v.hosts, |x| x.id.clone(), items.get("hosts"));
-    for h in &mut v.hosts {
-        if let Some(&(access, read_only)) = agents.get(&h.id) {
-            h.agent_access = access;
-            h.agent_read_only = read_only;
-        }
+    let before = v.hosts.clone();
+    v.hosts = rebuild("hosts", &v.hosts, |x| x.id.clone(), items);
+    for h in v.hosts.iter_mut().filter(|h| !before.iter().any(|b| b.id == h.id)) {
+        model::limit_like(&before, h);
     }
-    v.keys = rebuild(&v.keys, |x| x.id.clone(), items.get("keys"));
-    v.snippets = rebuild(&v.snippets, |x| x.id.clone(), items.get("snippets"));
-    v.forwards = rebuild(&v.forwards, |x| x.id.clone(), items.get("forwards"));
-    v.apps = rebuild(&v.apps, |x| x.id.clone(), items.get("apps"));
-    v.known_hosts = rebuild(&v.known_hosts, known_id, items.get("known_hosts"));
+    v.keys = rebuild("keys", &v.keys, |x| x.id.clone(), items);
+    v.snippets = rebuild("snippets", &v.snippets, |x| x.id.clone(), items);
+    v.forwards = rebuild("forwards", &v.forwards, |x| x.id.clone(), items);
+    v.apps = rebuild("apps", &v.apps, |x| x.id.clone(), items);
+    let known: HashSet<String> = v.backups.iter().map(|b| b.id.clone()).collect();
+    v.backups = rebuild("backups", &v.backups, |x| x.id.clone(), items);
+    for b in v.backups.iter_mut().filter(|b| !known.contains(&b.id)) {
+        b.every_hours = 0;
+    }
+    v.known_hosts = rebuild("known_hosts", &v.known_hosts, known_id, items);
     if let Some(Value::Object(new)) = items.get("settings").and_then(|m| m.get("settings")) {
         let mut merged = new.clone();
         if let Value::Object(cur) = serde_json::to_value(&v.settings).unwrap_or(Value::Null) {
@@ -145,11 +178,11 @@ pub fn apply_items(v: &mut Vault, items: &Items) {
 }
 
 fn hash_value(c: &str, v: &Value) -> String {
-    let bytes = match (c, v) {
-        ("hosts", Value::Object(m)) => {
+    let bytes = match v {
+        Value::Object(m) if !local_fields(c).is_empty() => {
             let mut m = m.clone();
-            for f in LOCAL_HOST_FIELDS {
-                m.remove(f);
+            for f in local_fields(c) {
+                m.remove(*f);
             }
             serde_json::to_vec(&m)
         }
@@ -200,9 +233,122 @@ fn identity(c: &str, v: &Value) -> Option<String> {
         "hosts" => format!("{}|{}|{}", f("address"), f("port"), f("username")),
         "keys" if v.get("fingerprint").and_then(|x| x.as_str()).is_some_and(|x| !x.is_empty()) => f("fingerprint"),
         "forwards" => format!("{}|{}|{}|{}|{}", f("host_id"), f("kind"), f("bind_port"), f("dest_host"), f("dest_port")),
+        "apps" => format!("{}|{}", f("host_id"), f("name")),
+        "backups" => format!("{}|{}|{}|{}", f("host_id"), f("kind"), f("target"), f("container")),
         _ => return None,
     };
     Some(key)
+}
+
+pub type Renames = Vec<(&'static str, String, String)>;
+
+fn rename(items: &mut Items, c: &str, from: &str, to: &str) {
+    if let Some(m) = items.get_mut(c) {
+        if let Some(mut v) = m.remove(from) {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("id".into(), Value::from(to));
+            }
+            m.insert(to.to_string(), v);
+        }
+    }
+    for (holder, field, target) in REFERENCES {
+        if target != c {
+            continue;
+        }
+        for v in items.get_mut(holder).into_iter().flat_map(|m| m.values_mut()) {
+            if v.get(field).and_then(|x| x.as_str()) == Some(from) {
+                v[field] = Value::from(to);
+            }
+        }
+    }
+}
+
+fn likeness(a: &Value, b: &Value) -> usize {
+    match (a.as_object(), b.as_object()) {
+        (Some(a), Some(b)) => a.iter().filter(|(k, v)| b.get(*k) == Some(v)).count(),
+        _ => 0,
+    }
+}
+
+pub fn line_up(local: &mut Items, remote: &mut Items, base: Option<&Hashes>) -> Renames {
+    let mut out = vec![];
+    for c in COLLECTIONS {
+        let empty = BTreeMap::new();
+        let l = local.get(c).unwrap_or(&empty);
+        let r = remote.get(c).unwrap_or(&empty);
+        let known = |id: &String| base.and_then(|b| b.get(c)).is_some_and(|b| b.contains_key(id));
+        let mut free: Vec<(&String, &Value)> = l.iter().filter(|(id, _)| !r.contains_key(*id) && !known(id)).collect();
+        let mut pairs = vec![];
+        for (rid, rv) in r.iter().filter(|(id, _)| !l.contains_key(*id) && !known(id)) {
+            let Some(key) = identity(c, rv) else { continue };
+            let best = free.iter().enumerate().filter(|(_, (_, lv))| identity(c, lv).as_ref() == Some(&key)).max_by_key(|(_, (_, lv))| likeness(lv, rv)).map(|(i, _)| i);
+            if let Some(i) = best {
+                pairs.push((free.remove(i).0.clone(), rid.clone()));
+            }
+        }
+        for (lid, rid) in pairs {
+            if lid < rid {
+                rename(remote, c, &rid, &lid);
+            } else {
+                rename(local, c, &lid, &rid);
+                out.push((c, lid, rid));
+            }
+        }
+    }
+    out
+}
+
+pub fn rename_in_vault(v: &mut Vault, renames: &Renames) {
+    let swap = |x: &mut String, from: &str, to: &str| {
+        if x == from {
+            *x = to.to_string();
+        }
+    };
+    for (c, from, to) in renames {
+        match *c {
+            "hosts" => {
+                for h in &mut v.hosts {
+                    swap(&mut h.id, from, to);
+                    swap(&mut h.jump_host, from, to);
+                }
+                v.forwards.iter_mut().for_each(|f| swap(&mut f.host_id, from, to));
+                v.apps.iter_mut().for_each(|a| swap(&mut a.host_id, from, to));
+                v.backups.iter_mut().for_each(|b| swap(&mut b.host_id, from, to));
+                v.history.iter_mut().for_each(|h| swap(&mut h.host_id, from, to));
+                v.settings.alerts.skip_hosts.iter_mut().for_each(|h| swap(h, from, to));
+            }
+            "keys" => {
+                v.keys.iter_mut().for_each(|k| swap(&mut k.id, from, to));
+                v.hosts.iter_mut().for_each(|h| swap(&mut h.key_id, from, to));
+            }
+            "snippets" => {
+                v.snippets.iter_mut().for_each(|s| swap(&mut s.id, from, to));
+                v.hosts.iter_mut().for_each(|h| swap(&mut h.startup_snippet, from, to));
+            }
+            "forwards" => v.forwards.iter_mut().for_each(|x| swap(&mut x.id, from, to)),
+            "apps" => v.apps.iter_mut().for_each(|x| swap(&mut x.id, from, to)),
+            "backups" => v.backups.iter_mut().for_each(|x| swap(&mut x.id, from, to)),
+            _ => {}
+        }
+    }
+}
+
+fn fill_blanks(winner: &Value, other: &Value) -> Value {
+    let mut out = winner.clone();
+    if let (Some(o), Some(from)) = (out.as_object_mut(), other.as_object()) {
+        for (k, v) in from {
+            let blank = match o.get(k) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.is_empty(),
+                Some(Value::Array(a)) => a.is_empty(),
+                _ => false,
+            };
+            if blank {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    out
 }
 
 pub fn merge(local: &Items, remote: &Items, base: Option<&Hashes>, remote_newer: bool) -> (Items, Summary) {
@@ -225,13 +371,12 @@ pub fn merge(local: &Items, remote: &Items, base: Option<&Hashes>, remote_newer:
                     } else if before == Some(&lh) {
                         merged.insert(id.clone(), rv.clone());
                         sum.updated += 1;
-                    } else if remote_newer {
-                        merged.insert(id.clone(), rv.clone());
-                        sum.updated += 1;
-                        sum.conflicts += 1;
                     } else {
-                        merged.insert(id.clone(), lv.clone());
+                        let (winner, other) = if remote_newer { (rv, lv) } else { (lv, rv) };
+                        let picked = if before.is_none() && c != "settings" { fill_blanks(winner, other) } else { winner.clone() };
+                        sum.updated += (hash_value(c, &picked) != lh) as usize;
                         sum.conflicts += 1;
+                        merged.insert(id.clone(), picked);
                     }
                 }
                 (Some(lv), None) => {
@@ -243,9 +388,6 @@ pub fn merge(local: &Items, remote: &Items, base: Option<&Hashes>, remote_newer:
                 }
                 (None, Some(rv)) => {
                     if before.is_some() && before == Some(&hash_value(c, rv)) {
-                        continue;
-                    }
-                    if before.is_none() && identity(c, rv).is_some_and(|k| l.values().any(|lv| identity(c, lv).as_ref() == Some(&k))) {
                         continue;
                     }
                     merged.insert(id.clone(), rv.clone());
@@ -321,13 +463,49 @@ fn nonce16() -> String {
 #[derive(Serialize, Deserialize)]
 struct Hello {
     hello: String,
-    cn: String,
+    share: String,
+}
+
+struct Handshake {
+    state: spake2::Spake2<spake2::Ed25519Group>,
+    share: Vec<u8>,
+}
+
+impl Handshake {
+    fn start(password: &[u8; 32]) -> Handshake {
+        let (state, share) = spake2::Spake2::<spake2::Ed25519Group>::start_symmetric(&spake2::Password::new(password), &spake2::Identity::new(MAGIC.as_bytes()));
+        Handshake { state, share }
+    }
+
+    fn hello(&self) -> Result<Vec<u8>> {
+        use base64::Engine;
+        Ok(serde_json::to_vec(&Hello { hello: MAGIC.into(), share: base64::engine::general_purpose::STANDARD.encode(&self.share) })?)
+    }
+
+    fn finish(self, frame: &[u8], asking: bool) -> Result<[u8; 32]> {
+        use base64::Engine;
+        let h: Hello = serde_json::from_slice(frame).map_err(|_| anyhow!("not a Burrow of the same version"))?;
+        if h.hello != MAGIC {
+            bail!("that Burrow has a different version, update both");
+        }
+        let theirs = base64::engine::general_purpose::STANDARD.decode(h.share)?;
+        if theirs == self.share {
+            bail!("the other computer answered something else");
+        }
+        let (first, second) = if asking { (&self.share, &theirs) } else { (&theirs, &self.share) };
+        let mut d = sha2::Sha256::new();
+        for part in [MAGIC.as_bytes(), first, second] {
+            d.update((part.len() as u64).to_le_bytes());
+            d.update(part);
+        }
+        d.update(self.state.finish(&theirs).map_err(|_| anyhow!("the other computer sent a broken message"))?);
+        Ok(d.finalize().into())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct Welcome {
     sn: String,
-    cn: String,
     id: String,
     name: String,
     mode: SyncMode,
@@ -359,26 +537,32 @@ pub struct Me {
 }
 
 pub enum Served {
+    Met,
+    Refused,
     Gave,
     Got(String, String, SyncData),
 }
 
 pub async fn serve_one(mut s: TcpStream, me: Me, snapshot: Option<SyncData>) -> Result<Served> {
     let first = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut s, 4096)).await.map_err(|_| anyhow!("no hello"))??;
-    let hello: Hello = serde_json::from_slice(&first)?;
-    if hello.hello != MAGIC {
-        bail!("not a Burrow");
-    }
+    let hand = Handshake::start(&me.key);
+    let mine = hand.hello()?;
+    let key = hand.finish(&first, false)?;
+    write_frame(&mut s, &mine).await?;
     let sn = nonce16();
-    let w = Welcome { sn: sn.clone(), cn: hello.cn, id: me.id.clone(), name: me.name.clone(), mode: me.mode };
-    write_frame(&mut s, &seal(&me.key, b"welcome", &serde_json::to_vec(&w)?)?).await?;
+    let w = Welcome { sn: sn.clone(), id: me.id.clone(), name: me.name.clone(), mode: me.mode };
+    write_frame(&mut s, &seal(&key, b"welcome", &serde_json::to_vec(&w)?)?).await?;
     let frame = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut s, MAX_FRAME)).await.map_err(|_| anyhow!("no request"))??;
-    let req: Request = serde_json::from_slice(&unseal(&me.key, b"request", &frame)?)?;
+    let req: Request = serde_json::from_slice(&unseal(&key, b"request", &frame)?)?;
     if req.sn != sn {
         bail!("replayed request");
     }
     let mut reply = Reply { sn, ok: false, error: String::new(), data: None };
     let out = match req.op.as_str() {
+        "hello" => {
+            reply.ok = true;
+            Some(Served::Met)
+        }
         "get" if !me.mode.serves() => {
             reply.error = format!("{} only receives data", me.name);
             None
@@ -413,28 +597,34 @@ pub async fn serve_one(mut s: TcpStream, me: Me, snapshot: Option<SyncData>) -> 
             None
         }
     };
-    write_frame(&mut s, &seal(&me.key, b"reply", &serde_json::to_vec(&reply)?)?).await?;
-    out.ok_or_else(|| anyhow!(reply.error))
+    write_frame(&mut s, &seal(&key, b"reply", &serde_json::to_vec(&reply)?)?).await?;
+    Ok(out.unwrap_or(Served::Refused))
 }
 
-pub async fn ask(addr: SocketAddr, me: &Me, op: &str, data: Option<SyncData>) -> Result<Option<SyncData>> {
-    let mut s = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await.map_err(|_| anyhow!("the other computer did not answer"))??;
-    let cn = nonce16();
-    write_frame(&mut s, &serde_json::to_vec(&Hello { hello: MAGIC.into(), cn: cn.clone() })?).await?;
-    let w: Welcome = serde_json::from_slice(&unseal(&me.key, b"welcome", &read_frame(&mut s, 64 * 1024).await?)?)?;
-    if w.cn != cn {
-        bail!("the other computer answered something else");
-    }
+async fn talk(addr: SocketAddr, me: &Me, op: &str, data: Option<SyncData>, patience: Duration) -> Result<(Welcome, Option<SyncData>)> {
+    let late = || anyhow!("the other computer did not answer");
+    let mut s = tokio::time::timeout(patience, TcpStream::connect(addr)).await.map_err(|_| late())??;
+    let hand = Handshake::start(&me.key);
+    write_frame(&mut s, &hand.hello()?).await?;
+    let answer = tokio::time::timeout(patience * 3, read_frame(&mut s, 4096)).await.map_err(|_| late())??;
+    let key = hand.finish(&answer, true)?;
+    let frame = tokio::time::timeout(patience * 3, read_frame(&mut s, 64 * 1024)).await.map_err(|_| late())??;
+    let w: Welcome = serde_json::from_slice(&unseal(&key, b"welcome", &frame)?)?;
     let req = Request { sn: w.sn.clone(), op: op.into(), id: me.id.clone(), name: me.name.clone(), data };
-    write_frame(&mut s, &seal(&me.key, b"request", &serde_json::to_vec(&req)?)?).await?;
-    let r: Reply = serde_json::from_slice(&unseal(&me.key, b"reply", &read_frame(&mut s, MAX_FRAME).await?)?)?;
+    write_frame(&mut s, &seal(&key, b"request", &serde_json::to_vec(&req)?)?).await?;
+    let frame = tokio::time::timeout(Duration::from_secs(60), read_frame(&mut s, MAX_FRAME)).await.map_err(|_| late())??;
+    let r: Reply = serde_json::from_slice(&unseal(&key, b"reply", &frame)?)?;
     if r.sn != w.sn {
         bail!("the other computer answered something else");
     }
     if !r.ok {
         bail!("{}", r.error);
     }
-    Ok(r.data)
+    Ok((w, r.data))
+}
+
+pub async fn ask(addr: SocketAddr, me: &Me, op: &str, data: Option<SyncData>) -> Result<Option<SyncData>> {
+    talk(addr, me, op, data, Duration::from_secs(5)).await.map(|(_, d)| d)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -455,12 +645,8 @@ pub struct Peer {
 }
 
 pub async fn probe(addr: SocketAddr, me: &Me) -> Result<Peer> {
-    let mut s = tokio::time::timeout(Duration::from_millis(900), TcpStream::connect(addr)).await.map_err(|_| anyhow!("no answer"))??;
-    let cn = nonce16();
-    write_frame(&mut s, &serde_json::to_vec(&Hello { hello: MAGIC.into(), cn: cn.clone() })?).await?;
-    let frame = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut s, 64 * 1024)).await.map_err(|_| anyhow!("no answer"))??;
-    let w: Welcome = serde_json::from_slice(&unseal(&me.key, b"welcome", &frame)?)?;
-    if w.cn != cn || w.id == me.id {
+    let (w, _) = talk(addr, me, "hello", None, Duration::from_millis(900)).await?;
+    if w.id == me.id {
         bail!("not another Burrow");
     }
     Ok(Peer { id: w.id, name: w.name, addr, mode: w.mode, seen: Instant::now(), scanned: true })
@@ -598,6 +784,9 @@ pub struct Inner {
     pub swept: bool,
     pub bad_addresses: Vec<String>,
     pub snap_at: Option<Instant>,
+    pub snap_of: Option<std::time::SystemTime>,
+    pub tries: HashMap<IpAddr, (u32, Instant)>,
+    pub other_version: bool,
     pub stop: Option<tokio::sync::watch::Sender<bool>>,
     pub probing: HashSet<String>,
     pub refused: HashMap<String, (SocketAddr, Instant, bool)>,
@@ -609,6 +798,16 @@ pub struct Inner {
 #[derive(Clone, Default)]
 pub struct Hub {
     pub inner: Arc<Mutex<Inner>>,
+}
+
+pub fn may_try(tries: &mut HashMap<IpAddr, (u32, Instant)>, from: IpAddr) -> bool {
+    tries.retain(|_, (_, since)| since.elapsed() < TRIES_WINDOW);
+    if tries.len() > 1000 {
+        return false;
+    }
+    let t = tries.entry(from).or_insert((0, Instant::now()));
+    t.0 += 1;
+    t.0 <= MAX_TRIES
 }
 
 pub fn device_id() -> String {
@@ -663,7 +862,7 @@ impl Hub {
     pub fn configure(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context, s: &model::SyncSettings) {
         let want = (s.enabled && s.password.chars().count() >= crate::bundle::MIN_PASSWORD).then(|| (s.password.clone(), s.mode));
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock();
             if g.config == want || g.deriving {
                 return;
             }
@@ -685,13 +884,14 @@ impl Hub {
         rt.spawn(async move {
             let key = tokio::task::spawn_blocking(move || derive(&password)).await;
             let start = {
-                let mut g = me.inner.lock().unwrap();
+                let mut g = me.inner.lock();
                 g.deriving = false;
                 match key {
                     Ok(Ok(k)) => {
                         g.me = Some(Me { key: k, id: device_id(), name: computer_name(), mode });
                         g.peers.clear();
                         g.refused.clear();
+                        g.tries.clear();
                     }
                     _ => g.error = Some("Could not prepare the sync password".into()),
                 }
@@ -713,7 +913,7 @@ impl Hub {
         let listener = match bound {
             Ok(l) => l,
             Err(e) => {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = self.inner.lock();
                 g.error = Some(format!("Could not listen for other computers: {e}"));
                 g.started = false;
                 return;
@@ -722,14 +922,14 @@ impl Hub {
         let udp = match udp_socket().and_then(|s| Ok(tokio::net::UdpSocket::from_std(s)?)) {
             Ok(u) => Arc::new(u),
             Err(e) => {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = self.inner.lock();
                 g.error = Some(format!("Could not look for other computers: {e}"));
                 g.started = false;
                 return;
             }
         };
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock();
             if !g.started || g.me.is_none() {
                 g.started = false;
                 return;
@@ -743,25 +943,36 @@ impl Hub {
         rt.spawn(async move {
             let gate = Arc::new(tokio::sync::Semaphore::new(4));
             loop {
-                let sock = tokio::select! {
+                let (sock, from) = tokio::select! {
                     _ = stop.changed() => break,
                     r = listener.accept() => match r {
-                        Ok((sock, _)) => sock,
-                        Err(_) => break,
+                        Ok(x) => x,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            continue;
+                        }
                     },
                 };
                 let Ok(permit) = gate.clone().try_acquire_owned() else { continue };
                 let (who, snap) = {
-                    let g = me.inner.lock().unwrap();
+                    let mut g = me.inner.lock();
+                    if !may_try(&mut g.tries, from.ip()) {
+                        continue;
+                    }
                     (g.me.clone(), g.snapshot.clone())
                 };
                 let Some(who) = who else { continue };
                 let (me2, ctx3) = (me.clone(), ctx2.clone());
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Ok(Ok(Served::Got(id, name, data))) = tokio::time::timeout(Duration::from_secs(60), serve_one(sock, who, snap)).await {
-                        me2.inner.lock().unwrap().events.push(Event::Incoming(id, name, data));
-                        ctx3.request_repaint();
+                    let r = tokio::time::timeout(Duration::from_secs(60), serve_one(sock, who, snap)).await;
+                    if let Ok(Ok(served)) = r {
+                        let mut g = me2.inner.lock();
+                        g.tries.remove(&from.ip());
+                        if let Served::Got(id, name, data) = served {
+                            g.events.push(Event::Incoming(id, name, data));
+                            ctx3.request_repaint();
+                        }
                     }
                 });
             }
@@ -770,7 +981,7 @@ impl Hub {
         rt.spawn(async move {
             loop {
                 let beacon = {
-                    let g = me.inner.lock().unwrap();
+                    let g = me.inner.lock();
                     g.me.as_ref().map(|m| Beacon { b: MAGIC.into(), id: m.id.clone(), port: g.port })
                 };
                 if let Some(b) = beacon.and_then(|b| serde_json::to_vec(&b).ok()) {
@@ -799,12 +1010,15 @@ impl Hub {
                     IpAddr::V4(ip) => private(ip) || ip.is_loopback(),
                     IpAddr::V6(_) => false,
                 };
+                if nearby && b.b != MAGIC && b.b.starts_with(MAGIC_ANY) {
+                    me.inner.lock().other_version = true;
+                }
                 if b.b != MAGIC || b.port == 0 || !nearby {
                     continue;
                 }
                 let addr = SocketAddr::new(from.ip(), b.port);
                 let who = {
-                    let mut g = me.inner.lock().unwrap();
+                    let mut g = me.inner.lock();
                     let Some(mine) = g.me.clone() else { continue };
                     if b.id == mine.id {
                         continue;
@@ -823,7 +1037,7 @@ impl Hub {
                 let (me2, ctx3, id) = (me.clone(), ctx2.clone(), b.id);
                 rt2.spawn(async move {
                     let r = probe(addr, &who).await;
-                    let mut g = me2.inner.lock().unwrap();
+                    let mut g = me2.inner.lock();
                     g.probing.remove(&id);
                     match r {
                         Ok(mut p) if p.id == id => {
@@ -844,7 +1058,7 @@ impl Hub {
     }
 
     pub fn peers(&self) -> Vec<Peer> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         g.peers.retain(|_, p| p.seen.elapsed() < Duration::from_secs(if p.scanned { 75 } else { 12 }));
         let mut v: Vec<Peer> = g.peers.values().cloned().collect();
         v.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
@@ -856,7 +1070,7 @@ impl Hub {
         let (hub, ctx, peer) = (self.clone(), ctx.clone(), peer.clone());
         rt.spawn(async move {
             let r = ask(peer.addr, &me, "get", None).await.and_then(|d| d.ok_or_else(|| anyhow!("nothing came back"))).map_err(|e| e.to_string());
-            let mut g = hub.inner.lock().unwrap();
+            let mut g = hub.inner.lock();
             g.busy.remove(&peer.id);
             g.events.push(Event::Fetched(peer.id, peer.name, r, then_push));
             ctx.request_repaint();
@@ -869,16 +1083,16 @@ impl Hub {
         rt.spawn(async move {
             let h = hashes(&data.items);
             let r = ask(peer.addr, &me, "push", Some(data)).await.map(|_| h).map_err(|e| e.to_string());
-            let mut g = hub.inner.lock().unwrap();
+            let mut g = hub.inner.lock();
             g.busy.remove(&peer.id);
             g.events.push(Event::Pushed(peer.id, peer.name, r));
             ctx.request_repaint();
         });
     }
 
-    pub fn scan(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context, addresses: &[String], whole_network: bool) {
+    pub fn scan(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context, addresses: &[String], whole_network: bool, wider: bool) {
         let me = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock();
             let Some(me) = g.me.clone() else { return };
             if g.scanning {
                 return;
@@ -889,7 +1103,7 @@ impl Hub {
         let mut targets: Vec<SocketAddr> = vec![];
         let mut bad = vec![];
         let ip = local_ipv4();
-        self.inner.lock().unwrap().local_ip = ip;
+        self.inner.lock().local_ip = ip;
         if let Some(ip) = ip.filter(|ip| whole_network && private(*ip)) {
             targets.extend(range(ip, 24).into_iter().filter(|a| *a != ip).map(|a| SocketAddr::new(IpAddr::V4(a), PORT)));
         }
@@ -905,18 +1119,18 @@ impl Hub {
                 }
             }
             hub.probe_all(&me, &ctx, targets, 96).await;
-            if whole_network && hub.inner.lock().unwrap().peers.is_empty() {
-                hub.inner.lock().unwrap().wide = true;
+            if wider && hub.inner.lock().peers.is_empty() {
+                hub.inner.lock().wide = true;
                 ctx.request_repaint();
                 let hops = tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(routers)).await.ok().and_then(|r| r.ok()).unwrap_or_default();
                 let found = hub.probe_all(&me, &ctx, wide_targets(ip, &hops), 128).await;
-                let mut g = hub.inner.lock().unwrap();
+                let mut g = hub.inner.lock();
                 g.wide = false;
                 if g.me.as_ref().is_some_and(|m| m.key == me.key) {
                     g.discovered.extend(found);
                 }
             }
-            let mut g = hub.inner.lock().unwrap();
+            let mut g = hub.inner.lock();
             g.scanning = false;
             g.scanned_at = Some(Instant::now());
             g.bad_addresses = bad;
@@ -935,11 +1149,11 @@ impl Hub {
             tasks.spawn(async move {
                 let _permit = gate.acquire().await.ok()?;
                 let p = probe(t, &me).await.ok()?;
-                let mut g = hub.inner.lock().unwrap();
+                let mut g = hub.inner.lock();
                 if g.me.as_ref().is_none_or(|m| m.key != me.key) {
                     return None;
                 }
-                let keep =g.peers.get(&p.id).is_some_and(|old| !old.scanned && old.seen.elapsed() < Duration::from_secs(12));
+                let keep = g.peers.get(&p.id).is_some_and(|old| !old.scanned && old.seen.elapsed() < Duration::from_secs(12));
                 if !keep {
                     g.peers.insert(p.id.clone(), p);
                 }
@@ -957,7 +1171,7 @@ impl Hub {
     }
 
     fn begin(&self, peer: &str) -> Option<Me> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         let me = g.me.clone()?;
         g.busy.insert(peer.to_string()).then_some(me)
     }
@@ -993,7 +1207,7 @@ pub fn sync_all(app: &mut crate::app::App) -> usize {
 }
 
 fn note(hub: &Hub, peer: &str, text: String, ok: bool) {
-    hub.inner.lock().unwrap().last.insert(peer.to_string(), (text, ok, chrono::Local::now()));
+    hub.inner.lock().last.insert(peer.to_string(), (text, ok, chrono::Local::now()));
 }
 
 pub fn wipes_out(local: &Items, remote: &Items, merged: &Items, sum: &Summary) -> bool {
@@ -1007,25 +1221,59 @@ pub fn wipes_out(local: &Items, remote: &Items, merged: &Items, sum: &Summary) -
     })
 }
 
+pub struct Taken {
+    pub vault: Vault,
+    pub renames: Renames,
+    pub base: Hashes,
+    pub summary: Summary,
+    pub held: usize,
+}
+
+pub fn combine(vault: &Vault, saved_at: i64, remote: &SyncData, old_base: Option<&Hashes>) -> Taken {
+    let mut local = items_of(vault);
+    let mut theirs = remote.items.clone();
+    let settled = !remote.based_on.is_empty() && remote.based_on == digest(&local);
+    let renames = line_up(&mut local, &mut theirs, if settled { None } else { old_base });
+    let own = settled.then(|| hashes(&local));
+    let base = own.as_ref().or(old_base);
+    let newer = remote.saved_at > saved_at;
+    let (mut merged, mut summary) = merge(&local, &theirs, base, newer);
+    let held = if wipes_out(&local, &theirs, &merged, &summary) { summary.removed } else { 0 };
+    if held > 0 {
+        (merged, summary) = merge(&local, &theirs, None, newer);
+    }
+    let mut out = vault.clone();
+    rename_in_vault(&mut out, &renames);
+    apply_items(&mut out, &merged);
+    Taken { vault: out, renames, base: hashes(&theirs), summary, held }
+}
+
 fn take_in(app: &mut crate::app::App, peer: &str, name: &str, remote: &SyncData) -> Summary {
     let bases = load_bases();
-    let local = data_of(&app.vault);
-    let settled = !remote.based_on.is_empty() && remote.based_on == digest(&local.items);
-    let base = if settled { Some(hashes(&local.items)) } else { bases.get(peer).cloned() };
-    let newer = remote.saved_at > local.saved_at;
-    let (mut merged, mut sum) = merge(&local.items, &remote.items, base.as_ref(), newer);
-    let held = if wipes_out(&local.items, &remote.items, &merged, &sum) { sum.removed } else { 0 };
-    if held > 0 {
-        (merged, sum) = merge(&local.items, &remote.items, None, newer);
-        app.toast(format!("{name} would have removed {held} things here, so Burrow kept them. If you really deleted them there, delete them here too."), false);
+    let saved_at = data_of(&app.vault).saved_at;
+    let t = combine(&app.vault, saved_at, remote, bases.get(peer));
+    if t.held > 0 {
+        app.toast(format!("{name} would have removed {} things here, so Burrow kept them. If you really deleted them there, delete them here too.", t.held), false);
     }
-    if sum.total() > 0 {
-        apply_items(&mut app.vault, &merged);
+    if t.summary.total() > 0 || !t.renames.is_empty() {
+        if t.summary.updated + t.summary.removed > 0 || !t.renames.is_empty() {
+            if let Err(e) = model::keep_vault_copy("before-sync") {
+                app.toast(format!("Did not take the data from {name}: a safety copy could not be saved ({e})"), false);
+                return Summary::default();
+            }
+        }
+        for (_, from, to) in t.renames.iter().filter(|r| r.0 == "hosts") {
+            crate::inventory::rename(from, to);
+            app.commands.rename_host(from, to);
+        }
+        app.vault = t.vault;
         app.save();
-        app.toast(format!("Synced with {name}: {}", sum.describe()), true);
+        if t.summary.total() > 0 {
+            app.toast(format!("Synced with {name}: {}", t.summary.describe()), true);
+        }
     }
-    save_base(peer, hashes(&remote.items));
-    sum
+    save_base(peer, t.base);
+    t.summary
 }
 
 pub fn tick(app: &mut crate::app::App) {
@@ -1035,28 +1283,36 @@ pub fn tick(app: &mut crate::app::App) {
     let s = app.vault.settings.sync.clone();
     app.sync.configure(&app.shared.rt, &app.shared.ctx, &s);
     let hub = app.sync.clone();
-    let ready = hub.inner.lock().unwrap().me.is_some();
+    let ready = hub.inner.lock().me.is_some();
     if !s.enabled || !ready {
         return;
     }
-    let due = hub.inner.lock().unwrap().snap_at.is_none_or(|t| t.elapsed() > Duration::from_secs(1));
+    let due = hub.inner.lock().snap_at.is_none_or(|t| t.elapsed() > Duration::from_secs(1));
     if due {
-        let d = data_of(&app.vault);
-        let mut g = hub.inner.lock().unwrap();
-        g.snapshot = Some(d);
-        g.snap_at = Some(Instant::now());
+        let saved = model::vault_mtime();
+        let stale = {
+            let mut g = hub.inner.lock();
+            g.snap_at = Some(Instant::now());
+            g.snapshot.is_none() || g.snap_of != saved
+        };
+        if stale {
+            let d = data_of(&app.vault);
+            let mut g = hub.inner.lock();
+            g.snapshot = Some(d);
+            g.snap_of = saved;
+        }
     }
     let (swept, scanned_at) = {
-        let g = hub.inner.lock().unwrap();
+        let g = hub.inner.lock();
         (g.swept, g.scanned_at)
     };
     if !swept {
-        hub.inner.lock().unwrap().swept = true;
-        hub.scan(&app.shared.rt, &app.shared.ctx, &s.addresses, true);
+        hub.inner.lock().swept = true;
+        hub.scan(&app.shared.rt, &app.shared.ctx, &s.addresses, true, false);
     } else if !s.addresses.is_empty() && scanned_at.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
-        hub.scan(&app.shared.rt, &app.shared.ctx, &s.addresses, false);
+        hub.scan(&app.shared.rt, &app.shared.ctx, &s.addresses, false, false);
     }
-    let found = std::mem::take(&mut hub.inner.lock().unwrap().discovered);
+    let found = std::mem::take(&mut hub.inner.lock().discovered);
     if !found.is_empty() {
         let list = &mut app.vault.settings.sync.addresses;
         let before = list.len();
@@ -1070,7 +1326,7 @@ pub fn tick(app: &mut crate::app::App) {
             app.save();
         }
     }
-    let events = std::mem::take(&mut hub.inner.lock().unwrap().events);
+    let events = std::mem::take(&mut hub.inner.lock().events);
     for e in events {
         match e {
             Event::Incoming(id, name, data) => {
@@ -1094,7 +1350,7 @@ pub fn tick(app: &mut crate::app::App) {
             }
             Event::Pushed(id, name, Ok(h)) => {
                 save_base(&id, h);
-                let prev = hub.inner.lock().unwrap().last.get(&id).filter(|l| l.1 && l.2 > chrono::Local::now() - chrono::Duration::seconds(30)).map(|l| l.0.clone());
+                let prev = hub.inner.lock().last.get(&id).filter(|l| l.1 && l.2 > chrono::Local::now() - chrono::Duration::seconds(30)).map(|l| l.0.clone());
                 note(&hub, &id, match prev {
                     Some(p) => format!("{p}; sent my data"),
                     None => "sent my data".into(),
@@ -1108,9 +1364,9 @@ pub fn tick(app: &mut crate::app::App) {
         }
     }
     if s.auto && s.mode.accepts() && app.started_at().elapsed() < Duration::from_secs(90) {
-        let todo: Vec<Peer> = hub.peers().into_iter().filter(|p| can_sync(s.mode, p) && !hub.inner.lock().unwrap().auto_done.contains(&p.id)).collect();
+        let todo: Vec<Peer> = hub.peers().into_iter().filter(|p| can_sync(s.mode, p) && !hub.inner.lock().auto_done.contains(&p.id)).collect();
         for p in todo {
-            hub.inner.lock().unwrap().auto_done.insert(p.id.clone());
+            hub.inner.lock().auto_done.insert(p.id.clone());
             sync_with(app, &p);
         }
     }
@@ -1142,6 +1398,11 @@ mod tests {
 
     #[test]
     fn same_things_are_not_doubled() {
+        let merge = |a: &Items, b: &Items, base: Option<&Hashes>, newer| {
+            let (mut a, mut b) = (a.clone(), b.clone());
+            line_up(&mut a, &mut b, base);
+            super::merge(&a, &b, base, newer)
+        };
         let mut a = Vault::starter();
         let mut b = Vault::starter();
         a.hosts.push(Host { id: "h1".into(), label: "web".into(), address: "1.2.3.4".into(), port: 22, username: "root".into(), ..Default::default() });
@@ -1154,8 +1415,6 @@ mod tests {
         let (m2, s2) = merge(&items_of(&b), &items_of(&a), None, false);
         apply_items(&mut b, &m2);
         assert_eq!(s2.added, 0);
-        let (_, s3) = merge(&items_of(&a), &items_of(&b), Some(&hashes(&items_of(&b))), false);
-        assert_eq!(s3.total(), 0);
     }
 
     #[test]
@@ -1229,6 +1488,44 @@ mod tests {
         apply_items(&mut a, &m2);
         assert_eq!(a.hosts[0].label, "database");
         assert!(!a.hosts[0].agent_access);
+    }
+
+    #[test]
+    fn two_computers_with_the_same_servers_lose_nothing() {
+        use crate::model::{AppDef, BackupJob, PortForward, SshKey};
+        let host = |id: &str, label: &str, key: &str| Host { id: id.into(), label: label.into(), address: "1.2.3.4".into(), username: "root".into(), key_id: key.into(), ..Default::default() };
+        let key = |id: &str, fp: &str| SshKey { id: id.into(), name: id.into(), fingerprint: fp.into(), private_key: "x".into(), ..Default::default() };
+        let mut a = Vault { hosts: vec![host("h9", "web", "ka")], keys: vec![key("ka", "SHA256:same")], ..Default::default() };
+        a.hosts[0].agent_access = false;
+        let mut b = Vault { hosts: vec![host("h2", "web", "kb"), host("h3", "web admin", "kc")], keys: vec![key("kb", "SHA256:same"), key("kc", "SHA256:other")], ..Default::default() };
+        b.hosts[0].password = "only here".into();
+        b.forwards.push(PortForward { id: "f1".into(), host_id: "h3".into(), ..Default::default() });
+        b.apps.push(AppDef { id: "p1".into(), name: "shop".into(), host_id: "h2".into(), local_path: "C:/b".into(), ..Default::default() });
+        b.backups.push(BackupJob { id: "j1".into(), host_id: "h2".into(), every_hours: 24, ..Default::default() });
+        let whole = |v: &Vault| {
+            let ids: HashSet<&str> = v.hosts.iter().map(|h| h.id.as_str()).collect();
+            assert_eq!((v.hosts.len(), v.keys.len(), v.forwards.len(), v.apps.len(), v.backups.len()), (2, 2, 1, 1, 1));
+            assert!(v.hosts.iter().all(|h| v.keys.iter().any(|k| k.id == h.key_id)));
+            assert!(v.forwards.iter().all(|f| ids.contains(f.host_id.as_str())));
+            assert!(v.apps.iter().all(|f| ids.contains(f.host_id.as_str())));
+            assert!(v.backups.iter().all(|f| ids.contains(f.host_id.as_str())));
+            assert!(v.hosts.iter().any(|h| h.password == "only here"));
+        };
+        let got = combine(&a, 100, &SyncData { saved_at: 50, items: items_of(&b), based_on: String::new() }, None);
+        a = got.vault;
+        whole(&a);
+        assert!(a.hosts.iter().all(|h| !h.agent_access));
+        assert_eq!(a.backups[0].every_hours, 0);
+        let back = SyncData { saved_at: 100, items: items_of(&a), based_on: digest(&items_of(&b)) };
+        b = combine(&b, 50, &back, None).vault;
+        whole(&b);
+        assert!(b.hosts.iter().all(|h| h.agent_access));
+        assert_eq!(b.backups[0].every_hours, 24);
+        assert_eq!(b.apps[0].local_path, "C:/b");
+        assert_eq!(digest(&items_of(&a)), digest(&items_of(&b)));
+        let again = combine(&a, 100, &SyncData { saved_at: 200, items: items_of(&b), based_on: String::new() }, Some(&hashes(&items_of(&a))));
+        assert_eq!(again.summary.total(), 0);
+        assert!(again.renames.is_empty());
     }
 
     #[test]
@@ -1318,6 +1615,11 @@ mod tests {
             assert!(matches!(got[0], Some(Served::Gave)));
             assert!(matches!(&got[1], Some(Served::Got(id, name, _)) if id == "cli" && name == "B"));
             assert!(got[2].is_none());
+            let limited = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+            let mut tries = HashMap::new();
+            assert!((0..MAX_TRIES).all(|_| may_try(&mut tries, limited)));
+            assert!(!may_try(&mut tries, limited));
+            assert!(may_try(&mut tries, IpAddr::V4(Ipv4Addr::LOCALHOST)));
         });
     }
 
@@ -1330,7 +1632,7 @@ mod tests {
         let hubs: Vec<Hub> = ["one", "two"].iter().map(|id| {
             let h = Hub::default();
             {
-                let mut g = h.inner.lock().unwrap();
+                let mut g = h.inner.lock();
                 g.me = Some(Me { key, id: id.to_string(), name: id.to_string(), mode: SyncMode::TwoWay });
                 g.started = true;
             }
@@ -1342,12 +1644,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
         }
         let seen: Vec<Vec<String>> = hubs.iter().map(|h| h.peers().into_iter().map(|p| format!("{} {}", p.id, p.addr)).collect()).collect();
-        let ports: Vec<u16> = hubs.iter().map(|h| h.inner.lock().unwrap().port).collect();
-        let errors: Vec<Option<String>> = hubs.iter().map(|h| h.inner.lock().unwrap().error.clone()).collect();
+        let ports: Vec<u16> = hubs.iter().map(|h| h.inner.lock().port).collect();
+        let errors: Vec<Option<String>> = hubs.iter().map(|h| h.inner.lock().error.clone()).collect();
         println!("ports {ports:?} errors {errors:?} seen {seen:?}");
-        hubs[1].scan(rt.handle(), &ctx, &["127.0.0.1".to_string()], true);
+        hubs[1].scan(rt.handle(), &ctx, &["127.0.0.1".to_string()], true, true);
         let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline && hubs[1].inner.lock().unwrap().scanning {
+        while Instant::now() < deadline && hubs[1].inner.lock().scanning {
             std::thread::sleep(Duration::from_millis(200));
         }
         println!("after scan {:?}", hubs[1].peers().into_iter().map(|p| format!("{} {} scanned={}", p.id, p.addr, p.scanned)).collect::<Vec<_>>());
@@ -1362,7 +1664,7 @@ mod tests {
         let hubs: Vec<Hub> = [("one", 3u8), ("two", 4u8)].iter().map(|(id, k)| {
             let h = Hub::default();
             {
-                let mut g = h.inner.lock().unwrap();
+                let mut g = h.inner.lock();
                 g.me = Some(Me { key: [*k; 32], id: id.to_string(), name: id.to_string(), mode: SyncMode::TwoWay });
                 g.started = true;
             }
@@ -1370,14 +1672,14 @@ mod tests {
             h
         }).collect();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && hubs[0].inner.lock().unwrap().refused.is_empty() {
+        while Instant::now() < deadline && hubs[0].inner.lock().refused.is_empty() {
             std::thread::sleep(Duration::from_millis(200));
         }
-        let refused: Vec<bool> = hubs[0].inner.lock().unwrap().refused.values().map(|r| r.2).collect();
+        let refused: Vec<bool> = hubs[0].inner.lock().refused.values().map(|r| r.2).collect();
         assert_eq!(refused, [true]);
         assert!(hubs[0].peers().is_empty());
-        let port = hubs[0].inner.lock().unwrap().port;
-        hubs[0].inner.lock().unwrap().config = Some(("x".into(), SyncMode::TwoWay));
+        let port = hubs[0].inner.lock().port;
+        hubs[0].inner.lock().config = Some(("x".into(), SyncMode::TwoWay));
         hubs[0].configure(rt.handle(), &ctx, &model::SyncSettings::default());
         std::thread::sleep(Duration::from_millis(500));
         assert!(std::net::TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500)).is_err(), "port {port} still open");

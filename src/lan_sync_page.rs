@@ -31,7 +31,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
     kit::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         kit::heading(ui, "Sync with your other computers");
-        ui.label(RichText::new("Burrows on the same network find each other and keep hosts, passwords, keys, snippets, tunnels, apps and settings the same. Everything goes straight between your computers, encrypted with the sync password, never through the internet.").size(12.0).color(pal::MUTED()));
+        ui.label(RichText::new("Burrows on the same network find each other and keep servers, passwords, keys, snippets, tunnels, apps and settings the same. Everything goes straight between your computers, encrypted with the sync password, never through the internet.").size(12.0).color(pal::MUTED()));
         ui.add_space(8.0);
         let s = &mut app.vault.settings.sync;
         changed |= ui.checkbox(&mut s.enabled, "Sync with other Burrows on this network").changed();
@@ -82,10 +82,10 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         }).size(12.0).color(pal::MUTED()));
         ui.add_space(10.0);
         let hub = app.sync.clone();
-        let (ready, deriving, scanning, wide, error, busy, last, bad, port, local_ip, wrong, unreachable) = {
-            let g = hub.inner.lock().unwrap();
+        let (ready, deriving, scanning, wide, error, busy, last, bad, port, local_ip, wrong, unreachable, other_version) = {
+            let g = hub.inner.lock();
             let recent = |want: bool| g.refused.values().filter(|(_, at, w)| *w == want && at.elapsed() < Duration::from_secs(90)).count();
-            (g.me.is_some(), g.deriving, g.scanning, g.wide, g.error.clone(), g.busy.clone(), g.last.clone(), g.bad_addresses.clone(), g.port, g.local_ip, recent(true), recent(false))
+            (g.me.is_some(), g.deriving, g.scanning, g.wide, g.error.clone(), g.busy.clone(), g.last.clone(), g.bad_addresses.clone(), g.port, g.local_ip, recent(true), recent(false), g.other_version)
         };
         let peers = hub.peers();
         ui.horizontal(|ui| {
@@ -106,7 +106,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
                 if ui.add_enabled(ready && usable > 0 && busy.is_empty(), kit::primary_button(&format!("{}  Sync now", icon::ARROWS_CLOCKWISE))).clicked() {
                     sync_all = true;
                 }
-                if ui.add_enabled(ready && !scanning, egui::Button::new(format!("{}  Look again", icon::MAGNIFYING_GLASS))).clicked() {
+                if ui.add_enabled(ready && !scanning, egui::Button::new(format!("{}  Look again", icon::MAGNIFYING_GLASS))).on_hover_text("Checks every address on this network. When nothing is found, also other home networks behind your router").clicked() {
                     scan = true;
                 }
             });
@@ -125,6 +125,9 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         }
         if wrong > 0 {
             ui.label(RichText::new(format!("{wrong} other Burrow{} on this network {} a different sync password.", if wrong == 1 { "" } else { "s" }, if wrong == 1 { "uses" } else { "use" })).size(12.0).color(pal::WARN()));
+        }
+        if other_version {
+            ui.label(RichText::new("Another computer on this network has a Burrow version that syncs differently. Update Burrow on every computer.").size(12.0).color(pal::WARN()));
         }
         if unreachable > 0 {
             ui.label(RichText::new(format!("{unreachable} other Burrow{} could not be reached. A firewall may be blocking Burrow there.", if unreachable == 1 { "" } else { "s" })).size(12.0).color(pal::WARN()));
@@ -162,7 +165,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.add_space(8.0);
         ui.collapsing(RichText::new("Computers behind another router").size(12.5), |ui| {
-            ui.label(RichText::new("Burrow finds computers connected to the same router by itself. When it finds none, it also looks behind the routers between this computer and the internet and on common home networks, and adds what it finds here. A computer behind a second router can reach your main network, but not the other way around, so let that computer do the looking. If a computer still does not show up, add its address, or a whole network like 192.168.1.0/24.").size(12.0).color(pal::MUTED()));
+            ui.label(RichText::new("Burrow finds computers connected to the same router by itself. When it finds none and you click Look again, it also looks behind the routers between this computer and the internet and on common home networks, and adds what it finds here. A computer behind a second router can reach your main network, but not the other way around, so let that computer do the looking. If a computer still does not show up, add its address, or a whole network like 192.168.1.0/24.").size(12.0).color(pal::MUTED()));
             if let Some(ip) = local_ip {
                 ui.label(RichText::new(format!("This computer is {ip}, listening on port {}.", if port == 0 { lan_sync::PORT } else { port })).size(12.0).color(pal::MUTED()));
             }
@@ -203,7 +206,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         ui.add_space(2.0);
-        ui.label(RichText::new("Agent permissions, agent chat, the editor and these sync settings stay on each computer. The first time Windows may ask to let Burrow use the network: allow it for private networks.").size(11.5).color(pal::MUTED()));
+        ui.label(RichText::new("Agent permissions, agent chat, the editor, backup schedules and these sync settings stay on each computer. Burrow keeps a copy of its data before every sync that changes something. The first time Windows may ask to let Burrow use the network: allow it for private networks.").size(11.5).color(pal::MUTED()));
     });
     if changed {
         app.dirty = true;
@@ -211,7 +214,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
     }
     if scan {
         let addrs = app.vault.settings.sync.addresses.clone();
-        app.sync.scan(&app.shared.rt, &app.shared.ctx, &addrs, true);
+        app.sync.scan(&app.shared.rt, &app.shared.ctx, &addrs, true, true);
     }
     if sync_all {
         let n = lan_sync::sync_all(app);

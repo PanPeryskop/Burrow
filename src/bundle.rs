@@ -1,5 +1,5 @@
 use crate::inventory::{self, Snapshot};
-use crate::model::{self, AppDef, HistoryEntry, Host, KnownHost, PortForward, Settings, Snippet, SshKey, Vault};
+use crate::model::{self, AppDef, BackupJob, HistoryEntry, Host, KnownHost, PortForward, Settings, Snippet, SshKey, Vault};
 use crate::undo;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -20,6 +20,7 @@ pub enum Part {
     Snippets,
     Forwards,
     Apps,
+    Backups,
     KnownHosts,
     Settings,
     History,
@@ -29,15 +30,16 @@ pub enum Part {
 }
 
 impl Part {
-    pub const ALL: [Part; 11] = [Part::Hosts, Part::Keys, Part::Snippets, Part::Forwards, Part::Apps, Part::KnownHosts, Part::Settings, Part::History, Part::Scans, Part::Changes, Part::AgentLog];
+    pub const ALL: [Part; 12] = [Part::Hosts, Part::Keys, Part::Snippets, Part::Forwards, Part::Apps, Part::Backups, Part::KnownHosts, Part::Settings, Part::History, Part::Scans, Part::Changes, Part::AgentLog];
 
     pub fn label(self) -> &'static str {
         match self {
-            Part::Hosts => "Hosts and their passwords",
+            Part::Hosts => "Servers and their passwords",
             Part::Keys => "SSH keys",
             Part::Snippets => "Snippets",
             Part::Forwards => "Tunnels",
             Part::Apps => "Apps and their environment variables",
+            Part::Backups => "Backup plans",
             Part::KnownHosts => "Known server identities",
             Part::Settings => "Settings, look and agent permissions",
             Part::History => "Connection history",
@@ -71,6 +73,7 @@ pub struct Contents {
     pub snippets: Option<Vec<Snippet>>,
     pub forwards: Option<Vec<PortForward>>,
     pub apps: Option<Vec<AppDef>>,
+    pub backups: Option<Vec<BackupJob>>,
     pub known_hosts: Option<Vec<KnownHost>>,
     pub settings: Option<Settings>,
     pub history: Option<Vec<HistoryEntry>>,
@@ -87,6 +90,7 @@ impl Contents {
             Part::Snippets => self.snippets.as_ref().map(|v| v.len()),
             Part::Forwards => self.forwards.as_ref().map(|v| v.len()),
             Part::Apps => self.apps.as_ref().map(|v| v.len()),
+            Part::Backups => self.backups.as_ref().map(|v| v.len()),
             Part::KnownHosts => self.known_hosts.as_ref().map(|v| v.len()),
             Part::Settings => self.settings.as_ref().map(|_| 1),
             Part::History => self.history.as_ref().map(|v| v.len()),
@@ -133,6 +137,9 @@ pub fn collect(v: &Vault, parts: &HashSet<Part>) -> Contents {
     }
     if has(Part::Apps) {
         c.apps = Some(v.apps.clone());
+    }
+    if has(Part::Backups) {
+        c.backups = Some(v.backups.clone());
     }
     if has(Part::KnownHosts) {
         c.known_hosts = Some(v.known_hosts.clone());
@@ -195,6 +202,9 @@ pub fn keep_hosts(c: &mut Contents, v: &Vault, chosen: &HashSet<String>) {
     if let Some(x) = c.apps.as_mut() {
         x.retain(|a| ids.contains(&a.host_id));
     }
+    if let Some(x) = c.backups.as_mut() {
+        x.retain(|b| ids.contains(&b.host_id));
+    }
     if let Some(x) = c.history.as_mut() {
         x.retain(|e| ids.contains(&e.host_id));
     }
@@ -206,10 +216,32 @@ pub fn keep_hosts(c: &mut Contents, v: &Vault, chosen: &HashSet<String>) {
     }
 }
 
-pub fn strip_passwords(c: &mut Contents) {
+pub fn strip_secrets(c: &mut Contents) {
     for h in c.hosts.iter_mut().flatten() {
         h.password.clear();
+        h.key_id.clear();
     }
+    for (_, value) in c.apps.iter_mut().flatten().flat_map(|a| &mut a.env) {
+        value.clear();
+    }
+    if let Some(s) = c.settings.as_mut() {
+        s.sync.enabled = false;
+        s.sync.password.clear();
+    }
+    c.keys = None;
+    c.changes = None;
+    c.agent_log = None;
+}
+
+const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
+
+fn unpack(plain: &[u8], limit: u64) -> Result<Vec<u8>> {
+    let mut json = vec![];
+    flate2::read::GzDecoder::new(plain).take(limit + 1).read_to_end(&mut json).context("the file is damaged")?;
+    if json.len() as u64 > limit {
+        bail!("the file unpacks to more than {} MB, so Burrow won't open it", limit / 1024 / 1024);
+    }
+    Ok(json)
 }
 
 pub fn seal(c: &Contents, password: &str) -> Result<Vec<u8>> {
@@ -239,7 +271,7 @@ pub fn open(bytes: &[u8], password: &str) -> Result<Contents> {
     let format = probe["format"].as_str().unwrap_or("");
     if format == "shellport-backup-v1" {
         let v = model::import_encrypted(text, password)?;
-        let all: HashSet<Part> = [Part::Hosts, Part::Keys, Part::Snippets, Part::Forwards, Part::Apps, Part::KnownHosts, Part::Settings, Part::History].into_iter().collect();
+        let all: HashSet<Part> = [Part::Hosts, Part::Keys, Part::Snippets, Part::Forwards, Part::Apps, Part::Backups, Part::KnownHosts, Part::Settings, Part::History].into_iter().collect();
         let mut c = Contents { scans: None, changes: None, agent_log: None, ..from_vault(v, &all) };
         c.app_version = "older Burrow".into();
         return Ok(c);
@@ -250,12 +282,11 @@ pub fn open(bytes: &[u8], password: &str) -> Result<Contents> {
     let w: Wrapper = serde_json::from_str(text)?;
     let b = base64::engine::general_purpose::STANDARD;
     let key = model::derive_key(password, &b.decode(w.salt)?)?;
+    let nonce: [u8; 24] = b.decode(w.nonce)?.try_into().map_err(|_| anyhow!("the file is damaged"))?;
     let plain = XChaCha20Poly1305::new((&key).into())
-        .decrypt(XNonce::from_slice(&b.decode(w.nonce)?), b.decode(w.data)?.as_ref())
+        .decrypt(XNonce::from_slice(&nonce), b.decode(w.data)?.as_ref())
         .map_err(|_| anyhow!("Wrong password, or the file is damaged"))?;
-    let mut json = vec![];
-    flate2::read::GzDecoder::new(&plain[..]).read_to_end(&mut json).context("the file is damaged")?;
-    Ok(serde_json::from_slice(&json)?)
+    Ok(serde_json::from_slice(&unpack(&plain, MAX_UNPACKED)?)?)
 }
 
 fn from_vault(v: Vault, parts: &HashSet<Part>) -> Contents {
@@ -269,6 +300,7 @@ fn from_vault(v: Vault, parts: &HashSet<Part>) -> Contents {
         snippets: has(Part::Snippets).then_some(v.snippets),
         forwards: has(Part::Forwards).then_some(v.forwards),
         apps: has(Part::Apps).then_some(v.apps),
+        backups: has(Part::Backups).then_some(v.backups),
         known_hosts: has(Part::KnownHosts).then_some(v.known_hosts),
         settings: has(Part::Settings).then_some(v.settings),
         history: has(Part::History).then_some(v.history),
@@ -295,7 +327,7 @@ pub struct Applied {
     pub notes: Vec<String>,
 }
 
-pub fn apply(v: &mut Vault, c: Contents, parts: &HashSet<Part>, replace: bool) -> Result<Applied> {
+pub fn apply(v: &mut Vault, mut c: Contents, parts: &HashSet<Part>, replace: bool) -> Result<Applied> {
     let has = |p: Part| parts.contains(&p);
     let mut out = Applied::default();
     macro_rules! part {
@@ -312,11 +344,17 @@ pub fn apply(v: &mut Vault, c: Contents, parts: &HashSet<Part>, replace: bool) -
             }
         };
     }
+    if !replace {
+        for h in c.hosts.iter_mut().flatten() {
+            model::limit_like(&v.hosts, h);
+        }
+    }
     part!(Part::Hosts, hosts, |a: &Host, b: &Host| a.id == b.id);
     part!(Part::Keys, keys, |a: &SshKey, b: &SshKey| a.id == b.id || (!a.fingerprint.is_empty() && a.fingerprint == b.fingerprint));
     part!(Part::Snippets, snippets, |a: &Snippet, b: &Snippet| a.id == b.id || a.name == b.name);
     part!(Part::Forwards, forwards, |a: &PortForward, b: &PortForward| a.id == b.id);
     part!(Part::Apps, apps, |a: &AppDef, b: &AppDef| a.id == b.id);
+    part!(Part::Backups, backups, |a: &BackupJob, b: &BackupJob| a.id == b.id);
     part!(Part::KnownHosts, known_hosts, |a: &KnownHost, b: &KnownHost| a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port && a.fingerprint == b.fingerprint);
     if has(Part::Settings) {
         if let Some(mut s) = c.settings {
@@ -412,7 +450,7 @@ pub fn settings_warnings(cur: &Settings, new: &Settings) -> Vec<String> {
         ("see and set passwords and private keys", a.allow_secrets, b.allow_secrets),
         ("run commands on servers", a.allow_exec, b.allow_exec),
         ("change files on servers", a.allow_file_write, b.allow_file_write),
-        ("change hosts, keys and snippets", a.allow_vault_edit, b.allow_vault_edit),
+        ("change servers, keys and snippets", a.allow_vault_edit, b.allow_vault_edit),
         ("deploy apps", a.allow_deploy, b.allow_deploy),
         ("type into your terminals", a.allow_app_control, b.allow_app_control),
     ] {
@@ -470,13 +508,45 @@ mod tests {
         };
         let mut c = collect(&v, &Part::ALL.into_iter().collect());
         keep_hosts(&mut c, &v, &["a".to_string()].into_iter().collect());
-        strip_passwords(&mut c);
         let ids: Vec<&str> = c.hosts.as_ref().unwrap().iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, ["a", "j"]);
         assert_eq!(c.keys.as_ref().unwrap().iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), ["k1", "k2"]);
         assert_eq!(c.forwards.as_ref().unwrap().len(), 1);
         assert_eq!(c.known_hosts.as_ref().unwrap().len(), 1);
-        assert!(c.hosts.unwrap().iter().all(|h| h.password.is_empty()));
+        strip_secrets(&mut c);
+        assert!(c.hosts.as_ref().unwrap().iter().all(|h| h.password.is_empty() && h.key_id.is_empty()));
+        assert!(c.keys.is_none());
+    }
+
+    #[test]
+    fn exports_without_secrets_hold_none() {
+        let mut v = sample();
+        v.hosts[0].password = "hunter2".into();
+        v.keys = vec![SshKey { private_key: "hunter2".into(), ..Default::default() }];
+        v.apps = vec![AppDef { env: vec![("TOKEN".into(), "hunter2".into())], ..Default::default() }];
+        v.settings.sync.password = "hunter2".into();
+        v.backups = vec![BackupJob { id: "b1".into(), host_id: "h1".into(), ..Default::default() }];
+        let parts: HashSet<Part> = [Part::Hosts, Part::Keys, Part::Apps, Part::Settings, Part::Backups].into_iter().collect();
+        let mut c = collect(&v, &parts);
+        assert_eq!(c.count(Part::Backups), Some(1));
+        strip_secrets(&mut c);
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(!text.contains("hunter2") && text.contains("TOKEN"), "{text}");
+    }
+
+    #[test]
+    fn crafted_files_do_not_crash() {
+        let bytes = seal(&Contents::default(), "correct horse").unwrap();
+        for nonce in ["", "AAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+            let mut w: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            w["nonce"] = serde_json::json!(nonce);
+            assert!(open(w.to_string().as_bytes(), "correct horse").is_err());
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&vec![0u8; 2_000_000]).unwrap();
+        let data = gz.finish().unwrap();
+        assert!(unpack(&data, 1_000_000).is_err());
+        assert_eq!(unpack(&data, 2_000_000).unwrap().len(), 2_000_000);
     }
 
     #[test]

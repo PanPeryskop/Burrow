@@ -1,5 +1,6 @@
 use crate::app::App;
 use crate::bundle::{self, Contents, Part};
+use crate::job::Job;
 use crate::ui::{self as kit, pal};
 use egui::{Color32, RichText, Vec2};
 use egui_phosphor::regular as icon;
@@ -12,12 +13,14 @@ pub struct BundleState {
     pub import: Option<Import>,
     pub some_hosts: bool,
     pub hosts: HashSet<String>,
-    pub no_passwords: bool,
+    pub no_secrets: bool,
+    pub export: Job<(String, u64)>,
+    pub opening: Job<Box<Contents>>,
 }
 
 impl Default for BundleState {
     fn default() -> Self {
-        BundleState { parts: Part::ALL.into_iter().collect(), pw: String::new(), pw2: String::new(), import: None, some_hosts: false, hosts: HashSet::new(), no_passwords: false }
+        BundleState { parts: Part::ALL.into_iter().collect(), pw: String::new(), pw2: String::new(), import: None, some_hosts: false, hosts: HashSet::new(), no_secrets: false, export: Job::default(), opening: Job::default() }
     }
 }
 
@@ -85,8 +88,8 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         }
-        if st.parts.contains(&Part::Hosts) {
-            ui.checkbox(&mut st.no_passwords, "Leave out server passwords");
+        if st.parts.iter().any(|p| p.secret() || matches!(p, Part::Settings | Part::Changes | Part::AgentLog)) {
+            ui.checkbox(&mut st.no_secrets, "Leave out all secrets").on_hover_text("No server passwords, private keys, values of app variables, sync password, agent changes or agent log");
         }
         ui.add_space(8.0);
         egui::Grid::new("bundle-pw").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
@@ -106,7 +109,8 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.label(RichText::new("There is no way to open the file without this password, so keep it somewhere safe.").size(11.5).color(pal::MUTED()));
         ui.add_space(8.0);
-        let ready = long && same && !st.parts.is_empty() && !(st.some_hosts && st.hosts.is_empty());
+        let busy = st.export.running();
+        let ready = !busy && long && same && !st.parts.is_empty() && !(st.some_hosts && st.hosts.is_empty());
         let mut export = false;
         let mut import = false;
         ui.horizontal(|ui| {
@@ -116,30 +120,42 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
             if ui.button(format!("{}  Import a file…", icon::DOWNLOAD_SIMPLE)).clicked() {
                 import = true;
             }
+            if busy {
+                ui.spinner();
+                ui.label(RichText::new("Packing and encrypting...").size(12.0).color(pal::MUTED()));
+            }
         });
-        if export {
-            let parts = app.pages.bundle.parts.clone();
-            let mut contents = bundle::collect(&app.vault, &parts);
-            if app.pages.bundle.some_hosts {
-                bundle::keep_hosts(&mut contents, &app.vault, &app.pages.bundle.hosts);
-            }
-            if app.pages.bundle.no_passwords {
-                bundle::strip_passwords(&mut contents);
-            }
-            match bundle::seal(&contents, &app.pages.bundle.pw) {
-                Ok(bytes) => {
-                    if let Some(p) = rfd::FileDialog::new().set_file_name(bundle::default_name()).add_filter("Burrow data", &[bundle::EXT]).save_file() {
-                        match crate::secure::write_private(&p, &bytes) {
-                            Ok(()) => {
-                                app.pages.bundle.pw.clear();
-                                app.pages.bundle.pw2.clear();
-                                app.toast(format!("Saved {} ({})", p.display(), crate::services::human_bytes(bytes.len() as u64)), true);
-                            }
-                            Err(e) => app.toast(e.to_string(), false),
-                        }
-                    }
+        if let Some(r) = app.pages.bundle.export.result() {
+            app.pages.bundle.export.reset();
+            match r {
+                Ok((path, size)) => {
+                    app.pages.bundle.pw.clear();
+                    app.pages.bundle.pw2.clear();
+                    app.toast(format!("Saved {path} ({})", crate::services::human_bytes(size)), true);
                 }
-                Err(e) => app.toast(e.to_string(), false),
+                Err(e) => app.toast(format!("Export failed: {e}"), false),
+            }
+        }
+        if export {
+            if let Some(p) = rfd::FileDialog::new().set_file_name(bundle::default_name()).add_filter("Burrow data", &[bundle::EXT]).save_file() {
+                let st = &app.pages.bundle;
+                let (parts, hosts, pw, no_secrets) = (st.parts.clone(), st.some_hosts.then(|| st.hosts.clone()), st.pw.clone(), st.no_secrets);
+                let vault = app.vault.clone();
+                st.export.start(&app.shared.rt, &app.shared.ctx, async move {
+                    tokio::task::spawn_blocking(move || {
+                        let mut contents = bundle::collect(&vault, &parts);
+                        if let Some(hosts) = hosts {
+                            bundle::keep_hosts(&mut contents, &vault, &hosts);
+                        }
+                        if no_secrets {
+                            bundle::strip_secrets(&mut contents);
+                        }
+                        let bytes = bundle::seal(&contents, &pw)?;
+                        crate::secure::write_private(&p, &bytes)?;
+                        Ok((p.display().to_string(), bytes.len() as u64))
+                    })
+                    .await?
+                });
             }
         }
         if import {
@@ -154,6 +170,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
     let next = match step {
         Import::Password { path, mut pw, mut error } => {
             let mut open = false;
+            let busy = app.pages.bundle.opening.running();
             crate::changes_page::modal(ctx, "bundle-password", |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(icon::LOCK_SIMPLE_OPEN).size(24.0).color(pal::ACCENT()));
@@ -164,15 +181,20 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.add_space(10.0);
                 ui.label("Password");
-                let r = ui.add(kit::field(&mut pw).password(true).desired_width(f32::INFINITY));
-                r.request_focus();
+                let r = ui.add_enabled(!busy, kit::field(&mut pw).password(true).desired_width(f32::INFINITY));
+                if !busy {
+                    r.request_focus();
+                }
                 if let Some(e) = &error {
                     ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!pw.is_empty(), kit::primary_button("Open")).clicked() || (!pw.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    if ui.add_enabled(!pw.is_empty() && !busy, kit::primary_button("Open")).clicked() || (!pw.is_empty() && !busy && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                         open = true;
+                    }
+                    if busy {
+                        ui.spinner();
                     }
                     if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         keep = false;
@@ -180,18 +202,24 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                 });
             });
             if open {
-                match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|b| bundle::open(&b, &pw)) {
-                    Ok(c) => {
-                        let parts = c.present().into_iter().collect();
-                        Import::Preview { path, contents: Box::new(c), parts, replace: false, confirm: false }
-                    }
-                    Err(e) => {
-                        error = Some(e.to_string());
-                        Import::Password { path, pw, error }
-                    }
+                error = None;
+                let (file, pw) = (path.clone(), pw.clone());
+                app.pages.bundle.opening.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || Ok(Box::new(bundle::open(&std::fs::read(&file)?, &pw)?))).await? });
+            }
+            if !keep {
+                app.pages.bundle.opening.reset();
+            }
+            match app.pages.bundle.opening.result() {
+                Some(Ok(contents)) => {
+                    app.pages.bundle.opening.reset();
+                    let parts = contents.present().into_iter().collect();
+                    Import::Preview { path, contents, parts, replace: false, confirm: false }
                 }
-            } else {
-                Import::Password { path, pw, error }
+                Some(Err(e)) => {
+                    app.pages.bundle.opening.reset();
+                    Import::Password { path, pw, error: Some(e) }
+                }
+                None => Import::Password { path, pw, error },
             }
         }
         Import::Preview { path, contents, mut parts, mut replace, mut confirm } => {
@@ -237,7 +265,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                 ui.radio_value(&mut replace, false, "Add to what is here (keeps everything you already have)");
                 ui.radio_value(&mut replace, true, "Replace what is here with the file's version");
                 if replace {
-                    ui.label(RichText::new("The ticked parts on this computer are overwritten. Export a backup first if you might need them.").size(12.0).color(pal::WARN()));
+                    ui.label(RichText::new("The ticked parts on this computer are overwritten. Burrow first saves a copy of your data in its vault-copies folder.").size(12.0).color(pal::WARN()));
                 }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -260,7 +288,13 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
             });
             if go {
                 keep = false;
-                match bundle::apply(&mut app.vault, *contents.clone(), &parts, replace) {
+                app.save_now();
+                let before = app.vault.clone();
+                let done = crate::model::keep_vault_copy("before-import").and_then(|_| bundle::apply(&mut app.vault, *contents.clone(), &parts, replace));
+                if done.is_err() {
+                    app.vault = before;
+                }
+                match done {
                     Ok(r) => {
                         app.save();
                         app.pages.inventory = Default::default();
