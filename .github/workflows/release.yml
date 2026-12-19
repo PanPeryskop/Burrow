@@ -9,14 +9,39 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Version matches the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          grep -qx "version = \"$v\"" Cargo.toml || { echo "Cargo.toml does not say $v"; exit 1; }
+          awk '{print $2}' CHANGELOG.md | grep -qxF "$v" || { echo "CHANGELOG.md has no section for $v"; exit 1; }
+
+      - name: Tests
+        run: cargo test --locked
+        env:
+          BURROW_DATA_DIR: ${{ runner.temp }}/burrow-data
+
   package:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +57,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
@@ -46,10 +73,11 @@ jobs:
           d="$HOME/.cache/.cargo-packager/AppImage"
           mkdir -p "$d"
           curl -fsSL -o "$d/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          echo "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f  $d/AppRun-x86_64" | sha256sum -c -
           chmod 755 "$d/AppRun-x86_64"
 
       - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+        run: cargo install cargo-packager --version 0.11.8 --locked
 
       - name: Build installers
         run: cargo packager --release --formats ${{ matrix.formats }}
@@ -77,7 +105,11 @@ jobs:
         env:
           BURROW_UPDATE_KEY: ${{ secrets.BURROW_UPDATE_KEY }}
         run: |
-          if [ -z "$BURROW_UPDATE_KEY" ]; then echo "BURROW_UPDATE_KEY is not set: the app will not auto-install this release"; exit 0; fi
+          if [ -z "$BURROW_UPDATE_KEY" ]; then
+            echo "BURROW_UPDATE_KEY is not set, so the app could not install this release"
+            [ "${GITHUB_REF_TYPE}" = tag ] && exit 1
+            exit 0
+          fi
           bin=target/release/burrow
           [ -f "$bin.exe" ] && bin="$bin.exe"
           for f in dist/*.sha256; do "$bin" --sign-update "$f"; done
@@ -92,16 +124,29 @@ jobs:
             dist/*.AppImage*
           if-no-files-found: error
 
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Release notes
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
         run: |
           v="${GITHUB_REF_NAME#v}"
           awk -v v="$v" '/^## /{p = ($2 == v)} p' CHANGELOG.md | tail -n +2 > release-notes.md
           [ -s release-notes.md ] || echo "Burrow $v" > release-notes.md
 
       - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           body_path: release-notes.md
