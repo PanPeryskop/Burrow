@@ -1,5 +1,77 @@
 # Changelog
 
+## 1.0.0
+
+### Your data is encrypted on every system
+- On macOS the key is kept in your Keychain, on Linux in your system's password store (GNOME Keyring, KWallet). Without one, Burrow asks you to choose a master password.
+- Your existing data is encrypted by itself at the first start. A readable copy is kept until Burrow has opened the encrypted file once more on a later start, and is then deleted.
+- If the key is missing, Burrow says why and changes nothing.
+- **Close AI agents that still use the old Burrow before you update on macOS or Linux.** An old Burrow can't open the encrypted data, but it doesn't damage it.
+
+### New look, made for laptops
+- The sidebar has 7 places instead of 16, and related pages are tabs at the top: tunnels, snippets and history are under **Servers**, services and server state under **Monitoring**, keys and known servers under **Security**, and chat, access and changes under **Agents**. On small screens the sidebar shrinks to icons with names.
+- Everything fits on a 14-inch laptop: lower headers and rows, more servers and files on screen, dialogs that scroll. Burrow remembers its window size and never opens larger than your screen.
+- Server cards show the address and have their own buttons for files and for all other actions. Enter in the search connects to the highlighted server.
+- Tabs shrink and scroll, and the **+** button, the search and the bell are always visible.
+- Settings are split into six sections.
+- Errors stay on screen longer, are always red and can be read again under the bell.
+
+### Asks before it is too late
+- Deleting a server, key, tunnel or snippet, clearing a log, closing a connected terminal or a tab with unfinished work, and quitting while something is running now ask first and say what is affected.
+- Running a snippet on many servers shows the list of servers, with production ones marked.
+- Typing into all terminals shows where the text goes, with a banner and a Stop button. The warning about risky commands now works there and inside tmux too, and recognizes many more commands.
+- A new server's identity is shown for you to confirm before any password is sent. When a known identity changes, Burrow explains what it means before you can accept it.
+
+### Files
+- Deleting on your computer moves files to the Recycle Bin or Trash.
+- New file, rename, move and compress never overwrite something that is already there, and copying asks before it replaces files.
+- The editor and Open in VS Code notice when the file changed on the server in the meantime. Unsaved text is not lost when saving fails. Files you edit in another program are uploaded also when the tab is in the background.
+- Uploads keep the owner, permissions and links of the file they replace. A download that could not read some files says so instead of looking complete.
+- Arrow keys, Enter, Backspace, Page Up and Page Down work in the lists. Hidden files are off by default, with a link to show them.
+- Working with big local folders no longer freezes the window.
+
+### Terminal
+- The mouse works in htop, tmux, vim and similar programs. Bold and italic text, Shift+Page Up and Shift+Page Down.
+- A selection stays on its text when new lines arrive.
+- Making the window smaller while a full screen program runs no longer closes Burrow.
+- Large output is displayed many times faster.
+- Pasted text can't secretly run commands.
+- Ctrl+K now goes to the shell. The search opens with Ctrl+Shift+K there, and you can switch it back under Settings > Terminal.
+
+### Connections
+- Servers that ask for a code or a push confirmation (two-step login) work.
+- A tunnel notices when its connection drops and connects again. Stopping it also closes the connections that go through it, and editing a running tunnel restarts it. Burrow warns you about tunnels open to your whole network.
+
+### Agents
+- Agents ask before risky actions on new installs. If you use the old default, **Never ask**, Burrow shows a question once after the update and you choose how it should work.
+- Agents can read and write- Agents can read and write files on your computer only in folders you allow, your downloads, temporary files and the folders of your apps. For other places Burrow asks, and folders with keys, passwords or startup programs are always off limits.
+- A server you blocked for agents stays blocked, also when an agent adds it again under another name.
+- The approval window shows the whole command and marks production servers.
+- Many more kinds of passwords and tokens are hidden from logs and from the AI helper.
+- Undoing a change checks the backup first and doesn't remove files that appeared later.
+
+### Apps
+- Files that look like secrets (`.env.production`, private keys, `.npmrc` with a token) are not uploaded. Add a line like `!.env.production` to `.burrowignore` if your app needs one.
+- Static sites no longer serve files whose name starts with a dot. **Deploy your static sites once more** to apply this to the ones you already have.
+- Stop a running deploy before the new version goes live.
+- Sync with delete leaves ignored files on the server alone, and keeps what it removed for 14 days.
+- **Prepare server** says what it will install as root before it starts.
+
+### Backups, security and alerts
+- Every backup is checked after it is made, and a safety copy is taken before a restore. A failed scheduled backup is tried again after an hour. Backups can be stopped.
+- The scheduled tasks editor doesn't overwrite changes someone else made on the server, and no longer mixes up your tasks with root's.
+- **Update all servers** stops at the first server where something goes wrong. Turning on the firewall no longer opens database ports.
+- Replacing a key is saved step by step, also when you leave the page.
+
+### Sync and moving
+- Syncing two computers no longer deletes or mixes up servers, keys and snippets that differ between them, and never changes what agents may do.
+- Sync has a new, safer login. **Update Burrow on all your computers**: older versions can't sync with this one.
+- **Leave out all secrets** in an export now also leaves out private keys and app secrets. Backup plans are included in exports and sync.
+
+### Other
+- Updates download on slow connections too.
+- Newer SSH library with fixes for many known security problems.
+
 ## 0.7.3
 
 ### Connecting

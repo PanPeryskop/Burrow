@@ -1,6 +1,6 @@
 [package]
 name = "burrow"
-version = "0.7.3"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.95"
 description = "SSH terminal, SFTP and tunnels with a built-in MCP server for AI agents"
@@ -10,10 +10,10 @@ repository = "https://github.com/PanPeryskop/burrow"
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "accesskit", "x11", "wayland"] }
 egui = "0.31"
-russh = "0.50"
-russh-sftp = "2"
+russh = "0.66"
+russh-sftp = "4"
 tokio = { version = "1", features = ["full"] }
-vt100 = "0.15"
+vt100 = "0.18"
 serde = { version = "1", features = ["derive"] }
 # preserve_order keeps key order when editing other apps' JSON config files
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -40,15 +40,33 @@ portable-pty = "0.9"
 futures = "0.3"
 ed25519-dalek = "2"
 shell-words = "1"
+parking_lot = "0.12"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+spake2 = "0.4"
+regex-lite = "0.1.9"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 drag = "2"
+
+[target.'cfg(not(windows))'.dependencies]
+keyring-core = "1.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1.0", features = ["rt-async-io-crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "=0.1.17"
+
+[lints.clippy]
+large_enum_variant = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
 
 [profile.release]
 lto = "thin"
@@ -58,11 +76,6 @@ strip = true
 opt-level = 1
 [profile.dev.package."*"]
 opt-level = 2
-# vt100 0.15 computes `rows - scrollback_offset` without a check, which panics
-# with overflow checks on once you scroll back more than one screen. The panic
-# poisons the parser mutex and takes down the whole app. Release builds are fine.
-[profile.dev.package.vt100]
-overflow-checks = false
 
 # Installers: `cargo packager --release` (see README).
 # Windows: NSIS setup .exe, macOS: .app + .dmg, Linux: AppImage + .deb.
