@@ -7,7 +7,8 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 pub enum UiRequest {
@@ -15,13 +16,29 @@ pub enum UiRequest {
     OpenSftp(String),
 }
 
+pub const APPROVAL_WAIT: Duration = Duration::from_secs(180);
+pub const REPEAT_MINUTES: u64 = 15;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Answer {
+    Once,
+    Repeat,
+    No,
+    Late,
+}
+
+#[derive(Clone)]
 pub struct Approval {
     pub id: u64,
     pub tool: String,
     pub summary: String,
     pub details: String,
     pub warning: String,
-    pub reply: mpsc::Sender<bool>,
+    pub hosts: String,
+    pub production: bool,
+    pub repeat: bool,
+    pub until: Instant,
+    pub reply: mpsc::Sender<Answer>,
 }
 
 pub struct Shared {
@@ -38,6 +55,10 @@ pub struct Shared {
 
 impl Shared {
     pub fn open_session(self: &Arc<Self>, host: Host, vault: Vault, by_agent: bool, initial: Option<String>, tmux: Option<String>) -> Arc<TermSession> {
+        self.open_session_with(host, vault, by_agent, initial, tmux, None)
+    }
+
+    pub fn open_session_with(self: &Arc<Self>, host: Host, vault: Vault, by_agent: bool, initial: Option<String>, tmux: Option<String>, carry: Option<crate::term::Parser>) -> Arc<TermSession> {
         let ctx = self.ctx.clone();
         let sess = ssh::spawn_session(
             &self.rt,
@@ -50,30 +71,31 @@ impl Shared {
             move || ctx.request_repaint(),
             by_agent,
             tmux,
+            carry,
         );
         if let Some(cmd) = initial {
             sess.send(format!("{cmd}\r"));
         }
-        self.sessions.lock().unwrap().push(sess.clone());
+        self.sessions.lock().push(sess.clone());
         self.ctx.request_repaint();
         sess
     }
 
-    pub fn open_local(self: &Arc<Self>, spec: crate::local::LocalSpec) -> Arc<TermSession> {
+    pub fn open_local(self: &Arc<Self>, spec: crate::local::LocalSpec, carry: Option<crate::term::Parser>) -> Arc<TermSession> {
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "burrow".into());
         let ctx = self.ctx.clone();
-        let sess = crate::local::spawn(spec, exe, self.scrollback.load(Ordering::Relaxed), move || ctx.request_repaint());
-        self.sessions.lock().unwrap().push(sess.clone());
+        let sess = crate::local::spawn(spec, exe, self.scrollback.load(Ordering::Relaxed), carry, move || ctx.request_repaint());
+        self.sessions.lock().push(sess.clone());
         self.ctx.request_repaint();
         sess
     }
 
     pub fn session(&self, id: u64) -> Option<Arc<TermSession>> {
-        self.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned()
+        self.sessions.lock().iter().find(|s| s.id == id).cloned()
     }
 
     pub fn close_session(&self, id: u64) {
-        let mut v = self.sessions.lock().unwrap();
+        let mut v = self.sessions.lock();
         if let Some(pos) = v.iter().position(|s| s.id == id) {
             let s = v.remove(pos);
             let _ = s.tx.send(ssh::TermCmd::Close);
@@ -83,7 +105,6 @@ impl Shared {
     pub fn forward_running(&self, id: &str) -> bool {
         self.forwards
             .lock()
-            .unwrap()
             .iter()
             .any(|f| f.forward.id == id && f.running.load(Ordering::Relaxed))
     }
@@ -94,14 +115,14 @@ impl Shared {
         }
         let ctx = self.ctx.clone();
         let af = ssh::start_forward(&self.rt, fwd.clone(), vault, self.events.clone(), move || ctx.request_repaint(), by_agent);
-        let mut v = self.forwards.lock().unwrap();
+        let mut v = self.forwards.lock();
         v.retain(|f| f.forward.id != fwd.id);
         v.push(af);
         Ok(())
     }
 
     pub fn stop_forward(&self, id: &str) {
-        let mut v = self.forwards.lock().unwrap();
+        let mut v = self.forwards.lock();
         for f in v.iter() {
             if f.forward.id == id {
                 f.stop.notify_one();
@@ -112,10 +133,10 @@ impl Shared {
     }
 
     pub fn forward_status(&self, id: &str) -> Option<(bool, String, usize)> {
-        self.forwards.lock().unwrap().iter().find(|f| f.forward.id == id).map(|f| {
+        self.forwards.lock().iter().find(|f| f.forward.id == id).map(|f| {
             (
                 f.running.load(Ordering::Relaxed),
-                f.status.lock().unwrap().clone(),
+                f.status.lock().clone(),
                 f.connections.load(Ordering::Relaxed),
             )
         })
@@ -140,7 +161,7 @@ pub fn start_bridge(shared: Arc<Shared>) {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let info = BridgeInfo { port, token: token.clone(), pid: std::process::id() };
     let _ = crate::secure::write_private(&model::bridge_path(), serde_json::to_string(&info).unwrap_or_default().as_bytes());
-    *shared.bridge_port.lock().unwrap() = Some(port);
+    *shared.bridge_port.lock() = Some(port);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let shared = shared.clone();
@@ -237,7 +258,7 @@ pub fn wait_idle(s: &TermSession, before: u64, idle: Duration, timeout: Duration
     loop {
         std::thread::sleep(Duration::from_millis(50));
         let got = s.output_bytes.load(Ordering::Relaxed) > before;
-        let quiet = s.last_output.lock().unwrap().elapsed() >= idle;
+        let quiet = s.last_output.lock().elapsed() >= idle;
         if got && quiet {
             return true;
         }
@@ -252,19 +273,20 @@ pub fn wait_idle(s: &TermSession, before: u64, idle: Duration, timeout: Duration
 
 fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
     match method {
+        "vault_key" => Ok(json!(crate::vault_key::for_other_process()?)),
         "status" => Ok(json!({
             "app": model::APP_NAME,
-            "open_terminals": shared.sessions.lock().unwrap().len(),
-            "active_forwards": shared.forwards.lock().unwrap().iter().filter(|f| f.running.load(Ordering::Relaxed)).count(),
+            "open_terminals": shared.sessions.lock().len(),
+            "active_forwards": shared.forwards.lock().iter().filter(|f| f.running.load(Ordering::Relaxed)).count(),
         })),
-        "list_sessions" => Ok(Value::Array(shared.sessions.lock().unwrap().iter().map(|s| session_json(s)).collect())),
+        "list_sessions" => Ok(Value::Array(shared.sessions.lock().iter().map(|s| session_json(s)).collect())),
         "open_terminal" => {
             let vault = Vault::load();
             let r = p["host"].as_str().unwrap_or("");
             let host = vault.find_host(r).cloned().ok_or_else(|| anyhow!("No saved host matches “{r}”"))?;
             let initial = p["command"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
             let s = shared.open_session(host, vault, true, initial, None);
-            shared.requests.lock().unwrap().push(UiRequest::FocusSession(s.id));
+            shared.requests.lock().push(UiRequest::FocusSession(s.id));
             // give it a moment to connect so the agent gets a useful answer
             let start = Instant::now();
             while matches!(s.state(), SessState::Connecting) && start.elapsed() < Duration::from_secs(20) {
@@ -300,6 +322,7 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
             let s = get_session(shared, p)?;
             let lines = p["scrollback_lines"].as_u64().unwrap_or(0) as usize;
             let mut v = session_json(&s);
+            v["input_line"] = json!(crate::term::input_line(s.parser.lock().screen()));
             v["text"] = json!(if lines > 0 { s.text_with_scrollback(lines) } else { s.screen_text() });
             Ok(v)
         }
@@ -326,7 +349,6 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
             shared
                 .forwards
                 .lock()
-                .unwrap()
                 .iter()
                 .map(|f| {
                     json!({
@@ -334,7 +356,7 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
                         "name": f.forward.name,
                         "rule": f.forward.describe(),
                         "running": f.running.load(Ordering::Relaxed),
-                        "status": f.status.lock().unwrap().clone(),
+                        "status": f.status.lock().clone(),
                         "open_connections": f.connections.load(Ordering::Relaxed),
                     })
                 })
@@ -365,7 +387,7 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
             let vault = Vault::load();
             let r = p["host"].as_str().unwrap_or("");
             let host = vault.find_host(r).cloned().ok_or_else(|| anyhow!("No saved host matches “{r}”"))?;
-            shared.requests.lock().unwrap().push(UiRequest::OpenSftp(host.id.clone()));
+            shared.requests.lock().push(UiRequest::OpenSftp(host.id.clone()));
             shared.ctx.request_repaint();
             Ok(json!({"opened": host.display_name()}))
         }
@@ -373,23 +395,27 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
             static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
             let id = NEXT_APPROVAL.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel();
-            shared.approvals.lock().unwrap().push(Approval {
+            shared.approvals.lock().push(Approval {
                 id,
                 tool: p["tool"].as_str().unwrap_or("").to_string(),
                 summary: p["summary"].as_str().unwrap_or("").to_string(),
                 details: p["details"].as_str().unwrap_or("").to_string(),
                 warning: p["warning"].as_str().unwrap_or("").to_string(),
+                hosts: p["hosts"].as_str().unwrap_or("").to_string(),
+                production: p["production"].as_bool().unwrap_or(false),
+                repeat: p["repeat"].as_bool().unwrap_or(false),
+                until: Instant::now() + APPROVAL_WAIT,
                 reply: tx,
             });
             shared.ctx.request_repaint();
-            let approved = rx.recv_timeout(Duration::from_secs(180)).unwrap_or(false);
-            shared.approvals.lock().unwrap().retain(|a| a.id != id);
+            let answer = rx.recv_timeout(APPROVAL_WAIT).unwrap_or(Answer::Late);
+            shared.approvals.lock().retain(|a| a.id != id);
             shared.ctx.request_repaint();
-            Ok(json!({"approved": approved}))
+            Ok(json!({"approved": matches!(answer, Answer::Once | Answer::Repeat), "repeat": answer == Answer::Repeat, "late": answer == Answer::Late}))
         }
         "notify" => {
             let m = p["message"].as_str().unwrap_or("").to_string();
-            let _ = shared.events.send(AppEvent::Toast(format!("\u{EB5A} {m}")));
+            let _ = shared.events.send(AppEvent::Toast(format!("\u{EB5A} {m}"), true));
             shared.ctx.request_repaint();
             Ok(json!({"shown": true}))
         }

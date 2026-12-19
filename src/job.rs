@@ -1,8 +1,10 @@
 use crate::model::{Host, Vault};
-use crate::ssh::{self, AppEvent, ExecResult};
+use crate::ssh::{self, AppEvent, ExecResult, SshHandle};
 use anyhow::{bail, Result};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 static EVENTS: OnceLock<Mutex<mpsc::Sender<AppEvent>>> = OnceLock::new();
 
@@ -10,12 +12,38 @@ pub fn set_events(tx: mpsc::Sender<AppEvent>) {
     let _ = EVENTS.set(Mutex::new(tx));
 }
 
-pub async fn connect(host: &Host, vault: &Vault) -> Result<ssh::Conn> {
-    let c = ssh::connect(host, vault).await?;
-    if let (Some(k), Some(tx)) = (c.new_known.clone(), EVENTS.get()) {
-        let _ = tx.lock().unwrap().send(AppEvent::Connected { host: host.clone(), known: Some(k), kind: "Server tools", by_agent: false });
+pub struct Link {
+    pub handle: Arc<SshHandle>,
+}
+
+static LINKS: OnceLock<Mutex<HashMap<String, (Arc<SshHandle>, Instant)>>> = OnceLock::new();
+const LINK_IDLE: Duration = Duration::from_secs(300);
+const LINK_SHARE: usize = 6;
+
+pub async fn connect(host: &Host, vault: &Vault) -> Result<Link> {
+    let key = format!("{}|{}", ssh::login_key(host), vault.host_by_id(&host.jump_host).map(ssh::login_key).unwrap_or_default());
+    let links = LINKS.get_or_init(Default::default);
+    {
+        let mut all = links.lock();
+        all.retain(|_, (h, used)| !h.is_closed() && (Arc::strong_count(h) > 1 || used.elapsed() < LINK_IDLE));
+        if let Some((h, used)) = all.get_mut(&key).filter(|(h, _)| Arc::strong_count(h) < LINK_SHARE) {
+            *used = Instant::now();
+            return Ok(Link { handle: h.clone() });
+        }
     }
-    Ok(c)
+    let c = ssh::connect(host, vault).await?;
+    if let (Some(k), Some(tx)) = (c.new_known, EVENTS.get()) {
+        let _ = tx.lock().send(AppEvent::Connected { host: host.clone(), known: Some(k), kind: "Server tools", by_agent: false });
+    }
+    let handle = Arc::new(c.handle);
+    links.lock().insert(key, (handle.clone(), Instant::now()));
+    Ok(Link { handle })
+}
+
+pub fn drop_idle_links() {
+    if let Some(links) = LINKS.get() {
+        links.lock().retain(|_, (h, used)| !h.is_closed() && (Arc::strong_count(h) > 1 || used.elapsed() < LINK_IDLE));
+    }
 }
 
 pub enum State<T> {
@@ -24,13 +52,19 @@ pub enum State<T> {
     Done(std::result::Result<T, String>),
 }
 
+struct Slot<T> {
+    state: State<T>,
+    round: u64,
+    task: Option<tokio::task::AbortHandle>,
+}
+
 pub struct Job<T> {
-    inner: Arc<Mutex<State<T>>>,
+    inner: Arc<Mutex<Slot<T>>>,
 }
 
 impl<T> Default for Job<T> {
     fn default() -> Self {
-        Job { inner: Arc::new(Mutex::new(State::Idle)) }
+        Job { inner: Arc::new(Mutex::new(Slot { state: State::Idle, round: 0, task: None })) }
     }
 }
 
@@ -45,28 +79,60 @@ impl<T: Clone + Send + 'static> Job<T> {
     where
         F: std::future::Future<Output = Result<T>> + Send + 'static,
     {
-        *self.inner.lock().unwrap() = State::Running;
-        let (inner, ctx) = (self.inner.clone(), ctx.clone());
-        rt.spawn(async move {
+        let mut slot = self.inner.lock();
+        slot.round += 1;
+        slot.state = State::Running;
+        let (inner, ctx, round) = (self.inner.clone(), ctx.clone(), slot.round);
+        let task = rt.spawn(async move {
             let r = fut.await.map_err(|e| e.to_string());
-            *inner.lock().unwrap() = State::Done(r);
+            let mut slot = inner.lock();
+            if slot.round == round {
+                slot.state = State::Done(r);
+                slot.task = None;
+            }
+            drop(slot);
             ctx.request_repaint();
         });
+        slot.task = Some(task.abort_handle());
+    }
+
+    pub fn cancel(&self) {
+        let mut slot = self.inner.lock();
+        if let Some(t) = slot.task.take() {
+            t.abort();
+        }
+        if matches!(slot.state, State::Running) {
+            slot.round += 1;
+            slot.state = State::Done(Err("Stopped.".into()));
+        }
     }
 
     pub fn running(&self) -> bool {
-        matches!(*self.inner.lock().unwrap(), State::Running)
+        matches!(self.inner.lock().state, State::Running)
+    }
+
+    pub fn take(&self) -> Option<std::result::Result<T, String>> {
+        let mut slot = self.inner.lock();
+        match std::mem::replace(&mut slot.state, State::Idle) {
+            State::Done(r) => Some(r),
+            other => {
+                slot.state = other;
+                None
+            }
+        }
     }
 
     pub fn result(&self) -> Option<std::result::Result<T, String>> {
-        match &*self.inner.lock().unwrap() {
+        match &self.inner.lock().state {
             State::Done(r) => Some(r.clone()),
             _ => None,
         }
     }
 
     pub fn reset(&self) {
-        *self.inner.lock().unwrap() = State::Idle;
+        let mut slot = self.inner.lock();
+        slot.round += 1;
+        slot.state = State::Idle;
     }
 }
 
@@ -112,6 +178,28 @@ pub fn parse_human(s: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn late_results_do_not_replace_newer_ones() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let ctx = egui::Context::default();
+        let job: super::Job<u32> = Default::default();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        job.start(rt.handle(), &ctx, async move {
+            let _ = rx.await;
+            Ok(1)
+        });
+        job.start(rt.handle(), &ctx, async { Ok(2) });
+        while job.running() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(job.result(), Some(Ok(2)));
+        job.start(rt.handle(), &ctx, std::future::pending());
+        job.cancel();
+        assert!(!job.running() && job.result().unwrap().is_err());
+    }
+
     #[test]
     fn reads_sizes() {
         assert_eq!(super::parse_human("1.5GB"), Some(1_500_000_000));

@@ -115,11 +115,20 @@ impl Host {
             Some((u, r)) => (u.to_string(), r),
             None => (String::new(), s),
         };
-        let (addr, port) = match rest.rsplit_once(':') {
-            Some((a, p)) if p.parse::<u16>().is_ok() && !a.contains(':') => {
-                (a.to_string(), p.parse().unwrap())
+        let (addr, port) = if let Some((inside, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            let port = match after.strip_prefix(':') {
+                Some(p) => p.parse().ok()?,
+                None if after.is_empty() => 22,
+                None => return None,
+            };
+            (inside.to_string(), port)
+        } else if rest.parse::<std::net::Ipv6Addr>().is_ok() {
+            (rest.to_string(), 22)
+        } else {
+            match rest.split_once(':') {
+                Some((a, p)) => (a.to_string(), p.parse::<u16>().ok().filter(|p| *p > 0)?),
+                None => (rest.to_string(), 22),
             }
-            _ => (rest.to_string(), 22),
         };
         if addr.is_empty() {
             return None;
@@ -384,25 +393,29 @@ pub struct AgentChatSettings {
 pub struct AgentSettings {
     pub enabled: bool,
     pub confirm: ConfirmLevel,
+    pub confirm_chosen: bool,
     pub allow_exec: bool,
     pub allow_file_write: bool,
     pub allow_vault_edit: bool,
     pub allow_secrets: bool,
     pub allow_app_control: bool,
     pub allow_deploy: bool,
+    pub folders: Vec<String>,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
         AgentSettings {
             enabled: true,
-            confirm: ConfirmLevel::Off,
+            confirm: ConfirmLevel::Risky,
+            confirm_chosen: false,
             allow_exec: true,
             allow_file_write: true,
             allow_vault_edit: true,
             allow_secrets: false,
             allow_app_control: true,
             allow_deploy: true,
+            folders: vec![],
         }
     }
 }
@@ -466,6 +479,7 @@ pub struct Settings {
     pub term_theme: usize,
     pub scrollback: usize,
     pub confirm_close: bool,
+    pub search_key_in_terminal: bool,
     pub copy_on_select: bool,
     pub check_updates: bool,
     pub confirm_paste: bool,
@@ -566,6 +580,7 @@ impl Default for Settings {
             term_theme: 0,
             scrollback: 5000,
             confirm_close: true,
+            search_key_in_terminal: false,
             copy_on_select: false,
             check_updates: true,
             confirm_paste: true,
@@ -752,6 +767,11 @@ pub fn data_dir() -> PathBuf {
             crate::secure::restrict_dir(&d);
             return d;
         }
+        if cfg!(test) {
+            let d = std::env::temp_dir().join(format!("burrow-tests-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&d);
+            return d;
+        }
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
         let d = base.join(APP_NAME);
         migrate_old_data(&base.join("Shellport"), &d);
@@ -786,6 +806,56 @@ pub fn agent_log_path() -> PathBuf {
 
 pub fn bridge_path() -> PathBuf {
     data_dir().join("bridge.json")
+}
+
+pub fn keep_vault_copy(why: &str) -> Result<()> {
+    let data = match std::fs::read(vault_path()) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let dir = data_dir().join("vault-copies");
+    std::fs::create_dir_all(&dir)?;
+    crate::secure::restrict_dir(&dir);
+    crate::secure::write_private(&dir.join(format!("vault-{why}-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"))), &data)?;
+    let start = format!("vault-{why}-");
+    let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)?.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&start))).collect();
+    old.sort();
+    for p in old.iter().rev().skip(10) {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(())
+}
+
+pub fn same_address(a: &Host, b: &Host) -> bool {
+    let clean = |h: &Host| h.address.trim().trim_matches(['[', ']']).trim_end_matches('.').to_lowercase();
+    a.port == b.port && clean(a) == clean(b)
+}
+
+pub fn limit_like(others: &[Host], h: &mut Host) {
+    let alike: Vec<&Host> = others.iter().filter(|o| o.id != h.id && same_address(o, h)).collect();
+    for o in alike {
+        h.agent_access &= o.agent_access;
+        h.agent_read_only |= o.agent_read_only;
+        h.production |= o.production;
+    }
+}
+
+pub struct VaultLock(#[allow(dead_code)] Option<std::fs::File>);
+
+pub fn lock_vault() -> VaultLock {
+    lock_vault_in(&data_dir())
+}
+
+pub fn lock_vault_in(dir: &std::path::Path) -> VaultLock {
+    let Ok(f) = crate::secure::private_options().create(true).truncate(false).write(true).open(dir.join("vault.lock")) else { return VaultLock(None) };
+    for _ in 0..60 {
+        if f.try_lock().is_ok() {
+            return VaultLock(Some(f));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    VaultLock(None)
 }
 
 pub fn vault_mtime() -> Option<std::time::SystemTime> {
@@ -823,6 +893,7 @@ impl Vault {
             };
             match crate::secure::open(&text).and_then(|s| Ok(serde_json::from_str::<Vault>(&s)?)) {
                 Ok(v) => return Ok(v),
+                Err(e) if e.is::<crate::vault_key::Locked>() => return Err(e),
                 Err(e) => last = Some(e),
             }
         }
@@ -833,7 +904,9 @@ impl Vault {
         match Vault::try_load() {
             Ok(v) => v,
             Err(e) => {
-                keep_damaged_copy(&vault_path());
+                if !e.is::<crate::vault_key::Locked>() {
+                    keep_damaged_copy(&vault_path());
+                }
                 eprintln!("{e:#}");
                 Vault { broken: true, ..Vault::starter() }
             }
@@ -860,6 +933,23 @@ impl Vault {
         v
     }
 
+    pub fn change<T>(f: impl FnOnce(&mut Vault) -> Result<T>) -> Result<T> {
+        let _lock = lock_vault();
+        let mut v = Vault::try_load()?;
+        let out = f(&mut v)?;
+        v.save()?;
+        Ok(out)
+    }
+
+    pub fn save_over(&mut self, base: &Vault) -> Result<()> {
+        let _lock = lock_vault();
+        let disk = Vault::try_load()?;
+        if disk != *base {
+            *self = merge3(base, std::mem::take(self), disk);
+        }
+        self.save()
+    }
+
     pub fn save(&self) -> Result<()> {
         if self.broken {
             return Err(anyhow!(
@@ -868,7 +958,7 @@ impl Vault {
         }
         let p = vault_path();
         let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), new_id()));
-        let data = crate::secure::seal(&serde_json::to_string_pretty(self)?)?;
+        let data = crate::secure::seal_vault(&serde_json::to_string_pretty(self)?)?;
         crate::secure::write_private(&tmp, data.as_bytes()).context("saving vault")?;
         let mut res = std::fs::rename(&tmp, &p);
         for _ in 0..4 {
@@ -927,6 +1017,15 @@ impl Vault {
             .iter()
             .find(|k| k.id == r)
             .or_else(|| self.forwards.iter().find(|k| k.name.to_lowercase() == rl))
+    }
+
+    pub fn remove_host(&mut self, id: &str) {
+        self.hosts.retain(|h| h.id != id);
+        self.forwards.retain(|f| f.host_id != id);
+        self.backups.retain(|b| b.host_id != id);
+        self.apps.retain(|a| a.host_id != id);
+        self.settings.alerts.skip_hosts.retain(|h| h != id);
+        crate::inventory::forget(id);
     }
 
     pub fn groups(&self) -> Vec<String> {
@@ -1096,6 +1195,9 @@ pub fn import_encrypted(text: &str, password: &str) -> Result<Vault> {
     let salt = b.decode(bk.salt)?;
     let nonce = b.decode(bk.nonce)?;
     let data = b.decode(bk.data)?;
+    if nonce.len() != 24 {
+        return Err(anyhow!("The file is damaged"));
+    }
     let key = derive_key(password, &salt)?;
     let cipher = XChaCha20Poly1305::new((&key).into());
     let plain = cipher
@@ -1206,6 +1308,20 @@ fn merge_list<T: Clone + PartialEq, K: PartialEq>(base: &[T], ours: Vec<T>, thei
     out
 }
 
+fn merge_settings(base: &Settings, ours: Settings, theirs: Settings) -> Settings {
+    use serde_json::Value;
+    if ours == *base {
+        return theirs;
+    }
+    let (Ok(Value::Object(b)), Ok(Value::Object(o)), Ok(Value::Object(mut out))) = (serde_json::to_value(base), serde_json::to_value(&ours), serde_json::to_value(&theirs)) else { return ours };
+    for (k, v) in o {
+        if b.get(&k) != Some(&v) {
+            out.insert(k, v);
+        }
+    }
+    serde_json::from_value(Value::Object(out)).unwrap_or(ours)
+}
+
 pub fn merge3(base: &Vault, ours: Vault, theirs: Vault) -> Vault {
     let mut history: Vec<HistoryEntry> = ours.history.iter().filter(|h| !base.history.contains(h)).cloned().collect();
     history.extend(theirs.history);
@@ -1218,13 +1334,13 @@ pub fn merge3(base: &Vault, ours: Vault, theirs: Vault) -> Vault {
         known_hosts: merge_list(&base.known_hosts, ours.known_hosts, theirs.known_hosts, |x| (x.host.to_lowercase(), x.port, x.fingerprint.clone())),
         apps: merge_list(&base.apps, ours.apps, theirs.apps, |x| x.id.clone()),
         backups: merge_list(&base.backups, ours.backups, theirs.backups, |x| x.id.clone()),
-        settings: if ours.settings == base.settings { theirs.settings } else { ours.settings },
+        settings: merge_settings(&base.settings, ours.settings, theirs.settings),
         history,
         broken: false,
     }
 }
 
-fn resolve_path(p: &std::path::Path) -> Option<PathBuf> {
+pub fn resolve_path(p: &std::path::Path) -> Option<PathBuf> {
     let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().ok()?.join(p) };
     let mut rest = vec![];
     let mut cur = abs.as_path();
@@ -1261,6 +1377,45 @@ pub fn touches_data_dir(p: &std::path::Path) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum LocalAccess {
+    Allowed,
+    Ask(String),
+    Never(String),
+}
+
+const PRIVATE_NAMES: [&str; 13] = [".ssh", ".aws", ".gnupg", ".kube", ".azure", ".password-store", "gcloud", "keychains", "keyrings", ".netrc", "_netrc", ".git-credentials", ".pgpass"];
+const PRIVATE_PATHS: [&str; 6] = ["/start menu/programs/startup", "/.config/autostart", "/library/launchagents", "/microsoft/credentials", "/microsoft/protect", "/.docker/config.json"];
+
+pub fn agent_folders(v: &Vault) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = v.settings.agent.folders.iter().chain(&v.settings.agent_chat.recent_folders).chain([&v.settings.agent_chat.folder]).chain(v.apps.iter().map(|a| &a.local_path)).filter(|p| !p.trim().is_empty()).map(PathBuf::from).collect();
+    out.extend(dirs::download_dir());
+    out.push(std::env::temp_dir());
+    out.extend(std::env::current_dir().ok().filter(|d| !std::env::var_os("SystemRoot").is_some_and(|w| comparable(d.clone()).starts_with(comparable(PathBuf::from(w))))));
+    out
+}
+
+pub fn local_access(p: &std::path::Path, folders: &[PathBuf], home: Option<&std::path::Path>) -> LocalAccess {
+    let Some(full) = resolve_path(p).map(comparable) else { return LocalAccess::Never(format!("{} is not a usable path", p.display())) };
+    if touches_data_dir(p) {
+        return LocalAccess::Never("Agents may not read or write Burrow's own data folder, or a folder that contains it.".into());
+    }
+    let home = home.and_then(resolve_path).map(comparable);
+    if home.as_ref().is_some_and(|h| h.starts_with(&full)) {
+        return LocalAccess::Never(format!("{} holds the whole home folder. Pick a single project folder.", p.display()));
+    }
+    let flat = full.to_string_lossy().to_lowercase().replace('\\', "/");
+    if flat.split('/').any(|c| PRIVATE_NAMES.contains(&c)) || PRIVATE_PATHS.iter().any(|p| flat.contains(p)) {
+        return LocalAccess::Never(format!("{} is a place for keys, passwords or startup programs. Agents may not use it.", p.display()));
+    }
+    let inside = folders.iter().filter_map(|f| resolve_path(f)).map(comparable).any(|f| full.starts_with(&f) && !home.as_ref().is_some_and(|h| h.starts_with(&f)));
+    if inside {
+        LocalAccess::Allowed
+    } else {
+        LocalAccess::Ask(format!("Uses {} on this computer, which is outside the folders agents may use", p.display()))
+    }
+}
+
 // ---------- Agent activity log ----------
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -1277,7 +1432,7 @@ pub fn agent_log(tool: &str, summary: &str, ok: bool) {
     let e = AgentLogEntry {
         at: now(),
         tool: tool.into(),
-        summary: summary.chars().take(300).collect(),
+        summary: crate::ai::redact(summary).chars().take(300).collect(),
         ok,
     };
     // Keep the log small: the Agents page re-reads it every couple of seconds.
@@ -1308,6 +1463,60 @@ mod tests {
 
     fn host(id: &str, label: &str) -> Host {
         Host { id: id.into(), label: label.into(), address: format!("{id}.example.com"), ..Default::default() }
+    }
+
+    #[test]
+    fn quick_connect_reads_every_kind_of_address() {
+        let q = |s: &str| Host::parse_quick(s).map(|h| (h.username, h.address, h.port));
+        let want = |u: &str, a: &str, p: u16| Some((u.to_string(), a.to_string(), p));
+        assert_eq!(q("root@web.example.com:2222"), want("root", "web.example.com", 2222));
+        assert_eq!(q("ssh web"), want("", "web", 22));
+        assert_eq!(q("root@2001:db8::1"), want("root", "2001:db8::1", 22));
+        assert_eq!(q("root@[2001:db8::1]:2200"), want("root", "2001:db8::1", 2200));
+        assert_eq!(q("[::1]"), want("", "::1", 22));
+        assert_eq!(q("web:99999"), None);
+        assert_eq!(q("web:abc"), None);
+    }
+
+    #[test]
+    fn agents_stay_in_their_folders() {
+        let base = std::env::temp_dir().join(format!("burrow-folders-{}", new_id()));
+        for d in ["project/src", "other", "home/user/.ssh", "home/user/work"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let home = base.join("home/user");
+        let folders = [base.join("project"), home.clone()];
+        let ask = |p: &str| local_access(&base.join(p), &folders, Some(&home));
+        assert_eq!(ask("project/src/new.txt"), LocalAccess::Allowed);
+        assert!(matches!(ask("other/x.txt"), LocalAccess::Ask(_)));
+        assert!(matches!(ask("project/../other/x.txt"), LocalAccess::Ask(_)));
+        assert!(matches!(ask("home/user/.ssh/id_ed25519"), LocalAccess::Never(_)));
+        assert!(matches!(ask("home/user"), LocalAccess::Never(_)));
+        assert!(matches!(ask("home/user/work/a.txt"), LocalAccess::Ask(_)));
+        assert!(matches!(local_access(&data_dir().join("vault.json"), &folders, Some(&home)), LocalAccess::Never(_)));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn both_sides_keep_their_own_settings() {
+        let base = Vault::default();
+        let mut ours = base.clone();
+        ours.settings.font_size = 20.0;
+        let mut theirs = base.clone();
+        theirs.settings.dark = !base.settings.dark;
+        let m = merge3(&base, ours, theirs);
+        assert_eq!((m.settings.font_size, m.settings.dark), (20.0, !base.settings.dark));
+    }
+
+    #[test]
+    fn a_blocked_server_stays_blocked_under_another_name() {
+        let blocked = Host { address: "Web.Example.com".into(), agent_access: false, production: true, ..Default::default() };
+        let mut copy = Host { address: "web.example.com.".into(), ..Default::default() };
+        limit_like(std::slice::from_ref(&blocked), &mut copy);
+        assert!(!copy.agent_access && copy.production);
+        let mut other_port = Host { address: "web.example.com".into(), port: 2222, ..Default::default() };
+        limit_like(&[blocked], &mut other_port);
+        assert!(other_port.agent_access);
     }
 
     #[test]

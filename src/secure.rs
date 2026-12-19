@@ -1,16 +1,8 @@
-//! Encryption at rest for the vault file.
-//!
-//! Windows: DPAPI (`CryptProtectData`) ties the data to the signed-in user, so
-//! the window and the MCP server (same user) read it transparently, but the file
-//! is useless if copied elsewhere. Other systems: the file stays JSON and is
-//! saved with owner-only permissions (0600).
-
 use anyhow::{bail, Result};
 use base64::Engine;
 
 const FORMAT: &str = "burrow-dpapi-v1";
 
-/// Wrap the vault JSON for writing to disk.
 pub fn seal(json: &str) -> Result<String> {
     #[cfg(windows)]
     {
@@ -20,12 +12,22 @@ pub fn seal(json: &str) -> Result<String> {
     }
     #[cfg(not(windows))]
     {
-        Ok(json.to_string())
+        crate::vault_key::seal(json, false)
     }
 }
 
-/// Read what `seal` wrote, or a plain JSON vault from older versions.
+pub fn seal_vault(json: &str) -> Result<String> {
+    if cfg!(windows) {
+        seal(json)
+    } else {
+        crate::vault_key::seal(json, true)
+    }
+}
+
 pub fn open(text: &str) -> Result<String> {
+    if crate::vault_key::is_sealed(text) {
+        return crate::vault_key::open(text);
+    }
     let trimmed = text.trim_start();
     if !trimmed.starts_with('{') || !trimmed.contains(FORMAT) {
         return Ok(text.to_string());

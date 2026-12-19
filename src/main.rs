@@ -5,6 +5,7 @@ mod alerts;
 mod ai;
 mod app;
 mod apps_page;
+mod ask;
 mod backup;
 mod bundle;
 mod bundle_page;
@@ -13,6 +14,7 @@ mod changes_page;
 mod crash;
 mod cron;
 mod cmd_history;
+mod confirm;
 mod danger;
 mod dbopen;
 mod diagnose;
@@ -26,7 +28,10 @@ mod inventory;
 mod inventory_page;
 mod lan_sync;
 mod lan_sync_page;
+#[cfg(test)]
+mod live_ssh_tests;
 mod local;
+mod lock;
 mod mcp;
 mod model;
 mod notes;
@@ -42,8 +47,13 @@ mod ssh;
 mod term;
 mod transfer;
 mod ui;
+#[cfg(test)]
+mod ui_tests;
 mod undo;
 mod update;
+#[cfg(test)]
+mod upgrade_tests;
+mod vault_key;
 mod wol;
 
 fn main() {
@@ -98,14 +108,15 @@ fn start() -> Result<(), String> {
 
     let mut vp = egui::ViewportBuilder::default()
         .with_title("Burrow")
-        .with_inner_size([1360.0, 840.0])
+        .with_inner_size(app::saved_window().map_or([1280.0, 800.0], |w| [w.width, w.height]))
+        .with_maximized(app::saved_window().is_some_and(|w| w.maximized))
         .with_min_inner_size([820.0, 520.0])
         .with_drag_and_drop(true);
     if let Some(icon) = ui::app_icon() {
         vp = vp.with_icon(std::sync::Arc::new(icon));
     }
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
-    let r = eframe::run_native("Burrow", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, handle)))));
+    let r = eframe::run_native("Burrow", options, Box::new(move |cc| Ok(Box::new(lock::Gate::new(&cc.egui_ctx, handle)))));
     drop(rt);
     r.map_err(|e| e.to_string())
 }
