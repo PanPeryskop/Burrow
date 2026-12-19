@@ -1,0 +1,196 @@
+use crate::app::{App, Page};
+use crate::model::{self, ConfirmLevel, Host, Vault};
+use egui::{Event, Pos2, Rect, Shape, Vec2};
+use parking_lot::{Mutex, MutexGuard};
+
+pub const SIZES: [(f32, f32); 4] = [(820.0, 520.0), (1280.0, 640.0), (1366.0, 690.0), (1600.0, 900.0)];
+
+static ONE_WINDOW: Mutex<()> = Mutex::new(());
+
+pub struct Seen {
+    pub text: String,
+    pub rect: Rect,
+    pub whole: bool,
+}
+
+pub struct Screen<A> {
+    pub app: A,
+    ctx: egui::Context,
+    frame: eframe::Frame,
+    size: Vec2,
+    time: f64,
+    pub seen: Vec<Seen>,
+    _rt: tokio::runtime::Runtime,
+    _one: MutexGuard<'static, ()>,
+}
+
+fn collect(shape: &Shape, clip: Rect, out: &mut Vec<Seen>) {
+    match shape {
+        Shape::Vec(all) => all.iter().for_each(|s| collect(s, clip, out)),
+        Shape::Text(t) if !t.galley.text().trim().is_empty() && t.opacity_factor > 0.0 => {
+            let rect = t.visual_bounding_rect();
+            if rect.is_positive() && clip.intersect(rect).is_positive() {
+                out.push(Seen { text: t.galley.text().to_string(), rect, whole: clip.expand(1.5).contains_rect(rect) });
+            }
+        }
+        _ => {}
+    }
+}
+
+impl<A: eframe::App> Screen<A> {
+    pub fn new(size: (f32, f32), vault: &Vault, make: impl FnOnce(&egui::Context, tokio::runtime::Handle) -> A) -> Screen<A> {
+        let one = ONE_WINDOW.lock();
+        vault.save().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let ctx = egui::Context::default();
+        let app = make(&ctx, rt.handle().clone());
+        let mut s = Screen { app, ctx, frame: eframe::Frame::_new_kittest(), size: size.into(), time: 0.0, seen: vec![], _rt: rt, _one: one };
+        s.settle();
+        s
+    }
+
+    pub fn pass(&mut self, events: Vec<Event>) {
+        self.time += 0.25;
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, focused: true, ..Default::default() };
+        let (app, frame) = (&mut self.app, &mut self.frame);
+        let out = self.ctx.run(input, |ctx| app.update(ctx, frame));
+        self.seen.clear();
+        let screen = Rect::from_min_size(Pos2::ZERO, self.size);
+        for s in &out.shapes {
+            collect(&s.shape, s.clip_rect.intersect(screen), &mut self.seen);
+        }
+    }
+
+    pub fn settle(&mut self) {
+        for _ in 0..4 {
+            self.pass(vec![]);
+        }
+    }
+
+    pub fn click(&mut self, at: Pos2) {
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        self.pass(vec![Event::PointerMoved(at)]);
+        self.pass(vec![button(true)]);
+        self.pass(vec![button(false)]);
+        self.pass(vec![Event::PointerGone]);
+        self.settle();
+    }
+
+    pub fn type_in(&mut self, text: &str) {
+        self.pass(vec![Event::Text(text.into())]);
+        self.pass(vec![]);
+    }
+
+    pub fn key(&mut self, key: egui::Key) {
+        for pressed in [true, false] {
+            self.pass(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }]);
+        }
+        self.settle();
+    }
+
+    pub fn find(&self, text: &str) -> Option<&Seen> {
+        self.seen.iter().find(|s| s.text.contains(text) && s.whole)
+    }
+
+    pub fn need(&self, text: &str) -> Pos2 {
+        match self.find(text) {
+            Some(s) => s.rect.center(),
+            None => panic!("\"{text}\" is not on the {} screen. Visible: {:?}", self.size, self.seen.iter().map(|s| s.text.as_str()).collect::<Vec<_>>()),
+        }
+    }
+}
+
+fn vault() -> Vault {
+    let mut v = Vault::starter();
+    for i in 0..12 {
+        v.hosts.push(Host { id: format!("h{i}"), label: format!("server-{i}"), address: format!("10.0.0.{i}"), username: "root".into(), group: if i % 2 == 0 { "Shop".into() } else { String::new() }, production: i == 0, ..Default::default() });
+    }
+    v.settings.check_updates = false;
+    v.settings.last_seen_version = env!("CARGO_PKG_VERSION").into();
+    v
+}
+
+fn menu_item(s: &Screen<App>, name: &str, wide: f32) -> Rect {
+    let found: Vec<Rect> = s.seen.iter().filter(|x| x.text == name && x.whole && x.rect.right() < wide).map(|x| x.rect).collect();
+    assert_eq!(found.len(), 1, "menu item \"{name}\" at {}", s.size);
+    found[0]
+}
+
+#[test]
+fn the_whole_menu_is_visible_and_every_page_opens() {
+    for size in SIZES {
+        let mut s = Screen::new(size, &vault(), App::new);
+        let wide = if size.0 < 1400.0 { 80.0 } else { 172.0 };
+        let rects: Vec<Rect> = crate::pages::MENU.iter().map(|g| menu_item(&s, g.1, wide)).collect();
+        for (i, a) in rects.iter().enumerate() {
+            assert!(rects[i + 1..].iter().all(|b| !a.intersects(*b)), "menu items overlap at {size:?}");
+        }
+        for ((_, name, pages), at) in crate::pages::MENU.iter().zip(rects) {
+            s.click(at.center());
+            assert!(s.app.page == pages[0].0, "\"{name}\" opened another page at {size:?}");
+            for (page, title) in pages.iter() {
+                let tab = s.seen.iter().find(|x| x.text == *title && x.whole && x.rect.left() > wide && x.rect.top() < 110.0).map(|x| x.rect.center());
+                s.click(tab.unwrap_or_else(|| panic!("no \"{title}\" title at {size:?}")));
+                assert!(s.app.page == *page, "\"{title}\" opened another page at {size:?}");
+                for other in crate::pages::MENU.iter() {
+                    menu_item(&s, other.1, wide);
+                }
+                let cut: Vec<&str> = s.seen.iter().filter(|x| x.rect.right() > size.0 + 2.0 || x.rect.left() < -2.0).map(|x| x.text.as_str()).collect();
+                assert!(cut.is_empty(), "text runs off the screen on \"{title}\" at {size:?}: {cut:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_top_bar_keeps_its_buttons() {
+    for size in SIZES {
+        let s = Screen::new(size, &vault(), App::new);
+        for i in ["+", egui_phosphor::regular::BELL] {
+            assert!(s.seen.iter().any(|x| x.text.contains(i) && x.whole && x.rect.bottom() < 46.0), "{i:?} is missing at {size:?}");
+        }
+        s.need("server-0");
+    }
+}
+
+#[test]
+fn the_old_never_ask_default_is_questioned_once() {
+    let mut v = vault();
+    v.settings.agent.confirm = ConfirmLevel::Off;
+    for size in SIZES {
+        let mut s = Screen::new(size, &v, App::new);
+        s.need("Should AI agents ask you first?");
+        for level in [ConfirmLevel::Changes, ConfirmLevel::Off] {
+            s.need(level.label());
+        }
+        s.key(egui::Key::Escape);
+        let pick = s.need(ConfirmLevel::Risky.label());
+        s.click(pick);
+        assert_eq!(s.app.vault.settings.agent.confirm, ConfirmLevel::Risky);
+        assert!(s.app.vault.settings.agent.confirm_chosen);
+        assert!(s.find("Should AI agents ask you first?").is_none());
+    }
+    let mut s = Screen::new(SIZES[1], &v, App::new);
+    let keep = s.need(ConfirmLevel::Off.label());
+    s.click(keep);
+    let kept = s.app.vault.clone();
+    assert_eq!(kept.settings.agent.confirm, ConfirmLevel::Off);
+    drop(s);
+    let s = Screen::new(SIZES[1], &kept, App::new);
+    assert!(s.find("Should AI agents ask you first?").is_none());
+    drop(s);
+    let s = Screen::new(SIZES[1], &vault(), App::new);
+    assert!(s.find("Should AI agents ask you first?").is_none());
+}
+
+#[test]
+fn deleting_a_server_asks_first() {
+    let mut s = Screen::new(SIZES[1], &vault(), App::new);
+    assert!(s.app.page == Page::Hosts);
+    s.app.confirm = Some(crate::confirm::Ask::new("Delete server-1?", "It has no tunnels", "Delete", crate::confirm::Act::Quit));
+    s.settle();
+    s.need("Delete server-1?");
+    s.key(egui::Key::Escape);
+    assert!(s.find("Delete server-1?").is_none());
+    assert!(model::vault_path().exists());
+}

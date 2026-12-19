@@ -1,0 +1,241 @@
+{
+  "hosts": [
+    {
+      "id": "h1",
+      "label": "web-1",
+      "address": "zażółć address",
+      "port": 25,
+      "username": "zażółć username",
+      "password": "zażółć password",
+      "key_id": "k1",
+      "use_agent": true,
+      "group": "zażółć group",
+      "tags": [
+        "item 7"
+      ],
+      "color": [
+        90,
+        143,
+        250
+      ],
+      "notes": "zażółć notes",
+      "startup_snippet": "s1",
+      "favorite": true,
+      "agent_access": false,
+      "agent_read_only": true,
+      "keepalive_secs": 32,
+      "jump_host": "",
+      "last_connected": "zażółć last_connected",
+      "connect_count": 4,
+      "production": true,
+      "mac": "zażółć mac"
+    },
+    {
+      "id": "h2",
+      "label": "db-1",
+      "address": "zażółć address",
+      "port": 24,
+      "username": "zażółć username",
+      "password": "zażółć password",
+      "key_id": "",
+      "use_agent": true,
+      "group": "zażółć group",
+      "tags": [
+        "item 27"
+      ],
+      "color": [
+        89,
+        142,
+        250
+      ],
+      "notes": "zażółć notes",
+      "startup_snippet": "",
+      "favorite": true,
+      "agent_access": false,
+      "agent_read_only": true,
+      "keepalive_secs": 31,
+      "jump_host": "h1",
+      "last_connected": "zażółć last_connected",
+      "connect_count": 3,
+      "production": true,
+      "mac": "zażółć mac"
+    }
+  ],
+  "keys": [
+    {
+      "id": "k1",
+      "name": "zażółć name",
+      "private_key": "zażółć private_key",
+      "passphrase": "zażółć passphrase",
+      "public_key": "zażółć public_key",
+      "fingerprint": "zażółć fingerprint",
+      "created": "zażółć created"
+    }
+  ],
+  "snippets": [
+    {
+      "id": "s1",
+      "name": "zażółć name",
+      "command": "zażółć command",
+      "description": "zażółć description",
+      "tags": [
+        "item 49"
+      ],
+      "stop_on_error": true
+    }
+  ],
+  "forwards": [
+    {
+      "id": "f1",
+      "name": "zażółć name",
+      "host_id": "h2",
+      "kind": "Dynamic",
+      "bind_address": "zażółć bind_address",
+      "bind_port": 250,
+      "dest_host": "zażółć dest_host",
+      "dest_port": 81,
+      "auto_start": true
+    }
+  ],
+  "known_hosts": [
+    {
+      "host": "zażółć host",
+      "port": 4,
+      "key_type": "zażółć key_type",
+      "fingerprint": "zażółć fingerprint",
+      "added": "zażółć added"
+    }
+  ],
+  "history": [
+    {
+      "host_id": "h1",
+      "label": "zażółć label",
+      "target": "zażółć target",
+      "kind": "zażółć kind",
+      "at": "zażółć at",
+      "by_agent": true
+    }
+  ],
+  "apps": [
+    {
+      "id": "a1",
+      "name": "zażółć name",
+      "host_id": "h1",
+      "kind": "Compose",
+      "local_path": "zażółć local_path",
+      "remote_dir": "zażółć remote_dir",
+      "port": 250,
+      "health_path": "zażółć health_path",
+      "install_command": "zażółć install_command",
+      "build_command": "zażółć build_command",
+      "start_command": "zażółć start_command",
+      "domain": "zażółć domain",
+      "env": [
+        [
+          "KEY",
+          "value"
+        ]
+      ],
+      "keep_releases": 8,
+      "detected_kind": "Compose",
+      "current_release": "zażółć current_release",
+      "last_deploy": "zażółć last_deploy",
+      "last_status": "zażółć last_status"
+    }
+  ],
+  "settings": {
+    "dark": false,
+    "font_size": 14.5,
+    "term_theme": 3,
+    "scrollback": 250,
+    "confirm_close": false,
+    "copy_on_select": true,
+    "check_updates": false,
+    "confirm_paste": false,
+    "agent": {
+      "enabled": true,
+      "confirm": "Off",
+      "allow_exec": false,
+      "allow_file_write": false,
+      "allow_vault_edit": false,
+      "allow_secrets": true,
+      "allow_app_control": false,
+      "allow_deploy": false
+    },
+    "agent_chat": {
+      "kind": "Custom",
+      "folder": "zażółć folder",
+      "custom_command": "zażółć custom_command",
+      "recent_folders": [
+        "item 103"
+      ]
+    },
+    "warn_commands": "All",
+    "ai": {
+      "enabled": false,
+      "kind": "Custom",
+      "model": "zażółć model",
+      "notice_seen": true
+    },
+    "last_seen_version": "0.7.3",
+    "app_theme": 6,
+    "accent": [
+      37,
+      145,
+      250
+    ],
+    "ui_scale": 1.5,
+    "cursor_style": "Underline",
+    "cursor_blink": true,
+    "line_height": 1.5,
+    "persistent_terminals": true,
+    "external_editor": "zażółć external_editor",
+    "watched_domains": [
+      "item 120"
+    ],
+    "sync": {
+      "enabled": true,
+      "mode": "Send",
+      "password": "zażółć password",
+      "auto": true,
+      "addresses": [
+        "item 125"
+      ]
+    },
+    "remember_commands": false,
+    "offer_forwards": false,
+    "alerts": {
+      "enabled": true,
+      "every_mins": 9,
+      "disk_percent": 95,
+      "down": false,
+      "disk": false,
+      "services": false,
+      "certs": false,
+      "apps": false,
+      "keep_running": false,
+      "skip_hosts": [
+        "h2"
+      ],
+      "ignore": [
+        "item 137"
+      ]
+    },
+    "backup_dir": "zażółć backup_dir"
+  },
+  "backups": [
+    {
+      "id": "b1",
+      "name": "zażółć name",
+      "host_id": "h1",
+      "kind": "Folder",
+      "target": "zażółć target",
+      "container": "zażółć container",
+      "every_hours": 28,
+      "keep": 12,
+      "last_at": "zażółć last_at",
+      "last_ok": true,
+      "last_note": "zażółć last_note"
+    }
+  ]
+}
