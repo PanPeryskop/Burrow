@@ -172,10 +172,11 @@ struct Read {
     problems: Vec<String>,
     seen: Seen,
     git: bool,
+    own_exists: bool,
 }
 
 fn read_all(dir: &Path, t: &TeamSettings) -> Result<Read> {
-    let mut out = Read { seen: listing(dir)?, git: in_git(dir), ..Default::default() };
+    let mut out = Read { seen: listing(dir)?, git: in_git(dir), own_exists: dir.join(file_of(&t.id)).exists(), ..Default::default() };
     for (name, size, _) in out.seen.iter().take(MAX_MEMBERS) {
         let mut one = || -> Result<()> {
             if *size > MAX_FILE {
@@ -466,6 +467,7 @@ pub struct State {
     done_at: Option<String>,
     ask_stop: Option<(String, BTreeSet<String>)>,
     ask_leave: bool,
+    pick_folder: Job<Option<PathBuf>>,
 }
 
 fn ready(t: &TeamSettings) -> bool {
@@ -583,7 +585,7 @@ pub fn tick(app: &mut App) {
             let Some(memory) = &st.memory else { return };
             let letter = letter(&app.vault, &memory.stamps);
             let digest = digest(&t, &letter);
-            if digest == memory.written && dir.join(file_of(&t.id)).exists() {
+            if digest == memory.written && read.own_exists {
                 st.done_at = Some(crate::clock::text("%H:%M"));
                 if st.send_next {
                     start_sending(app, dir);
@@ -602,7 +604,7 @@ pub fn tick(app: &mut App) {
                 return;
             }
             let changed = matches!(st.changed.take(), Some(Ok(true)));
-            let saved = st.vault_at != model::vault_mtime() && st.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+            let saved = st.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) && st.vault_at != model::vault_mtime();
             if changed || saved {
                 st.looked = Some(Instant::now());
                 st.reading.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || read_all(&dir, &t).map(Arc::new)).await? });
@@ -688,6 +690,10 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn setup(app: &mut App, ui: &mut egui::Ui, changed: &mut bool) {
+    if let Some(Ok(Some(p))) = app.pages.team.pick_folder.take() {
+        app.vault.settings.team.folder = p.to_string_lossy().to_string();
+        *changed = true;
+    }
     let t = &mut app.vault.settings.team;
     egui::Grid::new("team-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
         ui.label("Your name");
@@ -696,10 +702,8 @@ fn setup(app: &mut App, ui: &mut egui::Ui, changed: &mut bool) {
         ui.label("Folder");
         ui.horizontal(|ui| {
             if ui.button(if t.folder.is_empty() { "Choose…" } else { "Change…" }).on_hover_text("A clone of a private git repository, or a folder shared with Syncthing or OneDrive").clicked() {
-                if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                    t.folder = p.to_string_lossy().to_string();
-                    *changed = true;
-                }
+                let fut = rfd::AsyncFileDialog::new().pick_folder();
+                app.pages.team.pick_folder.start(&app.shared.rt, ui.ctx(), async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
             }
             if !t.folder.is_empty() {
                 ui.add(egui::Label::new(RichText::new(&t.folder).color(pal::TEXT())).truncate());

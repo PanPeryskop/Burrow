@@ -252,10 +252,15 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                 });
             });
             ui.label(RichText::new("Kept on this computer as plain text. Passwords and tokens are hidden before anything is written.").size(12.0).color(pal::MUTED()));
+            if let Some(Ok(entries)) = app.pages.agent_log_job.take() {
+                app.pages.agent_log = entries;
+            }
             let stale = app.pages.agent_log_at.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(true);
-            if stale {
-                app.pages.agent_log = model::read_agent_log(200);
+            if stale && !app.pages.agent_log_job.running() {
                 app.pages.agent_log_at = Some(Instant::now());
+                app.pages.agent_log_job.start(&app.shared.rt, ui.ctx(), async {
+                    Ok(tokio::task::spawn_blocking(|| model::read_agent_log(200)).await?)
+                });
             }
             if app.pages.agent_log.is_empty() {
                 ui.label(RichText::new("No agent activity yet.").color(pal::MUTED()));
@@ -329,14 +334,16 @@ pub(super) fn agent_folders_card(app: &mut App, ui: &mut egui::Ui) {
             ui.label(RichText::new("None yet, so Burrow asks every time.").color(pal::MUTED()));
         }
     });
-    if add {
-        if let Some(p) = rfd::FileDialog::new().pick_folder() {
-            let p = p.to_string_lossy().to_string();
-            if !own.contains(&p) {
-                app.vault.settings.agent.folders.push(p);
-                app.save();
-            }
+    if let Some(Ok(Some(p))) = app.pages.pick_agent_folder.take() {
+        let p = p.to_string_lossy().to_string();
+        if !app.vault.settings.agent.folders.contains(&p) {
+            app.vault.settings.agent.folders.push(p);
+            app.save();
         }
+    }
+    if add {
+        let fut = rfd::AsyncFileDialog::new().pick_folder();
+        app.pages.pick_agent_folder.start(&app.shared.rt, ui.ctx(), async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
     }
     if let Some(f) = remove {
         app.vault.settings.agent.folders.retain(|x| *x != f);

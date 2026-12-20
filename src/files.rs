@@ -327,6 +327,8 @@ enum Msg {
     OpenLocal(String),
     ExternalReady(usize, String, PathBuf, Arc<SftpConn>, Option<u32>),
     DragReady(Result<Vec<PathBuf>>),
+    PickedUpload(usize, Vec<PathBuf>),
+    PickedDownload(usize, Vec<String>, PathBuf),
 }
 
 enum SaveProblem {
@@ -748,12 +750,32 @@ impl FilesTab {
                 }
                 Msg::DragReady(r) => match r {
                     Ok(paths) if self.ctx.input(|i| i.pointer.primary_down()) => self.drag_out_request = Some(paths),
-                    Ok(paths) => match keep_in_downloads(&paths) {
-                        Ok(dir) => cx.toasts.push((format!("Saved to {}", dir.display()), true)),
-                        Err(e) => cx.toasts.push((e.to_string(), false)),
-                    },
+                    Ok(paths) => {
+                        let tx = self.tx.clone();
+                        let ctx = self.ctx.clone();
+                        self.rt.spawn_blocking(move || {
+                            let (msg, ok) = match keep_in_downloads(&paths) {
+                                Ok(dir) => (format!("Saved to {}", dir.display()), true),
+                                Err(e) => (e.to_string(), false),
+                            };
+                            let _ = tx.send(Msg::Done { msg, ok, refresh: [false, false] });
+                            ctx.request_repaint();
+                        });
+                    }
                     Err(e) => cx.toasts.push((format!("Could not prepare files: {e}"), false)),
                 },
+                Msg::PickedUpload(i, picked) => {
+                    if !picked.is_empty() {
+                        let dest = self.panes[i].path.clone();
+                        self.put(picked, i, dest, false);
+                    }
+                }
+                Msg::PickedDownload(i, names, dir) => {
+                    if let Some(c) = self.panes[i].conn() {
+                        let srcs: Vec<String> = names.iter().map(|n| self.panes[i].full(n)).collect();
+                        self.download_job(c, srcs, dir, None);
+                    }
+                }
                 Msg::OpenLocal(p) => open_with_system(&p),
                 Msg::ExternalReady(pane, remote, local, conn, stamp) => {
                     let name = crate::remote_edit::file_name(&remote);

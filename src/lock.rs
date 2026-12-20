@@ -125,7 +125,7 @@ impl Gate {
             _ => {}
         }
         let Stage::Open(app) = &mut self.stage else { return };
-        let (with_hello, warned) = (app.vault.settings.lock.hello && crate::hello::available(), app.close_warned);
+        let (with_hello, warned) = (app.vault.settings.lock.hello && crate::hello::available_for(ctx), app.close_warned);
         let (checking, asking) = (self.unlock.running(), self.hello.running());
         let form = &mut self.form;
         let (mut go, mut hello) = (false, false);
@@ -155,7 +155,9 @@ impl Gate {
             self.form.error.clear();
             self.hello.start(&self.rt, ctx, async move { tokio::task::spawn_blocking(move || crate::hello::ask(window)).await? });
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        if checking || asking {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     fn run(&mut self, ctx: &egui::Context, work: Work) {

@@ -47,6 +47,8 @@ pub struct State {
     saved: Vec<SavedTab>,
     pub offer: Vec<SavedTab>,
     pub naming: Option<String>,
+    saving: crate::job::Job<Vec<SavedTab>>,
+    failed_at: Option<std::time::Instant>,
 }
 
 fn path() -> std::path::PathBuf {
@@ -60,7 +62,7 @@ fn load() -> Vec<SavedTab> {
 
 fn store(tabs: &[SavedTab]) -> anyhow::Result<()> {
     let sealed = crate::secure::seal(&serde_json::to_string(tabs)?)?;
-    Ok(crate::secure::write_private(&path(), sealed.as_bytes())?)
+    Ok(crate::secure::write_private_atomic(&path(), sealed.as_bytes())?)
 }
 
 fn files_tab(f: &FilesTab) -> Option<SavedTab> {
@@ -103,6 +105,33 @@ pub fn start(app: &mut App) {
 }
 
 pub fn remember(app: &mut App) {
+    match app.spaces.saving.take() {
+        Some(Ok(tabs)) => {
+            app.spaces.saved = tabs;
+            app.spaces.failed_at = None;
+        }
+        Some(Err(_)) => {
+            app.spaces.failed_at = Some(std::time::Instant::now());
+        }
+        None => {}
+    }
+    if app.spaces.saving.running() || app.spaces.failed_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30)) {
+        return;
+    }
+    let tabs = open_tabs(app);
+    if tabs == app.spaces.saved || (tabs.is_empty() && !app.spaces.offer.is_empty()) {
+        return;
+    }
+    app.spaces.saving.start(&app.shared.rt, &app.shared.ctx, async move {
+        tokio::task::spawn_blocking(move || {
+            store(&tabs)?;
+            Ok(tabs)
+        })
+        .await?
+    });
+}
+
+pub fn remember_now(app: &mut App) {
     let tabs = open_tabs(app);
     if tabs == app.spaces.saved || (tabs.is_empty() && !app.spaces.offer.is_empty()) {
         return;

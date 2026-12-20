@@ -18,6 +18,7 @@ pub struct AppsState {
     open_log: Option<String>,
     confirm_remove: Option<(String, bool)>,
     plan: Option<Result<serde_json::Value, String>>,
+    pick_folder: crate::job::Job<Option<std::path::PathBuf>>,
 }
 
 struct AppEdit {
@@ -117,6 +118,14 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
     let mut cancel = false;
     let mut show_plan = false;
     let copies: Vec<(String, String)> = app.vault.backups.iter().map(|b| (b.id.clone(), b.name.clone())).collect();
+    if let Some(Ok(Some(p))) = app.pages.apps.pick_folder.take() {
+        if let Some(ed) = app.pages.apps.edit.as_mut() {
+            ed.app.local_path = p.to_string_lossy().to_string();
+            if ed.app.name.trim().is_empty() {
+                ed.app.name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            }
+        }
+    }
     let Some(ed) = app.pages.apps.edit.as_mut() else { return };
     kit::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -138,12 +147,8 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
             ui.horizontal(|ui| {
                 ui.add(kit::field(&mut ed.app.local_path).hint_text("C:\\code\\my-api").desired_width(240.0));
                 if ui.button("Browse...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        ed.app.local_path = p.to_string_lossy().to_string();
-                        if ed.app.name.trim().is_empty() {
-                            ed.app.name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                        }
-                    }
+                    let fut = rfd::AsyncFileDialog::new().pick_folder();
+                    app.pages.apps.pick_folder.start(&app.shared.rt, ui.ctx(), async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
                 }
             });
             ui.end_row();

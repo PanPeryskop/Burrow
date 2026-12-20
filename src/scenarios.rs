@@ -464,12 +464,23 @@ pub fn busy(app: &App) -> bool {
 
 fn save_markdown(app: &mut App, s: &Scenario) {
     let name: String = s.name.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    if let Some(p) = rfd::FileDialog::new().add_filter("Markdown", &["md"]).set_file_name(format!("{}.md", name.trim_matches('-'))).save_file() {
-        match std::fs::write(&p, markdown(s)) {
-            Ok(()) => app.toast(format!("Saved {}", p.display()), true),
-            Err(e) => app.toast(format!("{}: {e}", p.display()), false),
+    let data = markdown(s);
+    let fut = rfd::AsyncFileDialog::new().add_filter("Markdown", &["md"]).set_file_name(format!("{}.md", name.trim_matches('-'))).save_file();
+    let events = app.shared.events.clone();
+    let ctx = app.shared.ctx.clone();
+    app.shared.rt.spawn(async move {
+        if let Some(h) = fut.await {
+            let p = h.path().to_path_buf();
+            let res = tokio::task::spawn_blocking(move || std::fs::write(&p, data).map(|()| p)).await;
+            let msg = match res {
+                Ok(Ok(p)) => (format!("Saved {}", p.display()), true),
+                Ok(Err(e)) => (format!("{e}"), false),
+                Err(e) => (format!("{e}"), false),
+            };
+            let _ = events.send(crate::ssh::AppEvent::Toast(msg.0, msg.1));
+            ctx.request_repaint();
         }
-    }
+    });
 }
 
 fn step_ui(ui: &mut egui::Ui, n: usize, last: bool, s: &mut Step) -> Option<i8> {

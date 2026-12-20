@@ -523,21 +523,36 @@ impl FilesTab {
             }
             Act::SetPicker(i) => self.panes[i] = Pane::new(Mode::Picker),
             Act::Upload(i, folder) => {
-                let picked: Vec<PathBuf> = if folder {
-                    rfd::FileDialog::new().pick_folder().into_iter().collect()
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                if folder {
+                    let fut = rfd::AsyncFileDialog::new().pick_folder();
+                    self.rt.spawn(async move {
+                        if let Some(h) = fut.await {
+                            let _ = tx.send(Msg::PickedUpload(i, vec![h.path().to_path_buf()]));
+                            ctx.request_repaint();
+                        }
+                    });
                 } else {
-                    rfd::FileDialog::new().pick_files().unwrap_or_default()
-                };
-                if !picked.is_empty() {
-                    let dest = self.panes[i].path.clone();
-                    self.put(picked, i, dest, false);
+                    let fut = rfd::AsyncFileDialog::new().pick_files();
+                    self.rt.spawn(async move {
+                        if let Some(hs) = fut.await {
+                            let _ = tx.send(Msg::PickedUpload(i, hs.into_iter().map(|h| h.path().to_path_buf()).collect()));
+                            ctx.request_repaint();
+                        }
+                    });
                 }
             }
             Act::DownloadTo(i, names) => {
-                if let (Some(dir), Some(c)) = (rfd::FileDialog::new().pick_folder(), self.panes[i].conn()) {
-                    let srcs: Vec<String> = names.iter().map(|n| self.panes[i].full(n)).collect();
-                    self.download_job(c, srcs, dir, None);
-                }
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                let fut = rfd::AsyncFileDialog::new().pick_folder();
+                self.rt.spawn(async move {
+                    if let Some(h) = fut.await {
+                        let _ = tx.send(Msg::PickedDownload(i, names, h.path().to_path_buf()));
+                        ctx.request_repaint();
+                    }
+                });
             }
             Act::Preview(i, name) => {
                 if let Some(s) = self.source(i, self.panes[i].full(&name)) {

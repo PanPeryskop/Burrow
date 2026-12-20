@@ -61,25 +61,58 @@ pub(super) fn keychain_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.end_row();
             });
             ui.add_space(8.0);
-            if ui.horizontal(|ui| ui.button(format!("{}  Choose key file", egui_phosphor::regular::FOLDER_OPEN)).clicked()).inner {
-                let start = dirs::home_dir().unwrap_or_default().join(".ssh");
-                if let Some(p) = rfd::FileDialog::new().set_directory(start).pick_file() {
-                    let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    match std::fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|pem| ssh::key_from_pem(&name, &pem, &app.pages.import_pass)) {
-                        Ok(mut k) => {
-                            let beside = crate::ssh_cert::beside(&p).to_string_lossy().to_string();
-                            let certified = crate::ssh_cert::check(&k, &beside).is_ok();
-                            if certified {
-                                k.certificate = beside;
-                            }
-                            app.vault.keys.push(k);
-                            app.save();
-                            app.pages.import_pass.clear();
-                            app.toast(format!("Imported {name}{}", if certified { " with its certificate" } else { "" }), true);
-                        }
-                        Err(e) => app.toast(e.to_string(), false),
+            if let Some(res) = app.pages.key_import_job.take() {
+                match res {
+                    Ok(Some((k, certified))) => {
+                        let name = k.name.clone();
+                        app.vault.keys.push(k);
+                        app.save();
+                        app.pages.import_pass.clear();
+                        app.toast(format!("Imported {name}{}", if certified { " with its certificate" } else { "" }), true);
                     }
+                    Ok(None) => {}
+                    Err(e) => app.toast(e, false),
                 }
+            }
+            if let Some(res) = app.pages.key_cert_job.take() {
+                match res {
+                    Ok(Some((kid, cert))) => {
+                        if let Some(x) = app.vault.keys.iter_mut().find(|x| x.id == kid) {
+                            match crate::ssh_cert::check(x, &cert) {
+                                Ok(i) => {
+                                    x.certificate = cert;
+                                    app.pages.cert_lines.remove(&kid);
+                                    app.save();
+                                    app.toast(i.describe(crate::ssh_cert::now()), true);
+                                }
+                                Err(e) => app.toast(e.to_string(), false),
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => app.toast(e, false),
+                }
+            }
+            if ui.horizontal(|ui| ui.add_enabled(!app.pages.key_import_job.running(), egui::Button::new(format!("{}  Choose key file", egui_phosphor::regular::FOLDER_OPEN))).clicked()).inner {
+                let start = dirs::home_dir().unwrap_or_default().join(".ssh");
+                let fut = rfd::AsyncFileDialog::new().set_directory(start).pick_file();
+                let pass = app.pages.import_pass.clone();
+                app.pages.key_import_job.start(&app.shared.rt, ui.ctx(), async move {
+                    let Some(h) = fut.await else { return Ok(None) };
+                    let p = h.path().to_path_buf();
+                    tokio::task::spawn_blocking(move || {
+                        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        let pem = std::fs::read_to_string(&p)?;
+                        let mut k = ssh::key_from_pem(&name, &pem, &pass)?;
+                        let beside = crate::ssh_cert::beside(&p).to_string_lossy().to_string();
+                        let certified = crate::ssh_cert::check(&k, &beside).is_ok();
+                        if certified {
+                            k.certificate = beside;
+                        }
+                        Ok(Some((k, certified)))
+                    })
+                    .await?
+                });
             }
         });
     });
@@ -153,21 +186,28 @@ pub(super) fn cert_line(app: &mut App, k: &SshKey) -> (String, Color32) {
 
 pub(super) fn certificate_menu(app: &mut App, ui: &mut egui::Ui, k: &SshKey) {
     ui.label(RichText::new("For companies that sign SSH keys. The certificate is sent with the key when you log in.").size(11.5).color(pal::MUTED()));
-    let mut saved: Option<String> = None;
-    let choose = |title: &str| rfd::FileDialog::new().set_title(title).set_directory(dirs::home_dir().unwrap_or_default().join(".ssh")).pick_file();
+    let choose = |title: &str| rfd::AsyncFileDialog::new().set_title(title).set_directory(dirs::home_dir().unwrap_or_default().join(".ssh")).pick_file();
     if ui.button("Add from a file...").clicked() {
-        if let Some(p) = choose("Certificate, usually ...-cert.pub") {
-            match std::fs::read_to_string(&p) {
-                Ok(t) => saved = Some(t.trim().to_string()),
-                Err(e) => app.toast(format!("Cannot read {}: {e}", p.display()), false),
-            }
-        }
+        let kid = k.id.clone();
+        let fut = choose("Certificate, usually ...-cert.pub");
+        app.pages.key_cert_job.start(&app.shared.rt, ui.ctx(), async move {
+            let Some(h) = fut.await else { return Ok(None) };
+            let p = h.path().to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let t = std::fs::read_to_string(&p).map_err(|e| anyhow::anyhow!("Cannot read {}: {e}", p.display()))?;
+                Ok(Some((kid, t.trim().to_string())))
+            })
+            .await?
+        });
         ui.close();
     }
     if ui.button("Follow a file that is renewed...").on_hover_text("Burrow reads the file again at each login. Choose this when a tool gives you a new certificate every day.").clicked() {
-        if let Some(p) = choose("Certificate that is renewed, usually ...-cert.pub") {
-            saved = Some(p.to_string_lossy().to_string());
-        }
+        let kid = k.id.clone();
+        let fut = choose("Certificate that is renewed, usually ...-cert.pub");
+        app.pages.key_cert_job.start(&app.shared.rt, ui.ctx(), async move {
+            let Some(h) = fut.await else { return Ok(None) };
+            Ok(Some((kid, h.path().to_string_lossy().to_string())))
+        });
         ui.close();
     }
     if !k.certificate.is_empty() && ui.button("Remove the certificate").clicked() {
@@ -176,17 +216,6 @@ pub(super) fn certificate_menu(app: &mut App, ui: &mut egui::Ui, k: &SshKey) {
         }
         app.save();
         ui.close();
-    }
-    let Some(text) = saved else { return };
-    match crate::ssh_cert::check(k, &text) {
-        Ok(i) => {
-            if let Some(x) = app.vault.keys.iter_mut().find(|x| x.id == k.id) {
-                x.certificate = text;
-            }
-            app.save();
-            app.toast(i.describe(crate::ssh_cert::now()), true);
-        }
-        Err(e) => app.toast(e.to_string(), false),
     }
 }
 

@@ -222,13 +222,25 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     let items = collect(app);
     crate::pages::head(app, ui, "Everything that runs out: certificates, domains, old SSH keys and branch previews.", |app, ui| {
         if ui.add_enabled(!items.is_empty(), egui::Button::new(format!("{}  Save as calendar file", icon::CALENDAR_PLUS))).on_hover_text("An .ics file for Google Calendar, Outlook or Apple Calendar, with a reminder 7 days before").clicked() {
-            if let Some(p) = rfd::FileDialog::new().set_file_name("burrow-dates.ics").add_filter("Calendar", &["ics"]).save_file() {
-                let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
-                match std::fs::write(&p, to_ics(&items, &stamp)) {
-                    Ok(()) => app.toast(format!("Saved {} dates to {}", items.len(), p.display()), true),
-                    Err(e) => app.toast(format!("Could not save the file: {e}"), false),
+            let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
+            let count = items.len();
+            let data = to_ics(&items, &stamp);
+            let fut = rfd::AsyncFileDialog::new().set_file_name("burrow-dates.ics").add_filter("Calendar", &["ics"]).save_file();
+            let events = app.shared.events.clone();
+            let ctx = ui.ctx().clone();
+            app.shared.rt.spawn(async move {
+                if let Some(h) = fut.await {
+                    let p = h.path().to_path_buf();
+                    let res = tokio::task::spawn_blocking(move || std::fs::write(&p, data).map(|()| p)).await;
+                    let msg = match res {
+                        Ok(Ok(p)) => (format!("Saved {count} dates to {}", p.display()), true),
+                        Ok(Err(e)) => (format!("Could not save the file: {e}"), false),
+                        Err(e) => (format!("Could not save the file: {e}"), false),
+                    };
+                    let _ = events.send(crate::ssh::AppEvent::Toast(msg.0, msg.1));
+                    ctx.request_repaint();
                 }
-            }
+            });
         }
     });
     ui.horizontal(|ui| {

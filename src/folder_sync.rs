@@ -226,10 +226,12 @@ struct Read {
     problems: Vec<String>,
     keys: Keys,
     seen: Seen,
+    own_exists: bool,
 }
 
 fn read_all(dir: &Path, own: &str, me: &str, password: &str, mut keys: Keys) -> Result<Read> {
     let seen = listing(dir, own)?;
+    let own_exists = dir.join(own).exists();
     let (mut copies, mut problems) = (vec![], vec![]);
     for (name, size, _) in seen.iter().take(MAX_COPIES) {
         let one = || -> Result<Copy> {
@@ -247,7 +249,7 @@ fn read_all(dir: &Path, own: &str, me: &str, password: &str, mut keys: Keys) -> 
     if seen.len() > MAX_COPIES {
         problems.push(format!("There are {} sync files here. Delete the ones of computers you no longer use.", seen.len()));
     }
-    Ok(Read { copies, problems, keys, seen })
+    Ok(Read { copies, problems, keys, seen, own_exists })
 }
 
 pub fn write_whole(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
@@ -307,6 +309,7 @@ pub struct State {
     pub problems: Vec<String>,
     pub done_at: Option<String>,
     show: bool,
+    pick_folder: Job<Option<PathBuf>>,
 }
 
 fn config(app: &App) -> Option<(String, String, String)> {
@@ -385,7 +388,7 @@ pub fn tick(app: &mut App) {
             let Some(memory) = &st.memory else { return };
             let copy = Copy { by: me.clone(), name: lan_sync::computer_name(), items: items_of(&app.vault), stamps: memory.stamps.clone() };
             let digest = digest(&copy);
-            if digest == memory.written && dir.join(file_of(&me)).exists() {
+            if digest == memory.written && read.own_exists {
                 st.done_at = Some(crate::clock::text("%H:%M"));
                 return;
             }
@@ -400,7 +403,7 @@ pub fn tick(app: &mut App) {
                 return;
             }
             let changed = matches!(st.changed.take(), Some(Ok(true)));
-            let saved = st.vault_at != model::vault_mtime() && st.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+            let saved = st.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) && st.vault_at != model::vault_mtime();
             if changed || saved {
                 st.looked = Some(Instant::now());
                 let keys = st.keys.clone();
@@ -435,16 +438,18 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
             return;
         }
         let st = &mut app.pages.folder_sync;
+        if let Some(Ok(Some(p))) = st.pick_folder.take() {
+            s.folder = p.to_string_lossy().to_string();
+            s.folder_id = model::new_id();
+            changed = true;
+        }
         ui.add_space(6.0);
         egui::Grid::new("folder-sync-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
             ui.label("Folder");
             ui.horizontal(|ui| {
                 if ui.button(if s.folder.is_empty() { "Choose…" } else { "Change…" }).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        s.folder = p.to_string_lossy().to_string();
-                        s.folder_id = model::new_id();
-                        changed = true;
-                    }
+                    let fut = rfd::AsyncFileDialog::new().pick_folder();
+                    st.pick_folder.start(&app.shared.rt, ui.ctx(), async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
                 }
                 if !s.folder.is_empty() {
                     ui.add(egui::Label::new(RichText::new(&s.folder).color(pal::TEXT())).truncate());

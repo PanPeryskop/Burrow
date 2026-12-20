@@ -96,7 +96,16 @@ impl History {
 
     pub fn tick(&mut self) {
         if self.dirty && self.changed_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
-            self.save();
+            self.dirty = false;
+            let entries = self.entries.clone();
+            let path = path();
+            std::thread::spawn(move || {
+                if let Ok(j) = serde_json::to_string(&entries) {
+                    if let Ok(sealed) = crate::secure::seal(&j) {
+                        let _ = crate::secure::write_private_atomic(&path, sealed.as_bytes());
+                    }
+                }
+            });
         }
     }
 
@@ -107,7 +116,7 @@ impl History {
         self.dirty = false;
         if let Ok(j) = serde_json::to_string(&self.entries) {
             if let Ok(sealed) = crate::secure::seal(&j) {
-                let _ = crate::secure::write_private(&path(), sealed.as_bytes());
+                let _ = crate::secure::write_private_atomic(&path(), sealed.as_bytes());
             }
         }
     }

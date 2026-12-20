@@ -331,7 +331,7 @@ fn add_missing<T: Clone>(into: &mut Vec<T>, from: Vec<T>, same: impl Fn(&T, &T) 
     n
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Applied {
     pub items: usize,
     pub notes: Vec<String>,

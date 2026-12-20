@@ -102,6 +102,27 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     Ok(())
 }
 
+pub fn write_private_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), crate::model::new_id()));
+    if let Err(e) = write_private(&tmp, data) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let mut res = std::fs::rename(&tmp, path);
+    for _ in 0..4 {
+        if res.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        res = std::fs::rename(&tmp, path);
+    }
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn dpapi(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;

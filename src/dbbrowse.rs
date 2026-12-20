@@ -273,12 +273,26 @@ fn grid(ui: &mut egui::Ui, r: &Rows, most: usize, sort: Option<&(String, bool)>)
 fn save(app: &mut App, v: &View, r: &Rows) {
     let label = v.table.as_ref().map_or(v.db.db.clone(), |t| t.name.clone());
     let file: String = label.chars().map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '-' }).collect();
-    let Some(p) = rfd::FileDialog::new().set_file_name(format!("{file}.csv")).add_filter("CSV", &["csv"]).save_file() else { return };
-    match std::fs::write(&p, to_csv(r)) {
-        Ok(()) if r.cut => app.toast(format!("Saved the first {} rows. The rest was too big.", r.rows.len()), false),
-        Ok(()) => app.toast(format!("Saved {} rows to {}", r.rows.len(), p.display()), true),
-        Err(e) => app.toast(format!("Could not save the file: {e}"), false),
-    }
+    let data = to_csv(r);
+    let rows = r.rows.len();
+    let cut = r.cut;
+    let fut = rfd::AsyncFileDialog::new().set_file_name(format!("{file}.csv")).add_filter("CSV", &["csv"]).save_file();
+    let events = app.shared.events.clone();
+    let ctx = app.shared.ctx.clone();
+    app.shared.rt.spawn(async move {
+        if let Some(h) = fut.await {
+            let p = h.path().to_path_buf();
+            let res = tokio::task::spawn_blocking(move || std::fs::write(&p, data).map(|()| p)).await;
+            let msg = match res {
+                Ok(Ok(_)) if cut => (format!("Saved the first {rows} rows. The rest was too big."), false),
+                Ok(Ok(p)) => (format!("Saved {rows} rows to {}", p.display()), true),
+                Ok(Err(e)) => (format!("Could not save the file: {e}"), false),
+                Err(e) => (format!("Could not save the file: {e}"), false),
+            };
+            let _ = events.send(crate::ssh::AppEvent::Toast(msg.0, msg.1));
+            ctx.request_repaint();
+        }
+    });
 }
 
 pub fn window(app: &mut App, ctx: &egui::Context) {

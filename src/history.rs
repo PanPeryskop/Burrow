@@ -100,8 +100,8 @@ type Known = HashMap<String, (i64, Option<f64>)>;
 static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
 
 pub fn record(host_id: &str, s: &Sample) {
-    let mut known = KNOWN.get_or_init(Default::default).lock();
-    if known.get(host_id).is_some_and(|(at, _)| (0..APART).contains(&(s.at - at))) {
+    let recent = KNOWN.get_or_init(Default::default).lock().get(host_id).is_some_and(|(at, _)| (0..APART).contains(&(s.at - at)));
+    if recent {
         return;
     }
     let dir = folder();
@@ -110,7 +110,9 @@ pub fn record(host_id: &str, s: &Sample) {
         let _ = save_to(&dir, host_id, s);
         all.push(*s);
     }
-    known.insert(host_id.to_string(), (all.last().map_or(s.at, |l| l.at), days_left(&all)));
+    let latest = all.last().map_or(s.at, |l| l.at);
+    let forecast = days_left(&all);
+    KNOWN.get_or_init(Default::default).lock().insert(host_id.to_string(), (latest, forecast));
 }
 
 pub fn full_in(host_id: &str) -> Option<f64> {
@@ -164,11 +166,17 @@ pub struct View {
     days: i64,
     all: Vec<Sample>,
     read: Instant,
+    loading: crate::job::Job<Vec<Sample>>,
 }
 
 pub fn open(app: &mut App, host: &Host) {
-    let all = load_from(&folder(), &host.id, clock::unix() - KEEP);
-    app.pages.history = Some(View { host: host.clone(), days: 1, all, read: Instant::now() });
+    let loading = crate::job::Job::default();
+    let hid = host.id.clone();
+    let since = clock::unix() - KEEP;
+    loading.start(&app.shared.rt, &app.shared.ctx, async move {
+        Ok(tokio::task::spawn_blocking(move || load_from(&folder(), &hid, since)).await?)
+    });
+    app.pages.history = Some(View { host: host.clone(), days: 1, all: vec![], read: Instant::now(), loading });
 }
 
 fn ticks(from: i64, to: i64, days: i64) -> Vec<(i64, String)> {
@@ -237,10 +245,17 @@ fn to_csv(all: &[Sample]) -> String {
 
 pub fn window(app: &mut App, ctx: &egui::Context) {
     let Some(mut v) = app.pages.history.take() else { return };
-    let now = clock::unix();
-    if v.read.elapsed() > Duration::from_secs(60) {
-        v.all = load_from(&folder(), &v.host.id, now - KEEP);
+    if let Some(Ok(all)) = v.loading.take() {
+        v.all = all;
         v.read = Instant::now();
+    }
+    let now = clock::unix();
+    if !v.loading.running() && v.read.elapsed() > Duration::from_secs(60) {
+        let hid = v.host.id.clone();
+        v.read = Instant::now();
+        v.loading.start(&app.shared.rt, ctx, async move {
+            Ok(tokio::task::spawn_blocking(move || load_from(&folder(), &hid, now - KEEP)).await?)
+        });
     }
     let room = ctx.content_rect().size() - Vec2::new(40.0, 90.0);
     let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -274,12 +289,24 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         }
     });
     if save {
-        if let Some(p) = rfd::FileDialog::new().set_file_name(format!("{}-load.csv", v.host.display_name())).add_filter("CSV", &["csv"]).save_file() {
-            match std::fs::write(&p, to_csv(&v.all)) {
-                Ok(()) => app.toast(format!("Saved {}", p.display()), true),
-                Err(e) => app.toast(format!("Could not save the file: {e}"), false),
+        let name = format!("{}-load.csv", v.host.display_name());
+        let data = to_csv(&v.all);
+        let fut = rfd::AsyncFileDialog::new().set_file_name(name).add_filter("CSV", &["csv"]).save_file();
+        let events = app.shared.events.clone();
+        let ctx2 = ctx.clone();
+        app.shared.rt.spawn(async move {
+            if let Some(h) = fut.await {
+                let p = h.path().to_path_buf();
+                let res = tokio::task::spawn_blocking(move || std::fs::write(&p, data).map(|()| p)).await;
+                let msg = match res {
+                    Ok(Ok(p)) => (format!("Saved {}", p.display()), true),
+                    Ok(Err(e)) => (format!("Could not save the file: {e}"), false),
+                    Err(e) => (format!("Could not save the file: {e}"), false),
+                };
+                let _ = events.send(crate::ssh::AppEvent::Toast(msg.0, msg.1));
+                ctx2.request_repaint();
             }
-        }
+        });
     }
     if open {
         app.pages.history = Some(v);

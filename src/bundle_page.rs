@@ -14,13 +14,27 @@ pub struct BundleState {
     pub some_hosts: bool,
     pub hosts: HashSet<String>,
     pub no_secrets: bool,
-    pub export: Job<(String, u64)>,
+    pub export: Job<Option<(String, u64)>>,
     pub opening: Job<Box<Contents>>,
+    pub picking: Job<Option<std::path::PathBuf>>,
+    pub applying: Job<(crate::model::Vault, bundle::Applied, bool)>,
 }
 
 impl Default for BundleState {
     fn default() -> Self {
-        BundleState { parts: Part::ALL.into_iter().collect(), pw: String::new(), pw2: String::new(), import: None, some_hosts: false, hosts: HashSet::new(), no_secrets: false, export: Job::default(), opening: Job::default() }
+        BundleState {
+            parts: Part::ALL.into_iter().collect(),
+            pw: String::new(),
+            pw2: String::new(),
+            import: None,
+            some_hosts: false,
+            hosts: HashSet::new(),
+            no_secrets: false,
+            export: Job::default(),
+            opening: Job::default(),
+            picking: Job::default(),
+            applying: Job::default(),
+        }
     }
 }
 
@@ -34,9 +48,10 @@ pub fn start_import(app: &mut App, path: std::path::PathBuf) {
 }
 
 pub fn pick_import(app: &mut App) {
-    if let Some(p) = rfd::FileDialog::new().add_filter("Burrow data", &[bundle::EXT, "json"]).pick_file() {
-        start_import(app, p);
-    }
+    let fut = rfd::AsyncFileDialog::new().add_filter("Burrow data", &[bundle::EXT, "json"]).pick_file();
+    app.pages.bundle.picking.start(&app.shared.rt, &app.shared.ctx, async move {
+        Ok(fut.await.map(|h| h.path().to_path_buf()))
+    });
 }
 
 pub fn card(app: &mut App, ui: &mut egui::Ui) {
@@ -125,38 +140,39 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new("Packing and encrypting...").size(12.0).color(pal::MUTED()));
             }
         });
-        if let Some(r) = app.pages.bundle.export.result() {
-            app.pages.bundle.export.reset();
+        if let Some(r) = app.pages.bundle.export.take() {
             match r {
-                Ok((path, size)) => {
+                Ok(Some((path, size))) => {
                     app.pages.bundle.pw.clear();
                     app.pages.bundle.pw2.clear();
                     app.toast(format!("Saved {path} ({})", crate::services::human_bytes(size)), true);
                 }
+                Ok(None) => {}
                 Err(e) => app.toast(format!("Export failed: {e}"), false),
             }
         }
         if export {
-            if let Some(p) = rfd::FileDialog::new().set_file_name(bundle::default_name()).add_filter("Burrow data", &[bundle::EXT]).save_file() {
-                let st = &app.pages.bundle;
-                let (parts, hosts, pw, no_secrets) = (st.parts.clone(), st.some_hosts.then(|| st.hosts.clone()), st.pw.clone(), st.no_secrets);
-                let vault = app.vault.clone();
-                st.export.start(&app.shared.rt, &app.shared.ctx, async move {
-                    tokio::task::spawn_blocking(move || {
-                        let mut contents = bundle::collect(&vault, &parts);
-                        if let Some(hosts) = hosts {
-                            bundle::keep_hosts(&mut contents, &vault, &hosts);
-                        }
-                        if no_secrets {
-                            bundle::strip_secrets(&mut contents);
-                        }
-                        let bytes = bundle::seal(&contents, &pw)?;
-                        crate::secure::write_private(&p, &bytes)?;
-                        Ok((p.display().to_string(), bytes.len() as u64))
-                    })
-                    .await?
-                });
-            }
+            let fut = rfd::AsyncFileDialog::new().set_file_name(bundle::default_name()).add_filter("Burrow data", &[bundle::EXT]).save_file();
+            let st = &app.pages.bundle;
+            let (parts, hosts, pw, no_secrets) = (st.parts.clone(), st.some_hosts.then(|| st.hosts.clone()), st.pw.clone(), st.no_secrets);
+            let vault = app.vault.clone();
+            st.export.start(&app.shared.rt, &app.shared.ctx, async move {
+                let Some(h) = fut.await else { return Ok(None) };
+                let p = h.path().to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    let mut contents = bundle::collect(&vault, &parts);
+                    if let Some(hosts) = hosts {
+                        bundle::keep_hosts(&mut contents, &vault, &hosts);
+                    }
+                    if no_secrets {
+                        bundle::strip_secrets(&mut contents);
+                    }
+                    let bytes = bundle::seal(&contents, &pw)?;
+                    crate::secure::write_private(&p, &bytes)?;
+                    Ok(Some((p.display().to_string(), bytes.len() as u64)))
+                })
+                .await?
+            });
         }
         if import {
             pick_import(app);
@@ -165,6 +181,24 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
 }
 
 pub fn dialogs(app: &mut App, ctx: &egui::Context) {
+    if let Some(Ok(Some(p))) = app.pages.bundle.picking.take() {
+        start_import(app, p);
+    }
+    if let Some(res) = app.pages.bundle.applying.take() {
+        match res {
+            Ok((vault, r, replace)) => {
+                app.vault = vault;
+                app.save();
+                app.pages.inventory = Default::default();
+                let mut msg = if replace { "Imported the file".to_string() } else { format!("Imported {} new item(s)", r.items) };
+                if !r.notes.is_empty() {
+                    msg.push_str(&format!(" · {}", r.notes.join(" · ")));
+                }
+                app.toast(msg, true);
+            }
+            Err(e) => app.toast(format!("Import failed: {e}"), false),
+        }
+    }
     let Some(step) = app.pages.bundle.import.take() else { return };
     let mut keep = true;
     let next = match step {
@@ -288,24 +322,18 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
             });
             if go {
                 keep = false;
-                app.save_now();
-                let before = app.vault.clone();
-                let done = crate::model::keep_vault_copy("before-import").and_then(|_| bundle::apply(&mut app.vault, *contents.clone(), &parts, replace));
-                if done.is_err() {
-                    app.vault = before;
-                }
-                match done {
-                    Ok(r) => {
-                        app.save();
-                        app.pages.inventory = Default::default();
-                        let mut msg = if replace { "Imported the file".to_string() } else { format!("Imported {} new item(s)", r.items) };
-                        if !r.notes.is_empty() {
-                            msg.push_str(&format!(" · {}", r.notes.join(" · ")));
-                        }
-                        app.toast(msg, true);
-                    }
-                    Err(e) => app.toast(format!("Import failed: {e}"), false),
-                }
+                let mut vault = app.vault.clone();
+                let contents = *contents.clone();
+                let parts = parts.clone();
+                app.pages.bundle.applying.start(&app.shared.rt, ctx, async move {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = vault.save();
+                        crate::model::keep_vault_copy("before-import")?;
+                        let r = bundle::apply(&mut vault, contents, &parts, replace)?;
+                        Ok((vault, r, replace))
+                    })
+                    .await?
+                });
             }
             Import::Preview { path, contents, parts, replace, confirm }
         }

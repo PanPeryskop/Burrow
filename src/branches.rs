@@ -233,10 +233,16 @@ pub fn tick(app: &mut App) {
     app.pages.branches.removing = rest;
     for (id, j) in done {
         let Some(a) = app.vault.apps.iter().find(|a| a.id == id).cloned() else { continue };
-        if matches!(j.result(), Some(Ok(_))) {
-            app.vault.apps.retain(|a| a.id != id);
-            app.save();
-            app.toast(format!("The preview {} was removed, because its time is up", a.name), true);
+        match j.result() {
+            Some(Ok(_)) => {
+                app.vault.apps.retain(|a| a.id != id);
+                app.save();
+                app.toast(format!("The preview {} was removed, because its time is up", a.name), true);
+            }
+            Some(Err(e)) => {
+                app.toast(format!("Could not remove expired preview {}: {e}", a.name), false);
+            }
+            None => {}
         }
     }
     if !app.pages.branches.removing.is_empty() || app.pages.branches.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) || app.started_at().elapsed() < Duration::from_secs(20) {

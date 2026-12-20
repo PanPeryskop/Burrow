@@ -16,6 +16,9 @@ const KINDS: [AgentKind; 4] = [AgentKind::ClaudeCode, AgentKind::Codex, AgentKin
 pub struct AgentChatState {
     pub prompt: String,
     found: Option<Vec<(AgentKind, Option<PathBuf>)>>,
+    antigravity_has: Option<bool>,
+    scanning: crate::job::Job<(Vec<(AgentKind, Option<PathBuf>)>, bool)>,
+    pick_folder: crate::job::Job<Option<PathBuf>>,
 }
 
 fn install_hint(kind: AgentKind) -> &'static str {
@@ -36,24 +39,35 @@ fn program_name(kind: AgentKind) -> Option<&'static str> {
     }
 }
 
-fn refresh(state: &mut AgentChatState) {
-    state.found = Some(KINDS.iter().map(|k| (*k, program_name(*k).and_then(local::find_program))).collect());
+fn refresh(state: &mut AgentChatState, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
+    if state.scanning.running() {
+        return;
+    }
+    state.scanning.start(rt, ctx, async {
+        tokio::task::spawn_blocking(|| {
+            let found = KINDS.iter().map(|k| (*k, program_name(*k).and_then(local::find_program))).collect();
+            let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let ag = crate::integrations::antigravity_has_burrow(&exe);
+            Ok((found, ag))
+        })
+        .await?
+    });
 }
 
-fn antigravity_connect(ui: &mut egui::Ui, kind: AgentKind, ready: bool) -> Option<(String, bool)> {
-    if kind != AgentKind::Antigravity || !ready {
+fn antigravity_connect(ui: &mut egui::Ui, state: &mut AgentChatState, kind: AgentKind, ready: bool) -> Option<(String, bool)> {
+    if kind != AgentKind::Antigravity || !ready || state.antigravity_has != Some(false) {
         return None;
     }
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    if crate::integrations::antigravity_has_burrow(&exe) {
-        return None;
-    }
     let mut out = None;
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Antigravity doesn't have Burrow's tools yet.").size(12.0).color(pal::WARN()));
         if ui.button("Connect").clicked() {
             out = Some(match crate::integrations::Client::Antigravity.add(&exe) {
-                Ok(()) => ("Antigravity can now use Burrow's tools".to_string(), true),
+                Ok(()) => {
+                    state.antigravity_has = Some(true);
+                    ("Antigravity can now use Burrow's tools".to_string(), true)
+                }
                 Err(e) => (format!("Antigravity: {e}"), false),
             });
         }
@@ -67,8 +81,16 @@ fn installed(state: &AgentChatState, kind: AgentKind) -> Option<bool> {
 }
 
 pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
+    if let Some(Ok((found, ag))) = app.pages.agent_chat.scanning.take() {
+        app.pages.agent_chat.found = Some(found);
+        app.pages.agent_chat.antigravity_has = Some(ag);
+    }
+    if let Some(Ok(Some(p))) = app.pages.agent_chat.pick_folder.take() {
+        app.vault.settings.agent_chat.folder = p.to_string_lossy().to_string();
+        app.dirty = true;
+    }
     if app.pages.agent_chat.found.is_none() {
-        refresh(&mut app.pages.agent_chat);
+        refresh(&mut app.pages.agent_chat, &app.shared.rt, ui.ctx());
     }
     let mut start = false;
     let mut note: Option<(String, bool)> = None;
@@ -82,7 +104,7 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                 kit::heading(ui, "Start an agent");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("\u{E036}  Look again").on_hover_text("Check which agents are installed").clicked() {
-                        refresh(&mut app.pages.agent_chat);
+                        refresh(&mut app.pages.agent_chat, &app.shared.rt, ui.ctx());
                     }
                 });
             });
@@ -118,7 +140,8 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new(format!("Install it first, for example with:  {}", install_hint(chat.kind))).monospace().size(12.0).color(pal::WARN()));
                 ui.add_space(4.0);
             }
-            note = antigravity_connect(ui, chat.kind, installed(&app.pages.agent_chat, chat.kind) == Some(true));
+            let ag_ready = installed(&app.pages.agent_chat, chat.kind) == Some(true);
+            note = antigravity_connect(ui, &mut app.pages.agent_chat, chat.kind, ag_ready);
             egui::Grid::new("agent-start").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 if chat.kind == AgentKind::Custom {
                     ui.label("Command");
@@ -130,10 +153,8 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                     let home = dirs::home_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
                     changed |= ui.add(kit::field(&mut chat.folder).hint_text(home).desired_width(330.0)).changed();
                     if ui.button("\u{E24A}  Browse…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                            chat.folder = p.to_string_lossy().to_string();
-                            changed = true;
-                        }
+                        let fut = rfd::AsyncFileDialog::new().pick_folder();
+                        app.pages.agent_chat.pick_folder.start(&app.shared.rt, ui.ctx(), async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
                     }
                     if !chat.recent_folders.is_empty() {
                         crate::ui::menu_button(ui, "\u{E136}", |ui| {
@@ -284,8 +305,12 @@ fn start_side_agent(app: &mut App, s: &Arc<TermSession>) {
 }
 
 pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
+    if let Some(Ok((found, ag))) = app.pages.agent_chat.scanning.take() {
+        app.pages.agent_chat.found = Some(found);
+        app.pages.agent_chat.antigravity_has = Some(ag);
+    }
     if app.pages.agent_chat.found.is_none() {
-        refresh(&mut app.pages.agent_chat);
+        refresh(&mut app.pages.agent_chat, &app.shared.rt, ui.ctx());
     }
     let agent = app.side_agents.get(&s.id).and_then(|id| app.shared.session(*id));
     let host = app.vault.host_by_id(&s.host.id).map(|h| crate::model::agent_view(&app.vault, h));
@@ -321,7 +346,7 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         if !ready {
             ui.label(RichText::new(format!("{} is not installed: {}", kind.label(), install_hint(kind))).monospace().size(11.5).color(pal::WARN()));
         }
-        if let Some((msg, ok)) = antigravity_connect(ui, kind, ready) {
+        if let Some((msg, ok)) = antigravity_connect(ui, &mut app.pages.agent_chat, kind, ready) {
             app.toast(msg, ok);
         }
         if ui.add_enabled(ready, kit::primary_button(&format!("{}  Start {}", egui_phosphor::regular::PLAY, kind.label()))).clicked() {

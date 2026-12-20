@@ -813,14 +813,17 @@ pub struct State {
 }
 
 pub fn start(app: &mut App, source: Source) {
-    let path = if source == Source::File {
-        let Some(p) = rfd::FileDialog::new().pick_file() else { return };
-        Some(p)
-    } else {
-        None
-    };
     let job = Job::default();
-    job.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || look(source, path)).await? });
+    if source == Source::File {
+        let fut = rfd::AsyncFileDialog::new().pick_file();
+        job.start(&app.shared.rt, &app.shared.ctx, async move {
+            let Some(h) = fut.await else { return Ok(vec![]) };
+            let path = Some(h.path().to_path_buf());
+            tokio::task::spawn_blocking(move || look(source, path)).await?
+        });
+    } else {
+        job.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || look(source, None)).await? });
+    }
     app.pages.imports = State { looking: Some((source, job)), ..Default::default() };
 }
 

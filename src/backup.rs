@@ -38,6 +38,9 @@ pub struct BackupState {
     pub edit: Option<BackupJob>,
     pub found: Job<Vec<Found>>,
     pub restore: Option<(BackupJob, Vec<(PathBuf, u64, String)>, Option<PathBuf>)>,
+    pub restore_list: Job<(BackupJob, Vec<(PathBuf, u64, String)>)>,
+    pub pick_dir: Job<Option<PathBuf>>,
+    pub pick_restore_file: Job<Option<PathBuf>>,
     pub restoring: Job<String>,
     pub no_safety_copy: bool,
     pub checked_at: Option<Instant>,
@@ -547,18 +550,27 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             app.pages.backups.found.reset();
         }
     });
+    if let Some(Ok(Some(p))) = app.pages.backups.pick_dir.take() {
+        app.vault.settings.backup_dir = p.to_string_lossy().to_string();
+        app.save();
+    }
+    if let Some(Ok((j, list))) = app.pages.backups.restore_list.take() {
+        app.pages.backups.restoring.reset();
+        app.pages.backups.restore = Some((j, list, None));
+    }
     let dir = root(&app.vault);
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{}  Saved in {}", icon::FOLDER, dir.display())).size(12.5).color(pal::MUTED()));
-        if ui.small_button("Change").clicked() {
-            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                app.vault.settings.backup_dir = p.to_string_lossy().to_string();
-                app.save();
-            }
+        if ui.button("Change").clicked() {
+            let fut = rfd::AsyncFileDialog::new().pick_folder();
+            app.pages.backups.pick_dir.start(&app.shared.rt, ui.ctx(), async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
         }
-        if ui.small_button("Open").clicked() {
-            let _ = std::fs::create_dir_all(&dir);
-            crate::files::open_with_system(&dir.to_string_lossy());
+        if ui.button("Open").clicked() {
+            let dir_copy = dir.clone();
+            app.shared.rt.spawn_blocking(move || {
+                let _ = std::fs::create_dir_all(&dir_copy);
+                crate::files::open_with_system(&dir_copy.to_string_lossy());
+            });
         }
     });
     ui.horizontal(|ui| {
@@ -646,9 +658,10 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         start(app, &j, false);
     }
     if let Some(j) = restore_of {
-        let list = files(&folder(&app.vault, &j));
-        app.pages.backups.restoring.reset();
-        app.pages.backups.restore = Some((j, list, None));
+        let dir = folder(&app.vault, &j);
+        app.pages.backups.restore_list.start(&app.shared.rt, ui.ctx(), async move {
+            tokio::task::spawn_blocking(move || Ok((j, files(&dir)))).await?
+        });
     }
     if let Some(id) = app.pages.backups.delete.clone() {
         let mut answer = None;
@@ -714,12 +727,23 @@ fn lock_window(app: &mut App, ctx: &egui::Context) {
                     app.toast("Recovery key copied. Paste it into your password manager.", true);
                 }
                 if ui.button("Save to a file...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().set_file_name("burrow-recovery-key.txt").save_file() {
-                        match save_key_file(&p, &w.key) {
-                            Ok(()) => app.toast("Recovery key saved. Keep the file away from this computer.", true),
-                            Err(e) => app.toast(e.to_string(), false),
+                    let key = w.key.clone();
+                    let fut = rfd::AsyncFileDialog::new().set_file_name("burrow-recovery-key.txt").save_file();
+                    let events = app.shared.events.clone();
+                    let ctx = ui.ctx().clone();
+                    app.shared.rt.spawn(async move {
+                        if let Some(h) = fut.await {
+                            let p = h.path().to_path_buf();
+                            let res = tokio::task::spawn_blocking(move || save_key_file(&p, &key)).await;
+                            let msg = match res {
+                                Ok(Ok(())) => ("Recovery key saved. Keep the file away from this computer.".to_string(), true),
+                                Ok(Err(e)) => (e.to_string(), false),
+                                Err(e) => (e.to_string(), false),
+                            };
+                            let _ = events.send(crate::ssh::AppEvent::Toast(msg.0, msg.1));
+                            ctx.request_repaint();
                         }
-                    }
+                    });
                 }
             });
             ui.add_space(8.0);
@@ -900,6 +924,9 @@ fn editor(app: &mut App, ui: &mut egui::Ui) {
 
 fn restore_window(app: &mut App, ctx: &egui::Context) {
     let Some((j, list, mut pick)) = app.pages.backups.restore.take() else { return };
+    if let Some(Ok(Some(p))) = app.pages.backups.pick_restore_file.take() {
+        pick = Some(p);
+    }
     let mut open = true;
     let mut go = false;
     let busy = app.pages.backups.restoring.running();
@@ -948,20 +975,20 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
                 go = true;
             }
             if ui.button(format!("{}  Other file...", icon::FILE)).clicked() {
-                if let Some(p) = rfd::FileDialog::new().pick_file() {
-                    pick = Some(p);
-                }
+                let fut = rfd::AsyncFileDialog::new().pick_file();
+                app.pages.backups.pick_restore_file.start(&app.shared.rt, ctx, async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
             }
             let name = pick.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if let (Some(plain), Some(from)) = (name.strip_suffix(sealed::EXT), pick.clone()) {
                 if ui.add_enabled(!busy, egui::Button::new("Save a readable copy...")).on_hover_text("Decrypt this copy into a file you choose, without touching the server").clicked() {
-                    if let Some(to) = rfd::FileDialog::new().set_file_name(plain).save_file() {
-                        let keys = app.vault.backup_lock.keys.clone();
-                        app.pages.backups.restoring.start(&app.shared.rt, &app.shared.ctx, async move {
-                            let n = tokio::task::spawn_blocking(move || save_readable(&from, &to, &keys)).await??;
-                            Ok(format!("Saved a readable copy, {}", job::human(n)))
-                        });
-                    }
+                    let fut = rfd::AsyncFileDialog::new().set_file_name(plain).save_file();
+                    let keys = app.vault.backup_lock.keys.clone();
+                    app.pages.backups.restoring.start(&app.shared.rt, &app.shared.ctx, async move {
+                        let Some(h) = fut.await else { return Ok(String::new()) };
+                        let to = h.path().to_path_buf();
+                        let n = tokio::task::spawn_blocking(move || save_readable(&from, &to, &keys)).await??;
+                        Ok(format!("Saved a readable copy, {}", job::human(n)))
+                    });
                 }
             }
         });

@@ -13,8 +13,10 @@ pub struct ChangesState {
     sessions: Vec<Session>,
     statuses: HashMap<String, HashMap<String, Status>>,
     loaded: Option<Instant>,
+    loading: crate::job::Job<(Vec<Session>, HashMap<String, HashMap<String, Status>>)>,
     run: Arc<Mutex<Run>>,
     diff: Option<DiffView>,
+    diff_job: crate::job::Job<DiffView>,
     closed: HashSet<String>,
     opened: HashSet<String>,
     forget: Option<String>,
@@ -28,6 +30,7 @@ struct Run {
     finished: bool,
 }
 
+#[derive(Clone)]
 struct DiffView {
     title: String,
     lines: Vec<Option<(char, String)>>,
@@ -48,10 +51,19 @@ pub fn when(at: &str) -> String {
     }
 }
 
-fn reload(st: &mut ChangesState) {
-    st.sessions = undo::list_sessions().into_iter().filter(|s| !s.changes.is_empty()).take(60).collect();
-    st.statuses = st.sessions.iter().map(|s| (s.id.clone(), undo::load_status(&s.id))).collect();
+fn reload(st: &mut ChangesState, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
+    if st.loading.running() {
+        return;
+    }
     st.loaded = Some(Instant::now());
+    st.loading.start(rt, ctx, async {
+        tokio::task::spawn_blocking(|| {
+            let sessions: Vec<Session> = undo::list_sessions().into_iter().filter(|s| !s.changes.is_empty()).take(60).collect();
+            let statuses: HashMap<String, HashMap<String, Status>> = sessions.iter().map(|s| (s.id.clone(), undo::load_status(&s.id))).collect();
+            Ok((sessions, statuses))
+        })
+        .await?
+    });
 }
 
 fn start(app: &App, session: String, ids: Vec<String>, force: bool) {
@@ -98,18 +110,22 @@ fn start(app: &App, session: String, ids: Vec<String>, force: bool) {
     });
 }
 
-fn open_diff(st: &mut ChangesState, session: &str, c: &Change) -> Result<(), String> {
-    let (path, old, new) = c.file_diff().ok_or("No file content was saved for this change")?;
-    let old = match old {
-        Some(b) => String::from_utf8_lossy(&undo::load_blob(session, b).map_err(|e| e.to_string())?).to_string(),
-        None => String::new(),
-    };
-    let new = String::from_utf8_lossy(&undo::load_blob(session, new).map_err(|e| e.to_string())?).to_string();
-    let full = undo::line_diff(&old, &new);
-    let added = full.iter().filter(|l| l.0 == '+').count();
-    let removed = full.iter().filter(|l| l.0 == '-').count();
-    st.diff = Some(DiffView { title: format!("{path} on {}", c.host), lines: undo::compact_diff(&full, 3), added, removed });
-    Ok(())
+fn start_diff(st: &mut ChangesState, rt: &tokio::runtime::Handle, ctx: &egui::Context, session: String, c: Change) {
+    st.diff_job.start(rt, ctx, async move {
+        tokio::task::spawn_blocking(move || {
+            let (path, old, new) = c.file_diff().ok_or_else(|| anyhow::anyhow!("No file content was saved for this change"))?;
+            let old = match old {
+                Some(b) => String::from_utf8_lossy(&undo::load_blob(&session, b)?).to_string(),
+                None => String::new(),
+            };
+            let new = String::from_utf8_lossy(&undo::load_blob(&session, new)?).to_string();
+            let full = undo::line_diff(&old, &new);
+            let added = full.iter().filter(|l| l.0 == '+').count();
+            let removed = full.iter().filter(|l| l.0 == '-').count();
+            Ok(DiffView { title: format!("{path} on {}", c.host), lines: undo::compact_diff(&full, 3), added, removed })
+        })
+        .await?
+    });
 }
 
 fn status_of<'a>(st: &'a ChangesState, session: &str, c: &Change) -> Option<&'a Status> {
@@ -138,10 +154,19 @@ fn tool_icon(tool: &str) -> &'static str {
 }
 
 pub fn changes_page(app: &mut App, ui: &mut egui::Ui) {
+    if let Some(Ok((sessions, statuses))) = app.pages.changes.loading.take() {
+        app.pages.changes.sessions = sessions;
+        app.pages.changes.statuses = statuses;
+    }
+    match app.pages.changes.diff_job.take() {
+        Some(Ok(d)) => app.pages.changes.diff = Some(d),
+        Some(Err(e)) => app.toast(e, false),
+        None => {}
+    }
     let finished = std::mem::take(&mut app.pages.changes.run.lock().finished);
     let stale = app.pages.changes.loaded.is_none_or(|t| t.elapsed() > Duration::from_secs(3));
     if stale || finished {
-        reload(&mut app.pages.changes);
+        reload(&mut app.pages.changes, &app.shared.rt, ui.ctx());
     }
     ui.ctx().request_repaint_after(Duration::from_secs(3));
     let (busy, message, conflict) = {
@@ -274,9 +299,7 @@ pub fn changes_page(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     if let Some((sid, c)) = diff_req {
-        if let Err(e) = open_diff(st, &sid, &c) {
-            app.toast(e, false);
-        }
+        start_diff(st, &app.shared.rt, ui.ctx(), sid, c);
     }
     if let Some(id) = forget_req {
         app.pages.changes.forget = Some(id);

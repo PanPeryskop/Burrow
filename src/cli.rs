@@ -307,6 +307,19 @@ fn remove() -> Result<()> {
     Ok(())
 }
 
+static CONSOLE_STATUS: std::sync::OnceLock<parking_lot::Mutex<Option<(bool, bool)>>> = std::sync::OnceLock::new();
+
+fn console_status() -> (bool, bool) {
+    let mut slot = CONSOLE_STATUS.get_or_init(Default::default).lock();
+    *slot.get_or_insert_with(|| (added(), in_system()))
+}
+
+fn clear_console_status() {
+    if let Some(m) = CONSOLE_STATUS.get() {
+        *m.lock() = None;
+    }
+}
+
 pub fn settings(app: &mut crate::app::App, ui: &mut egui::Ui) -> bool {
     use crate::ui::{self as kit, pal};
     use egui::RichText;
@@ -317,14 +330,16 @@ pub fn settings(app: &mut crate::app::App, ui: &mut egui::Ui) -> bool {
         kit::heading(ui, "Console and links");
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            let own = added();
-            if own || in_system() {
+            let (own, sys) = console_status();
+            if own || sys {
                 ui.label(RichText::new(format!("{}  The burrow command works in the console", egui_phosphor::regular::CHECK_CIRCLE)).color(pal::OK()));
                 if own && ui.button("Remove").clicked() {
                     said = Some(remove().map_or_else(|e| (e.to_string(), false), |_| ("Removed".into(), true)));
+                    clear_console_status();
                 }
             } else if ui.button("Add the burrow command to the console").clicked() {
                 said = Some(install().map_or_else(|e| (e.to_string(), false), |t| (t, true)));
+                clear_console_status();
             }
         });
         ui.label(RichText::new("burrow list, burrow ssh web, burrow files web /var/www").monospace().size(12.0).color(pal::MUTED()));
@@ -338,10 +353,15 @@ pub fn settings(app: &mut crate::app::App, ui: &mut egui::Ui) -> bool {
         ui.add_space(6.0);
         if ui.checkbox(&mut c.links, "Open burrow:// links from notes and web pages").changed() {
             changed = true;
-            if let Err(e) = crate::links::register(c.links) {
-                c.links = false;
-                said = Some((e.to_string(), false));
-            }
+            let on = c.links;
+            let events = app.shared.events.clone();
+            let ctx = ui.ctx().clone();
+            app.shared.rt.spawn_blocking(move || {
+                if let Err(e) = crate::links::register(on) {
+                    let _ = events.send(crate::ssh::AppEvent::Toast(e.to_string(), false));
+                    ctx.request_repaint();
+                }
+            });
         }
         ui.label(RichText::new("Burrow asks before it opens one. A link can only open a server you already saved, never run a command. Copy them from a server's menu.").size(11.5).color(pal::MUTED()));
     });

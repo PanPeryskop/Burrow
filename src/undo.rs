@@ -718,9 +718,12 @@ pub fn forget(rt: &tokio::runtime::Handle, session: Session) {
 }
 
 pub fn prune_old(rt: &tokio::runtime::Handle) {
-    for s in list_sessions().into_iter().filter(expired) {
-        forget(rt, s);
-    }
+    let rt2 = rt.clone();
+    rt.spawn_blocking(move || {
+        for s in list_sessions().into_iter().filter(expired) {
+            forget(&rt2, s);
+        }
+    });
 }
 
 pub fn line_diff(old: &str, new: &str) -> Vec<(char, String)> {

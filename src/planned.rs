@@ -96,6 +96,7 @@ pub async fn run(items: Vec<Item>) -> Result<Outcome> {
 pub struct View {
     items: Vec<Item>,
     loaded: Option<Instant>,
+    loading: Job<Vec<Item>>,
     open: HashSet<String>,
     work: Job<Outcome>,
     ask: Option<Vec<String>>,
@@ -110,10 +111,13 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         }
         app.pages.planned.loaded = None;
     }
+    if let Some(Ok(items)) = app.pages.planned.loading.take() {
+        app.pages.planned.items = items;
+    }
     let st = &mut app.pages.planned;
-    if st.loaded.is_none_or(|t| Instant::now().checked_duration_since(t).is_some_and(|d| d > Duration::from_secs(2))) {
-        st.items = list();
+    if !st.loading.running() && st.loaded.is_none_or(|t| Instant::now().checked_duration_since(t).is_some_and(|d| d > Duration::from_secs(2))) {
         st.loaded = Some(Instant::now());
+        st.loading.start(&app.shared.rt, ui.ctx(), async { Ok(tokio::task::spawn_blocking(list).await?) });
     }
     let dry = app.vault.settings.agent.dry_run;
     if st.items.is_empty() {

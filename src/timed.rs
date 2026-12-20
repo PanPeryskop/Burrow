@@ -111,7 +111,7 @@ fn load() -> Results {
 
 fn save(r: &Results) -> anyhow::Result<()> {
     let sealed = crate::secure::seal(&serde_json::to_string(r)?)?;
-    crate::secure::write_private(&file(), sealed.as_bytes())?;
+    crate::secure::write_private_atomic(&file(), sealed.as_bytes())?;
     Ok(())
 }
 

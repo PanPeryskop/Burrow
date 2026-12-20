@@ -33,8 +33,33 @@ mod system {
 pub use system::ask;
 
 pub fn available() -> bool {
-    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(system::available)
+    available_with(None)
+}
+
+pub fn available_for(ctx: &egui::Context) -> bool {
+    available_with(Some(ctx.clone()))
+}
+
+fn available_with(ctx: Option<egui::Context>) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Acquire) {
+        3 => true,
+        2 => false,
+        1 => false,
+        _ => {
+            if STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                std::thread::spawn(move || {
+                    let ok = system::available();
+                    STATE.store(if ok { 3 } else { 2 }, Ordering::Release);
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
+                });
+            }
+            false
+        }
+    }
 }
 
 pub fn window_of(frame: &eframe::Frame) -> Option<isize> {

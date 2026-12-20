@@ -1323,7 +1323,11 @@ pub fn start_forward(
         running.store(false, Ordering::Relaxed);
         *status.lock() = match res {
             Ok(()) => "Stopped".into(),
-            Err(e) => format!("Failed: {e}"),
+            Err(e) => {
+                let msg = format!("Tunnel “{}” failed: {e}", fwd.name);
+                let _ = events.send(AppEvent::Toast(msg, false));
+                format!("Failed: {e}")
+            }
         };
         repaint();
     });

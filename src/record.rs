@@ -448,6 +448,8 @@ type Loading = Arc<Mutex<Option<std::result::Result<(String, Tape), String>>>>;
 #[derive(Default)]
 pub struct Window {
     all: Vec<Saved>,
+    list_job: crate::job::Job<Vec<Saved>>,
+    pick_open: crate::job::Job<Option<PathBuf>>,
     loading: Option<Loading>,
     player: Option<Player>,
     error: String,
@@ -455,7 +457,11 @@ pub struct Window {
 }
 
 pub fn open(app: &mut App) {
-    app.pages.recordings = Some(Window { all: list(&folder()), ..Default::default() });
+    let list_job = crate::job::Job::default();
+    list_job.start(&app.shared.rt, &app.shared.ctx, async {
+        Ok(tokio::task::spawn_blocking(|| list(&folder())).await?)
+    });
+    app.pages.recordings = Some(Window { list_job, ..Default::default() });
 }
 
 fn play(w: &mut Window, path: PathBuf, title: String, ctx: &egui::Context) {
@@ -479,6 +485,13 @@ fn clock(secs: f64) -> String {
 
 pub fn window(app: &mut App, ctx: &egui::Context) {
     let Some(mut w) = app.pages.recordings.take() else { return };
+    if let Some(Ok(all)) = w.list_job.take() {
+        w.all = all;
+    }
+    if let Some(Ok(Some(p))) = w.pick_open.take() {
+        let title = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        play(&mut w, p, title, ctx);
+    }
     if let Some(done) = w.loading.as_ref().and_then(|l| l.lock().take()) {
         w.loading = None;
         match done {
@@ -499,6 +512,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     });
     if open {
         app.pages.recordings = Some(w);
+    } else {
+        w.list_job.cancel();
+        w.pick_open.cancel();
     }
 }
 
@@ -506,10 +522,8 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, w: &mut Window) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button(format!("{}  Open a .cast file", icon::FOLDER_OPEN)).clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Terminal recording", &["cast"]).pick_file() {
-                    let title = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                    play(w, p, title, ui.ctx());
-                }
+                let fut = rfd::AsyncFileDialog::new().add_filter("Terminal recording", &["cast"]).pick_file();
+                w.pick_open.start(&app.shared.rt, ui.ctx(), async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new("Plain .cast files on this computer, also for asciinema. Passwords and tokens Burrow recognises are hidden.").size(12.0).color(pal::MUTED())).wrap());
@@ -520,6 +534,14 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, w: &mut Window) {
         ui.label(RichText::new(&w.error).color(pal::DANGER()));
     }
     ui.add_space(6.0);
+    if w.list_job.running() && w.all.is_empty() {
+        ui.add_space(50.0);
+        ui.vertical_centered(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Loading recordings...").color(pal::MUTED()));
+        });
+        return;
+    }
     if w.all.is_empty() {
         ui.add_space(50.0);
         ui.vertical_centered(|ui| {
@@ -557,11 +579,23 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, w: &mut Window) {
                             }
                             if ui.button(icon::EXPORT).on_hover_text("Save a copy").clicked() {
                                 let name = s.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                                if let Some(to) = rfd::FileDialog::new().set_file_name(name).add_filter("Terminal recording", &["cast"]).save_file() {
-                                    if let Err(e) = std::fs::copy(&s.path, &to) {
-                                        w.error = format!("Could not save the file: {e}");
+                                let from = s.path.clone();
+                                let fut = rfd::AsyncFileDialog::new().set_file_name(name).add_filter("Terminal recording", &["cast"]).save_file();
+                                let events = app.shared.events.clone();
+                                let ctx = ui.ctx().clone();
+                                app.shared.rt.spawn(async move {
+                                    if let Some(h) = fut.await {
+                                        let to = h.path().to_path_buf();
+                                        let res = tokio::task::spawn_blocking(move || std::fs::copy(&from, &to).map(|_| to)).await;
+                                        let msg = match res {
+                                            Ok(Ok(p)) => (format!("Saved {}", p.display()), true),
+                                            Ok(Err(e)) => (format!("Could not save the file: {e}"), false),
+                                            Err(e) => (format!("Could not save the file: {e}"), false),
+                                        };
+                                        let _ = events.send(crate::ssh::AppEvent::Toast(msg.0, msg.1));
+                                        ctx.request_repaint();
                                     }
-                                }
+                                });
                             }
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {

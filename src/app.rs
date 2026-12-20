@@ -152,6 +152,7 @@ pub struct App {
     pub vault: Vault,
     base: Vault,
     pub dirty: bool,
+    save_job: crate::job::Job<(Vault, Option<std::time::SystemTime>)>,
     last_mtime: Option<std::time::SystemTime>,
     last_check: Instant,
     /// Agent log size now / when the bell was last opened (new activity = dot).
@@ -223,8 +224,11 @@ impl App {
         crate::job::set_events(tx.clone());
         crate::ask::start(ctx);
         let vault = Vault::load();
+        let mut toasts = vec![];
         if !model::vault_path().exists() {
-            let _ = vault.save();
+            if let Err(e) = vault.save() {
+                toasts.push(Toast::new(format!("Could not create vault file: {e}"), false));
+            }
         }
         let shared = Arc::new(Shared {
             rt,
@@ -254,7 +258,6 @@ impl App {
         for f in vault.forwards.iter().filter(|f| f.auto_start) {
             let _ = shared.start_forward(f.clone(), vault.clone(), false);
         }
-        let mut toasts = vec![];
         if vault.broken {
             toasts.push(Toast::new("Your vault file could not be read. Burrow will not change it until it is fixed or restored (see vault.damaged.json in the data folder).", false));
         }
@@ -264,6 +267,7 @@ impl App {
             base: vault.clone(),
             vault,
             dirty: false,
+            save_job: crate::job::Job::default(),
             last_check: Instant::now(),
             events_rx: rx,
             tabs: vec![Tab::Vault],
@@ -602,25 +606,67 @@ impl App {
                 self.toast(e.to_string(), false);
             }
         }
-        if self.dirty {
-            self.save_now();
+        match self.save_job.take() {
+            Some(Ok((saved, mtime))) => {
+                if !self.dirty {
+                    self.vault = saved.clone();
+                }
+                self.base = saved;
+                self.last_mtime = mtime;
+                self.alerts_fed = None;
+                self.shared.scrollback.store(self.vault.settings.scrollback, std::sync::atomic::Ordering::Relaxed);
+            }
+            Some(Err(e)) => {
+                if e == "__locked__" {
+                    self.dirty = true;
+                } else {
+                    self.toast(format!("Could not save: {e}"), false);
+                }
+            }
+            None => {}
+        }
+        if self.dirty && !self.save_job.running() {
+            self.dirty = false;
+            let base = self.base.clone();
+            let mut ours = self.vault.clone();
+            let last_mtime = self.last_mtime;
+            self.save_job.start(&self.shared.rt, ctx, async move {
+                tokio::task::spawn_blocking(move || {
+                    let lock = model::lock_vault();
+                    if !lock.acquired() {
+                        anyhow::bail!("__locked__");
+                    }
+                    let m = model::vault_mtime();
+                    if m.is_some() && m != last_mtime {
+                        let disk = Vault::load();
+                        if !disk.broken {
+                            ours = model::merge3(&base, ours, disk);
+                        }
+                    }
+                    ours.save()?;
+                    Ok((ours, model::vault_mtime()))
+                })
+                .await?
+            });
         }
         if self.last_check.elapsed() > Duration::from_secs(1) {
             self.last_check = Instant::now();
             self.agent_log_len = agent_log_len();
             if self.agent_log_len < self.agent_log_seen {
-                self.agent_log_seen = 0; // the log was rotated
+                self.agent_log_seen = 0;
             }
-            let m = model::vault_mtime();
-            if m.is_some() && m != self.last_mtime {
-                let disk = Vault::load();
-                if disk.broken {
-                    self.toast("The vault file on disk could not be read; keeping what is shown here.", false);
-                } else {
-                    self.base = disk.clone();
-                    self.vault = disk;
+            if !self.save_job.running() && !self.dirty {
+                let m = model::vault_mtime();
+                if m.is_some() && m != self.last_mtime {
+                    let disk = Vault::load();
+                    if disk.broken {
+                        self.toast("The vault file on disk could not be read; keeping what is shown here.", false);
+                    } else {
+                        self.base = disk.clone();
+                        self.vault = disk;
+                    }
+                    self.last_mtime = m;
                 }
-                self.last_mtime = m;
             }
             crate::workspace::remember(self);
             crate::done::tick(self, ctx);
@@ -910,11 +956,11 @@ impl eframe::App for App {
         for id in local {
             self.shared.close_session(id);
         }
-        if self.dirty {
+        if self.dirty || self.save_job.running() {
             self.save_now();
         }
         self.commands.save();
-        crate::workspace::remember(self);
+        crate::workspace::remember_now(self);
         if let Some(text) = self.window.filter(|w| saved_window() != Some(*w)).and_then(|w| serde_json::to_string(&w).ok()) {
             let _ = std::fs::write(model::data_dir().join("window.json"), text);
         }
