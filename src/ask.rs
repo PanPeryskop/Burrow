@@ -188,6 +188,7 @@ mod tests {
 
     #[test]
     fn one_answer_serves_every_connection_to_the_same_server() {
+        let _one = crate::ui_tests::ONE_WINDOW.lock();
         let q = |s: &str| Question::NewServer { server: s.into(), key_type: "ssh-ed25519".into(), fingerprint: "SHA256:x".into() };
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         start(&egui::Context::default());

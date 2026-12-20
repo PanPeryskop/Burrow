@@ -5,7 +5,7 @@ use parking_lot::{Mutex, MutexGuard};
 
 pub const SIZES: [(f32, f32); 4] = [(820.0, 520.0), (1280.0, 640.0), (1366.0, 690.0), (1600.0, 900.0)];
 
-static ONE_WINDOW: Mutex<()> = Mutex::new(());
+pub static ONE_WINDOW: Mutex<()> = Mutex::new(());
 
 pub struct Seen {
     pub text: String,

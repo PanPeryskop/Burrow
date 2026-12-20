@@ -4,9 +4,14 @@ set -euo pipefail
 command -v node >/dev/null || { echo "Node.js is missing" >&2; exit 1; }
 command -v docker >/dev/null || { echo "Docker is missing" >&2; exit 1; }
 command -v pm2 >/dev/null || npm install --global --silent pm2
+static_busybox() {
+  local b
+  b=$(command -v busybox 2>/dev/null) || return 1
+  ! ldd "$b" >/dev/null 2>&1
+}
 packages=()
 command -v psql >/dev/null || packages+=(postgresql)
-command -v busybox >/dev/null || packages+=(busybox-static)
+static_busybox || packages+=(busybox-static)
 [ ${#packages[@]} = 0 ] || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[@]}" >/dev/null
 
 box=$(mktemp -d)

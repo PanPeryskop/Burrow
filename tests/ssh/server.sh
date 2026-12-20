@@ -40,7 +40,7 @@ chmod 644 "$dir/id" "$dir/cert"
 if [ "${2:-}" = --with-sudo ]; then
   printf 'burrow-password ALL=(ALL) ALL\nburrow-code ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/burrow-test
   chmod 440 /etc/sudoers.d/burrow-test
-  visudo -cq
+  visudo -c -f /etc/sudoers.d/burrow-test >/dev/null
 fi
 
 printf '%s\n" TOTP_AUTH\n' "$secret" > "$home/burrow-code"
@@ -76,8 +76,8 @@ if [ -f "$home/pid" ]; then
   kill "$(cat "$home/pid")" 2>/dev/null || true
   sleep 1
 fi
-cp /usr/sbin/sshd "$program"
-"$program" -f "$home/sshd_config" -E "$home/log"
+cp -f --remove-destination /usr/sbin/sshd "$program"
+"$program" -f "$home/sshd_config" -E "$home/log" || { cat "$home/log" >&2; exit 1; }
 ssh-keygen -lf "$home/host.pub" | cut -d' ' -f2 > "$dir/fingerprint"
 echo "$port" > "$dir/port"
 echo "$address" > "$dir/address"

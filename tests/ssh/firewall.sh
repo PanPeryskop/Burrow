@@ -3,12 +3,12 @@ set -euo pipefail
 
 dir=${1:?usage: sudo firewall.sh <folder for the client key> <command to run as the calling user>}
 if [ -z "${BURROW_OWN_NET:-}" ]; then
+  command -v ufw >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q ufw >/dev/null
   exec env BURROW_OWN_NET=1 unshare --net -- bash "$0" "$@"
 fi
 shift
 here=$(cd "$(dirname "$0")" && pwd)
 
-command -v ufw >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q ufw >/dev/null
 ip link set lo up
 unshare --net sleep 900 &
 server=$!
