@@ -454,6 +454,20 @@ pub struct FilesTab {
     pub uploads: Vec<PathBuf>,
 }
 
+impl Drop for FilesTab {
+    fn drop(&mut self) {
+        for t in &self.transfers {
+            t.prog.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(p) = &self.preview {
+            p.cancel();
+        }
+        if let Some(c) = &self.compare {
+            c.cancel();
+        }
+    }
+}
+
 impl FilesTab {
     pub fn new(ctx: &egui::Context, rt: &tokio::runtime::Handle, id: u64) -> FilesTab {
         let (tx, rx) = mpsc::channel();

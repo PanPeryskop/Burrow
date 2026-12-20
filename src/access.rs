@@ -764,6 +764,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     }
     if open {
         app.pages.access = Some(v);
+    } else {
+        v.data.cancel();
+        v.work.cancel();
     }
 }
 

@@ -415,6 +415,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     }
     if open {
         app.pages.database = Some(v);
+    } else {
+        v.tables.cancel();
+        v.rows.cancel();
+        v.export.cancel();
     }
 }
 

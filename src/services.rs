@@ -378,18 +378,23 @@ pub struct HostState {
 
 #[derive(Default, Clone)]
 pub struct Hub {
-    conns: Arc<Mutex<HashMap<String, Arc<SshHandle>>>>,
+    conns: Arc<Mutex<HashMap<String, (Arc<SshHandle>, Instant)>>>,
     pub hosts: Arc<Mutex<HashMap<String, HostState>>>,
 }
 
 impl Hub {
-    async fn conn(conns: &Arc<Mutex<HashMap<String, Arc<SshHandle>>>>, host: &Host, vault: &Vault) -> Result<Arc<SshHandle>> {
+    async fn conn(conns: &Arc<Mutex<HashMap<String, (Arc<SshHandle>, Instant)>>>, host: &Host, vault: &Vault) -> Result<Arc<SshHandle>> {
         let key = ssh::login_key(host);
-        if let Some(c) = conns.lock().get(&key).filter(|c| !c.is_closed()).cloned() {
-            return Ok(c);
+        {
+            let mut map = conns.lock();
+            map.retain(|_, (c, used)| !c.is_closed() && used.elapsed() < Duration::from_secs(300));
+            if let Some((c, used)) = map.get_mut(&key) {
+                *used = Instant::now();
+                return Ok(c.clone());
+            }
         }
         let c = crate::job::connect(host, vault).await?.handle;
-        conns.lock().insert(key, c.clone());
+        conns.lock().insert(key, (c.clone(), Instant::now()));
         Ok(c)
     }
 
@@ -456,8 +461,8 @@ impl Hub {
             .await;
             let mut all = me.hosts.lock();
             let st = all.entry(host.id.clone()).or_default();
-            st.logs_loading = false;
             if st.logs.as_ref().is_some_and(|l| l.0 == kind && l.1 == name) {
+                st.logs_loading = false;
                 st.logs = Some((kind, name, res.map_err(|e| e.to_string())));
             }
             ctx.request_repaint();

@@ -226,6 +226,10 @@ impl View {
         &self.roots[side]
     }
 
+    pub fn cancel(&self) {
+        self.job.cancel();
+    }
+
     fn start(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
         self.job.start(rt, ctx, compare(self.sources.clone(), self.skip));
     }
@@ -339,6 +343,9 @@ impl View {
         }
         if again {
             self.start(rt, ctx);
+        }
+        if !open {
+            self.job.cancel();
         }
         (open, copy)
     }

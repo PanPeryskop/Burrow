@@ -545,6 +545,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     }
     if open {
         app.cron = Some(v);
+    } else {
+        v.table.cancel();
+        v.save.cancel();
+        v.run.cancel();
     }
 }
 

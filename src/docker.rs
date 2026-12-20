@@ -342,6 +342,12 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     }
     if open {
         app.pages.docker = Some(v);
+    } else {
+        v.data.cancel();
+        v.work.cancel();
+        if let Some((_, j)) = &v.file {
+            j.cancel();
+        }
     }
 }
 

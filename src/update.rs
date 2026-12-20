@@ -283,7 +283,15 @@ pub fn pick_releases(list: &serde_json::Value, since: &str, upto: &str) -> Vec<R
             })
         })
         .collect();
-    out.sort_by(|a, b| if newer(&a.version, &b.version) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+    out.sort_by(|a, b| {
+        if newer(&a.version, &b.version) {
+            std::cmp::Ordering::Less
+        } else if newer(&b.version, &a.version) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
     let mut seen: Vec<String> = vec![];
     out.retain(|r| {
         if r.body.is_empty() {

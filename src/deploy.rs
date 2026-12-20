@@ -925,7 +925,7 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) ->
         if !previous.is_empty() {
             let _ = run(&s.h, &restore_config_cmd(&base, &previous), 20).await;
         }
-        save_status(&host, &app, p.kind, None, &format!("failed {}", now()), s.new_known.clone());
+        save_status(&host, &app, p.kind, None, &format!("failed {}", now()), s.new_known.clone()).await;
         return Err(e);
     }
     job.committed.store(true, Ordering::SeqCst);
@@ -957,18 +957,27 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) ->
         let mut msg = if started.is_err() { "The app did not start.".to_string() } else { format!("The app did not come up on port {} (last answer: {code}).", app.port) };
         if !previous.is_empty() && previous != rel_dir {
             job.log("> Rolling back to the previous release");
-            let _ = run(&s.h, &format!("{} && rm -rf {qrel}; {}", switch_cmd(&base, &previous), restore_config_cmd(&base, &previous)), 60).await;
-            if p.kind == AppKind::Static || !app.domain.trim().is_empty() {
-                let _ = write_caddy_site(&s, &job, &app, &caddy_site(&app, p.kind, &base, &p.static_root)).await;
-            }
+            let sw = run(&s.h, &format!("{} && rm -rf {qrel}; {}", switch_cmd(&base, &previous), restore_config_cmd(&base, &previous)), 60).await;
+            let sw_ok = sw.as_ref().is_ok_and(|r| r.exit_code == Some(0));
+            let caddy_ok = if p.kind == AppKind::Static || !app.domain.trim().is_empty() {
+                write_caddy_site(&s, &job, &app, &caddy_site(&app, p.kind, &base, &p.static_root)).await.is_ok()
+            } else {
+                true
+            };
             let back = start_cmd(&app, p.kind, &base, compose_file_in_current(&s, &base).await.as_deref());
-            let _ = run(&s.h, &back, 600).await;
-            msg.push_str(&format!(" Rolled back to {}.", previous.rsplit('/').next().unwrap_or(&previous)));
+            let back_res = run(&s.h, &back, 600).await;
+            let back_ok = back_res.as_ref().is_ok_and(|r| r.exit_code == Some(0));
+            let prev_name = previous.rsplit('/').next().unwrap_or(&previous);
+            if sw_ok && caddy_ok && back_ok {
+                msg.push_str(&format!(" Rolled back to {prev_name}."));
+            } else {
+                msg.push_str(&format!(" Rollback to {prev_name} also failed; check the server."));
+            }
         }
         if let Err(e) = started {
             msg.push_str(&format!("\n{e}"));
         }
-        save_status(&host, &app, p.kind, None, &format!("failed {}", now()), s.new_known.clone());
+        save_status(&host, &app, p.kind, None, &format!("failed {}", now()), s.new_known.clone()).await;
         let last: Vec<&str> = logs.lines().collect();
         bail!("{msg}\nLast log lines:\n{}", last[last.len().saturating_sub(25)..].join("\n"));
     }
@@ -986,7 +995,7 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) ->
 
     let keep = app.keep_releases.max(2);
     let _ = run(&s.h, &format!("cd {} && ls -1t | tail -n +{} | xargs -r rm -rf --", qp(&base, "/releases"), keep + 1), 60).await;
-    save_status(&host, &app, p.kind, Some(&release), "ok", s.new_known.clone());
+    save_status(&host, &app, p.kind, Some(&release), "ok", s.new_known.clone()).await;
 
     let mut urls = vec![format!("http://{}:{}", host.address.trim(), app.port)];
     if !app.domain.trim().is_empty() {
@@ -1001,24 +1010,30 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) ->
     Ok(v)
 }
 
-fn save_status(host: &Host, app: &AppDef, kind: AppKind, release: Option<&str>, status: &str, known: Option<model::KnownHost>) {
-    let _ = Vault::change(|v| {
-        if let Some(k) = known {
-            if !v.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
-                v.known_hosts.push(k);
+async fn save_status(host: &Host, app: &AppDef, kind: AppKind, release: Option<&str>, status: &str, known: Option<model::KnownHost>) {
+    let host = host.clone();
+    let app_id = app.id.clone();
+    let release = release.map(str::to_string);
+    let status = status.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = Vault::change(|v| {
+            if let Some(k) = known {
+                if !v.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
+                    v.known_hosts.push(k);
+                }
             }
-        }
-        if let Some(a) = v.apps.iter_mut().find(|a| a.id == app.id) {
-            a.detected_kind = kind;
-            a.last_deploy = now();
-            a.last_status = status.to_string();
-            if let Some(r) = release {
-                a.current_release = r.to_string();
+            if let Some(a) = v.apps.iter_mut().find(|a| a.id == app_id) {
+                a.detected_kind = kind;
+                a.last_deploy = now();
+                a.last_status = status;
+                if let Some(r) = release {
+                    a.current_release = r;
+                }
             }
-        }
-        v.record_history(host, "Deploy", true);
-        Ok(())
-    });
+            v.record_history(&host, "Deploy", true);
+            Ok(())
+        });
+    }).await;
 }
 
 fn kind_of(app: &AppDef) -> AppKind {
@@ -1092,7 +1107,7 @@ pub async fn rollback(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, to: 
     let compose = if kind == AppKind::Compose { compose_file_in_current(&s, &base).await } else { None };
     step(&s.h, &job, "Restart", &start_cmd(&app, kind, &base, compose.as_deref()), 600).await?;
     let (up, code) = health(&s, app.port, health_path(&app), 30, strict(&app, kind)).await;
-    save_status(&host, &app, kind, Some(&target), if up { "ok (rolled back)" } else { "rolled back, not responding" }, None);
+    save_status(&host, &app, kind, Some(&target), if up { "ok (rolled back)" } else { "rolled back, not responding" }, None).await;
     Ok(json!({"app": app.name, "now_running": target, "responding": up, "http_status": code}))
 }
 

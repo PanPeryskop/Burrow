@@ -1048,6 +1048,12 @@ pub fn confirm_level(v: &Vault, h: &Host) -> ConfirmLevel {
 
 pub struct VaultLock(#[allow(dead_code)] Option<std::fs::File>);
 
+impl VaultLock {
+    pub fn acquired(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 pub fn lock_vault() -> VaultLock {
     lock_vault_in(&data_dir())
 }
@@ -1096,7 +1102,8 @@ impl Vault {
                     continue;
                 }
             };
-            match crate::secure::open(&text).and_then(|s| Ok(serde_json::from_str::<Vault>(&s)?)) {
+            let text = text.trim_start_matches('\u{feff}');
+            match crate::secure::open(text).and_then(|s| Ok(serde_json::from_str::<Vault>(s.trim_start_matches('\u{feff}'))?)) {
                 Ok(v) => return Ok(v),
                 Err(e) if e.is::<crate::vault_key::Locked>() => return Err(e),
                 Err(e) => last = Some(e),
@@ -1139,7 +1146,10 @@ impl Vault {
     }
 
     pub fn change<T>(f: impl FnOnce(&mut Vault) -> Result<T>) -> Result<T> {
-        let _lock = lock_vault();
+        let lock = lock_vault();
+        if !lock.acquired() {
+            return Err(anyhow!("Could not lock the vault file: another operation is still saving it"));
+        }
         let mut v = Vault::try_load()?;
         let out = f(&mut v)?;
         v.save()?;
@@ -1147,7 +1157,10 @@ impl Vault {
     }
 
     pub fn save_over(&mut self, base: &Vault) -> Result<()> {
-        let _lock = lock_vault();
+        let lock = lock_vault();
+        if !lock.acquired() {
+            return Err(anyhow!("Could not lock the vault file: another operation is still saving it"));
+        }
         let disk = Vault::try_load()?;
         if disk != *base {
             *self = merge3(base, std::mem::take(self), disk);

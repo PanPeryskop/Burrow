@@ -5,7 +5,7 @@ use crate::model::{self, Host, Vault};
 use crate::ssh::{self, ActiveForward, AppEvent, SessState, TermSession};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use std::sync::{mpsc, Arc};
@@ -102,10 +102,12 @@ impl Shared {
     }
 
     pub fn close_session(&self, id: u64) {
-        let mut v = self.sessions.lock();
-        if let Some(pos) = v.iter().position(|s| s.id == id) {
-            let s = v.remove(pos);
-            crate::record::stop(&s);
+        let removed = {
+            let mut v = self.sessions.lock();
+            v.iter().position(|s| s.id == id).map(|pos| v.remove(pos))
+        };
+        if let Some(s) = removed {
+            crate::record::stop_async(&s);
             let _ = s.tx.send(ssh::TermCmd::Close);
         }
     }
@@ -171,18 +173,39 @@ pub fn start_bridge(shared: Arc<Shared>) {
     let _ = crate::secure::write_private(&model::bridge_path(), serde_json::to_string(&info).unwrap_or_default().as_bytes());
     *shared.bridge_port.lock() = Some(port);
     std::thread::spawn(move || {
+        let active = Arc::new(AtomicU64::new(0));
         for stream in listener.incoming().flatten() {
+            if active.load(Ordering::Relaxed) >= 64 {
+                continue;
+            }
             let shared = shared.clone();
             let token = token.clone();
+            let active = active.clone();
+            active.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || {
+                struct Guard(Arc<AtomicU64>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                let _guard = Guard(active);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                 let mut writer = match stream.try_clone() {
                     Ok(w) => w,
                     Err(_) => return,
                 };
-                let reader = BufReader::new(stream);
-                for line in reader.lines() {
-                    let Ok(line) = line else { break };
-                    let resp = match serde_json::from_str::<Value>(&line) {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut buf = Vec::new();
+                    let mut limited = (&mut reader).take(2 * 1024 * 1024 + 1);
+                    let Ok(n) = limited.read_until(b'\n', &mut buf) else { break };
+                    if n == 0 || buf.len() > 2 * 1024 * 1024 {
+                        break;
+                    }
+                    let Ok(line) = String::from_utf8(buf) else { break };
+                    let resp = match serde_json::from_str::<Value>(line.trim_end()) {
                         Ok(req) if req["token"].as_str() == Some(token.as_str()) => {
                             let method = req["method"].as_str().unwrap_or("").to_string();
                             match handle(&shared, &method, &req["params"]) {

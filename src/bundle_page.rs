@@ -207,7 +207,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                 app.pages.bundle.opening.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || Ok(Box::new(bundle::open(&std::fs::read(&file)?, &pw)?))).await? });
             }
             if !keep {
-                app.pages.bundle.opening.reset();
+                app.pages.bundle.opening.cancel();
             }
             match app.pages.bundle.opening.result() {
                 Some(Ok(contents)) => {

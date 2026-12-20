@@ -255,17 +255,18 @@ fn file_name(host: &str) -> String {
 }
 
 pub fn start(s: &TermSession) -> Result<()> {
-    let parser = s.parser.lock();
-    let mut slot = s.recorder.lock();
-    if slot.is_some() {
+    if s.recorder.lock().is_some() {
         return Ok(());
     }
+    let (cols, rows, full_screen, snap) = {
+        let parser = s.parser.lock();
+        let screen = parser.screen();
+        (screen.size().1.get(), screen.size().0.get(), screen.alternate_screen(), screen.contents_formatted())
+    };
     let dir = folder();
     std::fs::create_dir_all(&dir)?;
     let name = file_name(&s.host.display_name());
     let path = (0..100).map(|n| dir.join(if n == 0 { format!("{name}.cast") } else { format!("{name} {n}.cast") })).find(|p| !p.exists()).ok_or_else(|| anyhow!("Too many recordings with one name"))?;
-    let screen = parser.screen();
-    let (cols, rows, full_screen) = (screen.size().1.get(), screen.size().0.get(), screen.alternate_screen());
     let head = json!({ "version": 2, "width": cols, "height": rows, "timestamp": crate::clock::unix(), "title": s.host.display_name(), "env": { "TERM": "xterm-256color" } });
     crate::secure::write_private(&path, format!("{head}\n").as_bytes())?;
     let file = std::fs::OpenOptions::new().append(true).open(&path)?;
@@ -274,7 +275,14 @@ pub fn start(s: &TermSession) -> Result<()> {
     let held = Held { file, hide: Hide { in_key: false }, waiting: vec![], size: 0, rest: vec![], full_screen, written: 0 };
     let writer = std::thread::spawn(move || write_loop(rx, held, began));
     let r = Recorder { tx, writer: Some(writer), path, since: began };
-    r.output(screen.contents_formatted().as_bytes(), full_screen);
+    r.output(snap.as_bytes(), full_screen);
+    let mut slot = s.recorder.lock();
+    if slot.is_some() {
+        std::thread::spawn(move || {
+            let _ = r.finish();
+        });
+        return Ok(());
+    }
     *slot = Some(r);
     Ok(())
 }
@@ -282,6 +290,15 @@ pub fn start(s: &TermSession) -> Result<()> {
 pub fn stop(s: &TermSession) -> Option<PathBuf> {
     let r = s.recorder.lock().take()?;
     Some(r.finish())
+}
+
+pub fn stop_async(s: &TermSession) -> Option<PathBuf> {
+    let r = s.recorder.lock().take()?;
+    let path = r.path.clone();
+    std::thread::spawn(move || {
+        let _ = r.finish();
+    });
+    Some(path)
 }
 
 #[derive(Clone, Debug, PartialEq)]

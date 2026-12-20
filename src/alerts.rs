@@ -82,7 +82,8 @@ async fn check_host(host: Host, vault: Vault, a: AlertSettings) -> Vec<Problem> 
     match r {
         Ok(Ok(out)) => {
             if let Some((s, _)) = read_stats(&out.stdout) {
-                history::record(&host.id, &s);
+                let hid = host.id.clone();
+                let _ = tokio::task::spawn_blocking(move || history::record(&hid, &s)).await;
             }
             parse_status(&host, &out.stdout, &a)
         }

@@ -59,7 +59,7 @@ pub struct SavedWindow {
 
 pub fn saved_window() -> Option<SavedWindow> {
     let text = std::fs::read_to_string(model::data_dir().join("window.json")).ok()?;
-    let w: SavedWindow = serde_json::from_str(&text).ok()?;
+    let w: SavedWindow = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let sane = |v: f32, min: f32| v.is_finite() && (min..=16000.0).contains(&v);
     (sane(w.width, 820.0) && sane(w.height, 520.0)).then_some(w)
 }
@@ -429,8 +429,12 @@ impl App {
     }
 
     pub fn save_now(&mut self) {
+        let lock = model::lock_vault();
+        if !lock.acquired() {
+            self.dirty = true;
+            return;
+        }
         self.dirty = false;
-        let _lock = model::lock_vault();
         let m = model::vault_mtime();
         if m.is_some() && m != self.last_mtime {
             let disk = Vault::load();

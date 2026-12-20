@@ -13,9 +13,8 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct AppsState {
     edit: Option<AppEdit>,
-    /// Latest job per app id (deploy, status, logs...).
     jobs: HashMap<String, Arc<Job>>,
-    /// Whose job log is expanded.
+    removing: HashMap<String, (String, Arc<Job>)>,
     open_log: Option<String>,
     confirm_remove: Option<(String, bool)>,
     plan: Option<Result<serde_json::Value, String>>,
@@ -57,6 +56,30 @@ pub fn edit_new(app: &mut App, a: AppDef) {
 
 pub fn apps_page(app: &mut App, ui: &mut egui::Ui) {
     let rt = app.shared.rt.clone();
+    let done_removing: Vec<(String, String, std::result::Result<serde_json::Value, String>)> = app
+        .pages
+        .apps
+        .removing
+        .iter()
+        .filter_map(|(id, (name, j))| j.result().map(|r| (id.clone(), name.clone(), r)))
+        .collect();
+    if !app.pages.apps.removing.is_empty() {
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+    }
+    for (id, name, res) in done_removing {
+        app.pages.apps.removing.remove(&id);
+        match res {
+            Ok(_) => {
+                app.vault.apps.retain(|x| x.id != id);
+                app.pages.apps.jobs.remove(&id);
+                app.save();
+                app.toast(format!("Removed {name}"), true);
+            }
+            Err(e) => {
+                app.toast(format!("Could not remove {name}: {e}"), false);
+            }
+        }
+    }
     crate::pages::head(app, ui, "Deploy a project folder from this computer to a server. Burrow keeps it running, keeps old releases and rolls back a deploy that doesn't start.", |app, ui| {
         if app.pages.apps.edit.is_none() && ui.add(kit::primary_button("+ New app")).clicked() {
             app.pages.apps.edit = Some(AppEdit { app: AppDef { host_id: app.vault.hosts.first().map(|h| h.id.clone()).unwrap_or_default(), ..Default::default() }, is_new: true, env_text: String::new() });
@@ -327,7 +350,8 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
     let host = host_of(app, a).map(|h| h.display_name()).unwrap_or_else(|| "server deleted".into());
     let kind = if a.kind == AppKind::Auto { a.detected_kind } else { a.kind };
     let job = app.pages.apps.jobs.get(&a.id).cloned();
-    let busy = job.as_ref().is_some_and(|j| !j.is_done());
+    let removing = app.pages.apps.removing.contains_key(&a.id);
+    let busy = removing || job.as_ref().is_some_and(|j| !j.is_done());
     let mut action: Option<&'static str> = None;
     kit::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -484,13 +508,19 @@ fn confirm_remove(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle)
     app.pages.apps.confirm_remove = if close || go { None } else { Some((id.clone(), delete_files)) };
     if go {
         if let Some(host) = host_of(app, &a) {
-            let (vault, a2) = (app.vault.clone(), a.clone());
-            deploy::spawn(rt, "Remove", |_job| async move { deploy::remove(&host, &vault, &a2, delete_files).await });
+            let (vault, a2, ctx) = (app.vault.clone(), a.clone(), ui.ctx().clone());
+            let j = deploy::spawn(rt, "Remove", |_job| async move {
+                let res = deploy::remove(&host, &vault, &a2, delete_files).await;
+                ctx.request_repaint();
+                res
+            });
+            app.pages.apps.removing.insert(id.clone(), (a.name.clone(), j));
+        } else {
+            app.vault.apps.retain(|x| x.id != id);
+            app.pages.apps.jobs.remove(&id);
+            app.save();
+            app.toast(format!("Removed {}", a.name), true);
         }
-        app.vault.apps.retain(|x| x.id != id);
-        app.pages.apps.jobs.remove(&id);
-        app.save();
-        app.toast(format!("Removed {}", a.name), true);
     }
 }
 
@@ -506,7 +536,7 @@ enum Stat {
 #[derive(Default)]
 pub struct MonitorState {
     stats: Arc<Mutex<HashMap<String, Stat>>>,
-    conns: Arc<Mutex<HashMap<String, Arc<SshHandle>>>>,
+    conns: Arc<Mutex<HashMap<String, (Arc<SshHandle>, Instant)>>>,
     busy: Arc<Mutex<std::collections::HashSet<String>>>,
     last: Option<Instant>,
 }
@@ -518,6 +548,8 @@ fn refresh(app: &mut App) {
     let vault = app.vault.clone();
     let (stats, conns, busy, ctx) = (st.stats.clone(), st.conns.clone(), st.busy.clone(), app.shared.ctx.clone());
     {
+        let valid: std::collections::HashSet<String> = hosts.iter().map(ssh::login_key).collect();
+        conns.lock().retain(|k, (h, used)| valid.contains(k) && !h.is_closed() && used.elapsed() < Duration::from_secs(300));
         let mut s = stats.lock();
         for h in &hosts {
             s.entry(h.id.clone()).or_insert(Stat::Loading);
@@ -530,7 +562,14 @@ fn refresh(app: &mut App) {
         let (stats, conns, busy, ctx, vault, events) = (stats.clone(), conns.clone(), busy.clone(), ctx.clone(), vault.clone(), app.shared.events.clone());
         app.shared.rt.spawn(async move {
             let res: anyhow::Result<Stat> = async {
-                let cached = conns.lock().get(&h.id).filter(|x| !x.is_closed()).cloned();
+                let key = ssh::login_key(&h);
+                let cached = {
+                    let mut map = conns.lock();
+                    map.get_mut(&key).filter(|(x, _)| !x.is_closed()).map(|(x, used)| {
+                        *used = Instant::now();
+                        x.clone()
+                    })
+                };
                 let handle = match cached {
                     Some(x) => x,
                     None => {
@@ -539,13 +578,15 @@ fn refresh(app: &mut App) {
                             let _ = events.send(ssh::AppEvent::Connected { host: h.clone(), known: conn.new_known.clone(), kind: "Monitor", by_agent: false });
                         }
                         let x = Arc::new(conn.handle);
-                        conns.lock().insert(h.id.clone(), x.clone());
+                        conns.lock().insert(key, (x.clone(), Instant::now()));
                         x
                     }
                 };
                 let r = ssh::exec(&handle, history::STATS_CMD, Duration::from_secs(15), None).await?;
                 let (s, uptime) = history::parse(&r.stdout).ok_or_else(|| anyhow::anyhow!("not a Linux server (no /proc)"))?;
-                history::record(&h.id, &s);
+                let hid = h.id.clone();
+                let s_copy = s.clone();
+                let _ = tokio::task::spawn_blocking(move || history::record(&hid, &s_copy)).await;
                 Ok(Stat::Ok { load: s.load, cpus: s.cpus, mem: s.mem, disk: s.disk, uptime })
             }
             .await;

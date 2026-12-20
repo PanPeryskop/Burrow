@@ -236,6 +236,10 @@ impl View {
         v
     }
 
+    pub fn cancel(&self) {
+        self.job.cancel();
+    }
+
     fn reload(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
         self.job.start(rt, ctx, load(self.source.clone(), self.name.clone(), self.from_end));
     }
@@ -346,6 +350,9 @@ impl View {
         });
         if again {
             self.reload(rt, ctx);
+        }
+        if !open {
+            self.job.cancel();
         }
         open
     }

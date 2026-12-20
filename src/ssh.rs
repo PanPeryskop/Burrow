@@ -890,15 +890,39 @@ pub fn spawn_session(
         print(&format!("\x1b[90mConnecting to {} …\x1b[0m\n", host.target()));
         repaint();
         let share_agent = host.forward_agent && !by_agent;
-        let conn = match AGENT.scope(share_agent, connect(&host, &vault)).await {
-            Ok(c) => c,
-            Err(e) => {
-                print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter or click Reconnect to try again.\x1b[0m\n"));
-                *s.state.lock() = SessState::Closed(e.to_string());
-                repaint();
-                return;
+        let conn = tokio::select! {
+            biased;
+            cmd = rx.recv() => match cmd {
+                Some(TermCmd::Close) | None => {
+                    *s.state.lock() = SessState::Closed("Session closed".to_string());
+                    repaint();
+                    return;
+                }
+                _ => match AGENT.scope(share_agent, connect(&host, &vault)).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter or click Reconnect to try again.\x1b[0m\n"));
+                        *s.state.lock() = SessState::Closed(e.to_string());
+                        repaint();
+                        return;
+                    }
+                }
+            },
+            res = AGENT.scope(share_agent, connect(&host, &vault)) => match res {
+                Ok(c) => c,
+                Err(e) => {
+                    print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter or click Reconnect to try again.\x1b[0m\n"));
+                    *s.state.lock() = SessState::Closed(e.to_string());
+                    repaint();
+                    return;
+                }
             }
         };
+        if matches!(rx.try_recv(), Ok(TermCmd::Close) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)) {
+            *s.state.lock() = SessState::Closed("Session closed".to_string());
+            repaint();
+            return;
+        }
         if let Some(k) = &conn.new_known {
             print(&format!(
                 "\x1b[90mNew server, identity saved: {} {}\x1b[0m\n",

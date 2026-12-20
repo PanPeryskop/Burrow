@@ -363,6 +363,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     let host = v.host.clone();
     if open {
         app.disk = Some(v);
+    } else {
+        v.listing.cancel();
+        v.hints.cancel();
+        v.action.cancel();
     }
     if let Some(p) = files_at {
         app.open_sftp_at(Some(&host), Some(p), vec![]);

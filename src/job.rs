@@ -80,6 +80,9 @@ impl<T: Clone + Send + 'static> Job<T> {
         F: std::future::Future<Output = Result<T>> + Send + 'static,
     {
         let mut slot = self.inner.lock();
+        if let Some(t) = slot.task.take() {
+            t.abort();
+        }
         slot.round += 1;
         slot.state = State::Running;
         let (inner, ctx, round) = (self.inner.clone(), ctx.clone(), slot.round);
@@ -131,6 +134,9 @@ impl<T: Clone + Send + 'static> Job<T> {
 
     pub fn reset(&self) {
         let mut slot = self.inner.lock();
+        if let Some(t) = slot.task.take() {
+            t.abort();
+        }
         slot.round += 1;
         slot.state = State::Idle;
     }
