@@ -82,7 +82,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let mut action: Option<(Found, bool)> = None;
     let mut browse: Option<Found> = None;
-    egui::Window::new(format!("{}  Databases on {}", icon::DATABASE, v.host.display_name())).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(600.0).show(ctx, |ui| {
+    egui::Window::new(format!("{}  Databases on {}", icon::DATABASE, v.host.display_name())).id(egui::Id::unique("db-open")).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(600.0_f32.min((ctx.content_rect().width() - 40.0).max(320.0))).show(ctx, |ui| {
         if v.found.running() {
             ui.horizontal(|ui| {
                 ui.spinner();

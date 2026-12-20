@@ -56,12 +56,12 @@ use super::*;impl FilesTab {
             painter.text(Pos2::new(row.left() + 8.0, row.center().y), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(14.0), color);
             let name_w = (row.width() * 0.3).clamp(140.0, 380.0);
             let name_rect = Rect::from_min_max(Pos2::new(row.left() + 24.0, row.top()), Pos2::new(row.left() + 24.0 + name_w, row.bottom()));
-            painter.with_clip_rect(name_rect).text(name_rect.left_center(), egui::Align2::LEFT_CENTER, &t.label, egui::FontId::proportional(13.0), pal::TEXT());
+            painter.with_clip_rect(name_rect.intersect(ui.clip_rect())).text(name_rect.left_center(), egui::Align2::LEFT_CENTER, &t.label, egui::FontId::proportional(13.0), pal::TEXT());
             let buttons_w = 64.0;
             let status_w = (row.width() * 0.24).clamp(150.0, 320.0);
             let status_rect = Rect::from_min_max(Pos2::new(row.right() - buttons_w - status_w, row.top()), Pos2::new(row.right() - buttons_w - 8.0, row.bottom()));
             let status_color = if matches!(state, Some(Err(_))) { pal::DANGER() } else { pal::MUTED() };
-            painter.with_clip_rect(status_rect).text(status_rect.right_center(), egui::Align2::RIGHT_CENTER, &txt, egui::FontId::proportional(11.5), status_color);
+            painter.with_clip_rect(status_rect.intersect(ui.clip_rect())).text(status_rect.right_center(), egui::Align2::RIGHT_CENTER, &txt, egui::FontId::proportional(11.5), status_color);
             let bar = Rect::from_min_max(Pos2::new(name_rect.right() + 14.0, row.center().y - 3.0), Pos2::new(status_rect.left() - 14.0, row.center().y + 3.0));
             if bar.width() > 24.0 {
                 painter.rect_filled(bar, 3.0, pal::CARD_HOVER());

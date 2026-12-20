@@ -219,53 +219,56 @@ fn grid(ui: &mut egui::Ui, r: &Rows, most: usize, sort: Option<&(String, bool)>)
     let column = |x: f32| widths.iter().scan(0.0, |left, w| { *left += w; Some(*left) }).position(|right| x < right);
     let mut click = None;
     ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::horizontal().id_salt("db-wide").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::both().id_salt("db-rows").auto_shrink([false, false]).show_rows(ui, height, shown + 1, |ui, range| {
         let wide = total.max(ui.available_width());
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(wide, height + 2.0), Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, pal::CARD_HOVER());
-        let mut x = rect.left();
-        for (h, w) in r.head.iter().zip(&widths) {
-            let arrow = match sort {
-                Some((c, down)) if c == h => if *down { " \u{2193}" } else { " \u{2191}" },
-                _ => "",
-            };
-            let text: String = h.chars().take(WIDEST).collect();
-            let cell = egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(*w, rect.height()));
-            let resp = ui.interact(cell, ui.scope_id().with(("sort", h)), Sense::click()).button(&format!("Sort by {text}"));
-            ui.painter().text(egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, text + arrow, font.clone(), pal::TEXT());
-            if resp.on_hover_text("Click a column to sort by it").clicked() {
-                click = Some(Click::Column(h.clone()));
-            }
-            x += w;
-        }
-        egui::ScrollArea::vertical().id_salt("db-rows").auto_shrink([false, false]).show_rows(ui, height, shown, |ui, range| {
-            for i in range {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(wide, height), Sense::CLICK);
-                let resp = resp.choice(egui::accesskit::Role::Row, &r.rows[i].iter().map(|c| c.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join(", "), false);
-                if resp.hovered() || i % 2 == 1 {
-                    ui.painter().rect_filled(rect, 0.0, if resp.hovered() { pal::HOVER() } else { pal::CARD() });
-                }
+        for row_idx in range {
+            if row_idx == 0 {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(wide, height), Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, pal::CARD_HOVER());
                 let mut x = rect.left();
-                for (c, w) in r.rows[i].iter().zip(&widths) {
-                    let (text, color) = match c {
-                        Some(t) if t.chars().count() > WIDEST => (t.chars().take(WIDEST - 1).collect::<String>().replace(['\n', '\r', '\t'], " ") + "\u{2026}", pal::TEXT()),
-                        Some(t) => (t.replace(['\n', '\r', '\t'], " "), pal::TEXT()),
-                        None => ("NULL".into(), pal::MUTED()),
+                for (h, w) in r.head.iter().zip(&widths) {
+                    let arrow = match sort {
+                        Some((c, down)) if c == h => if *down { " \u{2193}" } else { " \u{2191}" },
+                        _ => "",
                     };
-                    ui.painter().text(egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), color);
+                    let text: String = h.chars().take(WIDEST).collect();
+                    let cell = egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(*w, rect.height()));
+                    let resp = ui.interact(cell, ui.scope_id().with(("sort", h)), Sense::click()).button(&format!("Sort by {text}"));
+                    ui.painter().with_clip_rect(cell.intersect(ui.clip_rect())).text(egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, text + arrow, font.clone(), pal::TEXT());
+                    if resp.on_hover_text("Click a column to sort by it").clicked() {
+                        click = Some(Click::Column(h.clone()));
+                    }
                     x += w;
                 }
-                let cell = resp.hover_pos().and_then(|p| column(p.x - rect.left())).and_then(|c| r.rows[i].get(c).cloned().flatten());
-                if let Some(t) = cell {
-                    if resp.clicked() {
-                        click = Some(Click::Copy(t.clone()));
-                    }
-                    if t.chars().count() > WIDEST || t.contains('\n') {
-                        resp.on_hover_text_at_pointer(t.chars().take(1500).collect::<String>());
-                    }
+                continue;
+            }
+            let i = row_idx - 1;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(wide, height), Sense::CLICK);
+            let resp = resp.choice(egui::accesskit::Role::Row, &r.rows[i].iter().map(|c| c.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join(", "), false);
+            if resp.hovered() || i % 2 == 1 {
+                ui.painter().rect_filled(rect, 0.0, if resp.hovered() { pal::HOVER() } else { pal::CARD() });
+            }
+            let mut x = rect.left();
+            for (c, w) in r.rows[i].iter().zip(&widths) {
+                let cell = egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(*w, rect.height()));
+                let (text, color) = match c {
+                    Some(t) if t.chars().count() > WIDEST => (t.chars().take(WIDEST - 1).collect::<String>().replace(['\n', '\r', '\t'], " ") + "\u{2026}", pal::TEXT()),
+                    Some(t) => (t.replace(['\n', '\r', '\t'], " "), pal::TEXT()),
+                    None => ("NULL".into(), pal::MUTED()),
+                };
+                ui.painter().with_clip_rect(cell.intersect(ui.clip_rect())).text(egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), color);
+                x += w;
+            }
+            let cell = resp.hover_pos().and_then(|p| column(p.x - rect.left())).and_then(|c| r.rows[i].get(c).cloned().flatten());
+            if let Some(t) = cell {
+                if resp.clicked() {
+                    click = Some(Click::Copy(t.clone()));
+                }
+                if t.chars().count() > WIDEST || t.contains('\n') {
+                    resp.on_hover_text_at_pointer(t.chars().take(1500).collect::<String>());
                 }
             }
-        });
+        }
     });
     click
 }

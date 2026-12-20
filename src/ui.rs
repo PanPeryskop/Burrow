@@ -171,6 +171,11 @@ pub fn app_icon() -> Option<egui::IconData> {
 }
 
 pub fn apply_style(ctx: &egui::Context) {
+    let key = egui::Id::unique("burrow-style-installed");
+    if ctx.data(|d| d.get_temp::<bool>(key).unwrap_or(false)) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, true));
     install_fonts(ctx);
     ctx.add_plugin(crate::a11y::Helper::default());
     apply_theme(ctx, 0, ACCENTS[0].1, 1.0);
@@ -232,7 +237,8 @@ pub fn apply_theme(ctx: &egui::Context, theme: usize, accent: [u8; 3], scale: f3
         s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
     });
-    ctx.set_zoom_factor(scale.clamp(0.75, 1.6));
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    ctx.set_zoom_factor(scale.clamp(0.8, 1.4));
 }
 
 pub fn menu_button<'a, R>(ui: &mut egui::Ui, text: impl egui::IntoAtoms<'a>, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {

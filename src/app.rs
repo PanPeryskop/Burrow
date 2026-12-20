@@ -172,6 +172,7 @@ pub struct App {
     unseen_errors: bool,
     pub confirm: Option<crate::confirm::Ask>,
     window: Option<SavedWindow>,
+    initial_window: Option<SavedWindow>,
     window_checked: bool,
     scrolled_tab: usize,
     focus_tab: bool,
@@ -282,6 +283,7 @@ impl App {
             unseen_errors: false,
             confirm: None,
             window: None,
+            initial_window: saved_window(),
             window_checked: false,
             scrolled_tab: 0,
             focus_tab: false,
@@ -406,6 +408,11 @@ impl App {
     }
 
     fn fit_window(&mut self, ctx: &egui::Context) {
+        let want_scale = self.vault.settings.ui_scale.clamp(0.8, 1.4);
+        let zoom = ctx.zoom_factor();
+        if (zoom - want_scale).abs() > 0.01 {
+            return;
+        }
         let (monitor, inner, maximized, minimized) = ctx.input(|i| {
             let v = i.viewport();
             (v.monitor_size, v.inner_rect.map(|r| r.size()), v.maximized.unwrap_or(false), v.minimized.unwrap_or(false))
@@ -414,13 +421,17 @@ impl App {
         if !self.window_checked {
             let Some(m) = monitor.filter(|m| m.x > 100.0) else { return };
             self.window_checked = true;
-            let first = saved_window().is_none();
-            if !maximized && ((first && m.x < 1500.0) || inner.x > m.x * 0.97 || inner.y > m.y * 0.94) {
+            let min_w = 820.0_f32.min(m.x * 0.9);
+            let min_h = 520.0_f32.min(m.y * 0.9);
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(min_w, min_h)));
+            let first = self.initial_window.is_none();
+            if !maximized && ((first && m.x * zoom < 1500.0) || inner.x > m.x * 0.97 || inner.y > m.y * 0.94) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
                 return;
             }
         }
-        let size = if maximized { self.window.map_or((1280.0, 800.0), |w| (w.width, w.height)) } else { (inner.x, inner.y) };
+        let os_size = (inner.x * zoom, inner.y * zoom);
+        let size = if maximized { self.window.map_or((1280.0, 800.0), |w| (w.width, w.height)) } else { os_size };
         self.window = Some(SavedWindow { width: size.0, height: size.1, maximized });
     }
 
@@ -859,6 +870,7 @@ impl eframe::App for App {
         if self.look != Some(look) {
             self.look = Some(look);
             kit::apply_theme(ctx, st.app_theme, st.accent, st.ui_scale);
+            self.window_checked = false;
         }
         self.fit_window(ctx);
         self.shortcuts(ctx);
@@ -964,7 +976,7 @@ impl eframe::App for App {
         }
         self.commands.save();
         crate::workspace::remember_now(self);
-        if let Some(text) = self.window.filter(|w| saved_window() != Some(*w)).and_then(|w| serde_json::to_string(&w).ok()) {
+        if let Some(text) = self.window.filter(|w| self.initial_window != Some(*w)).and_then(|w| serde_json::to_string(&w).ok()) {
             let _ = std::fs::write(model::data_dir().join("window.json"), text);
         }
         crate::shared::remove_bridge_file();

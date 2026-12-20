@@ -388,6 +388,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let now = v.table.result().and_then(|r| r.ok()).and_then(|t| t.now.map(|n| (n, t.zone)));
     egui::Window::new(format!("{}  Scheduled tasks on {}", icon::CALENDAR_DOTS, v.host.display_name()))
+        .id(egui::Id::unique("cron-window"))
         .open(&mut open)
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center())

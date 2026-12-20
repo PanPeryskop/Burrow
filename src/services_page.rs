@@ -196,7 +196,7 @@ fn ask_action(app: &mut App, host: &Host, kind: Kind, name: &str, what: &'static
     }
 }
 
-fn logs_box(ui: &mut egui::Ui, text: &str, height: f32, fill: bool) {
+fn logs_box(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, text: &str, height: f32, fill: bool) {
     egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if fill {
@@ -205,11 +205,11 @@ fn logs_box(ui: &mut egui::Ui, text: &str, height: f32, fill: bool) {
         let t = if text.trim().is_empty() { "No log lines yet." } else { text };
         let label = egui::Label::new(RichText::new(t).monospace().size(11.5).color(pal::TEXT()));
         if fill {
-            egui::ScrollArea::both().max_height(height).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            egui::ScrollArea::both().id_salt(("svc-logs", id)).max_height(height).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 ui.add(label.extend());
             });
         } else {
-            egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("svc-logs-side", id)).max_height(height).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
                 ui.add(label.wrap());
             });
         }
@@ -352,7 +352,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                 });
                 ui.add_space(4.0);
                 match text {
-                    Ok(t) => logs_box(ui, t, (ui.available_height() - 22.0).max(60.0), true),
+                    Ok(t) => logs_box(ui, (&host.id, *k as u8, n), t, (ui.available_height() - 22.0).max(60.0), true),
                     Err(e) => {
                         ui.label(RichText::new(e).color(pal::DANGER()));
                     }
@@ -387,20 +387,27 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                     Kind::Docker => "No containers.",
                     Kind::Systemd => "No services match.",
                 }).color(pal::MUTED()));
+                return;
             }
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let avail = ui.available_width();
                 let usage = kind != Kind::Systemd;
-                let narrow = ui.available_width() < 1000.0;
+                let narrow = avail < 1000.0;
+                let compact_cols = avail < 680.0;
                 let mut fixed = if usage { [90.0, 64.0, 90.0, 74.0, 420.0] } else { [90.0, 0.0, 0.0, 0.0, 290.0] };
                 if narrow {
-                    fixed[4] = if usage { 270.0 } else { 140.0 };
-                    if ui.available_width() < 820.0 {
+                    fixed[4] = if usage { if compact_cols { 180.0 } else { 240.0 } } else { 140.0 };
+                    if avail < 820.0 {
                         fixed[3] = 0.0;
+                    }
+                    if compact_cols && usage {
+                        fixed[1] = 0.0;
+                        fixed[2] = 74.0;
                     }
                 }
                 let label = |ic: &str, text: &str| if narrow { ic.to_string() } else { format!("{ic}  {text}") };
-                let name_w = (ui.available_width() - fixed.iter().sum::<f32>() - 40.0).max(160.0);
+                let name_w = (avail - fixed.iter().sum::<f32>() - 48.0).max(110.0);
                 let cell = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
                     ui.allocate_ui_with_layout(Vec2::new(w, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_width(w);
@@ -408,7 +415,9 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                     });
                 };
                 ui.horizontal(|ui| {
-                    ui.add_space(20.0);
+                    ui.add_space(4.0);
+                    ui.allocate_space(Vec2::splat(10.0));
+                    ui.add_space(4.0);
                     for (w, h) in [(name_w, "Name"), (fixed[0], "Status"), (fixed[1], "CPU"), (fixed[2], "Memory"), (fixed[3], if kind == Kind::Pm2 { "Restarts" } else { "Up" })].into_iter().filter(|(w, _)| *w > 0.0) {
                         cell(ui, w, &mut |ui| {
                             ui.label(RichText::new(h).size(12.0).color(pal::MUTED()));
@@ -443,9 +452,11 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                             ui.label(RichText::new(&s.status).color(status_color));
                         });
                         if usage {
-                            cell(ui, fixed[1], &mut |ui| {
-                                ui.label(RichText::new(s.cpu.filter(|_| s.running).map(|c| format!("{c:.1}%")).unwrap_or_else(|| "-".into())).monospace().size(12.5));
-                            });
+                            if fixed[1] > 0.0 {
+                                cell(ui, fixed[1], &mut |ui| {
+                                    ui.label(RichText::new(s.cpu.filter(|_| s.running).map(|c| format!("{c:.1}%")).unwrap_or_else(|| "-".into())).monospace().size(12.5));
+                                });
+                            }
                             cell(ui, fixed[2], &mut |ui| {
                                 ui.label(RichText::new(s.mem.filter(|m| *m > 0).map(human_bytes).unwrap_or_else(|| "-".into())).monospace().size(12.5));
                             });
@@ -462,7 +473,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if s.running {
-                                if ui.add_enabled(busy.is_none(), egui::Button::new(label(icon::STOP, "Stop"))).on_hover_text("Stop").clicked() {
+                                if ui.add_enabled(busy.is_none(), egui::Button::new(RichText::new(label(icon::STOP_CIRCLE, "Stop")).color(pal::DANGER()))).on_hover_text("Stop").clicked() {
                                     act = Some((kind, s.name.clone(), "stop"));
                                 }
                             } else if ui.add_enabled(busy.is_none(), egui::Button::new(label(icon::PLAY, "Start"))).on_hover_text("Start").clicked() {
@@ -579,7 +590,7 @@ pub fn running_tab(app: &mut App, ui: &mut egui::Ui, s: &crate::ssh::TermSession
                 ui.painter().rect_filled(row, 7.0, if open || resp.hovered() { pal::CARD_HOVER() } else { pal::CARD() });
                 let c = if s.failed { pal::DANGER() } else if s.running { pal::OK() } else { pal::MUTED() };
                 ui.painter().circle_filled(row.left_center() + Vec2::new(12.0, 0.0), 4.5, c);
-                let clip = egui::Rect::from_min_max(row.min, egui::pos2(row.right() - 90.0, row.bottom()));
+                let clip = egui::Rect::from_min_max(row.min, egui::pos2(row.right() - 90.0, row.bottom())).intersect(ui.clip_rect());
                 ui.painter().with_clip_rect(clip).text(row.left_center() + Vec2::new(24.0, -7.0), egui::Align2::LEFT_CENTER, &s.name, egui::FontId::proportional(13.5), pal::TEXT());
                 ui.painter().with_clip_rect(clip).text(row.left_center() + Vec2::new(24.0, 8.0), egui::Align2::LEFT_CENTER, &s.status, egui::FontId::proportional(11.0), c);
                 let usage = match (s.cpu, s.mem.filter(|m| *m > 0)) {
@@ -619,7 +630,7 @@ pub fn running_tab(app: &mut App, ui: &mut egui::Ui, s: &crate::ssh::TermSession
                         Some((_, _, Ok(t))) => {
                             let tail: Vec<&str> = t.lines().collect();
                             let text = tail[tail.len().saturating_sub(60)..].join("\n");
-                            logs_box(ui, &text, 220.0, false);
+                            logs_box(ui, (&host.id, k as u8, &s.name), &text, 220.0, false);
                         }
                         Some((_, _, Err(e))) => {
                             ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));

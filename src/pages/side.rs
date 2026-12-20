@@ -11,7 +11,7 @@ pub(super) fn history_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>
     ui.label(RichText::new("Click to paste, \u{E3D0} to run, right-click for more").size(11.5).color(pal::MUTED()));
     let list: Vec<(String, u32, String)> = app.commands.find(Some(&s.host.id), &app.pages.side_hist_filter).into_iter().take(400).map(|e| (e.command.clone(), e.count, e.at.clone())).collect();
     let (mut forget, mut keep, mut forget_all) = (None, None, false);
-    egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("side-history").auto_shrink([false, true]).show(ui, |ui| {
         if list.is_empty() {
             ui.label(RichText::new("Commands you run on this server show up here. They stay on this computer, encrypted, with passwords and tokens hidden.").size(12.0).color(pal::MUTED()));
         }
@@ -21,7 +21,7 @@ pub(super) fn history_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>
             let run_rect = egui::Rect::from_center_size(egui::pos2(row.right() - 18.0, row.center().y), Vec2::splat(26.0));
             let run = ui.interact(run_rect, resp.id.with("run"), Sense::click()).button("Run now");
             ui.painter().rect_filled(row, 7.0, if resp.hovered() || run.hovered() { pal::CARD_HOVER() } else { pal::CARD() });
-            let clip = egui::Rect::from_min_max(row.min, egui::pos2(run_rect.left() - 4.0, row.bottom()));
+            let clip = egui::Rect::from_min_max(row.min, egui::pos2(run_rect.left() - 4.0, row.bottom())).intersect(ui.clip_rect());
             let p = ui.painter().with_clip_rect(clip);
             p.text(row.left_center() + Vec2::new(10.0, -8.0), egui::Align2::LEFT_CENTER, cmd, egui::FontId::monospace(12.0), pal::TEXT());
             let when = at.get(..16).unwrap_or(at);
@@ -133,7 +133,7 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
             ui.label(RichText::new("Click to paste, \u{E3D0} to run").size(11.5).color(pal::MUTED()));
             let f = app.pages.side_snip_filter.to_lowercase();
             let list: Vec<Snippet> = app.vault.snippets.iter().filter(|x| f.is_empty() || x.name.to_lowercase().contains(&f)).cloned().collect();
-            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("side-snippets").auto_shrink([false, true]).show(ui, |ui| {
                 for sn in list {
                     let (row, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
                     let resp = resp.button(&sn.name);
@@ -141,7 +141,7 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
                     let run = ui.interact(run_rect, resp.id.with("run"), Sense::click()).button("Run now");
                     let fill = if resp.hovered() || run.hovered() { pal::CARD_HOVER() } else { pal::CARD() };
                     ui.painter().rect_filled(row, 7.0, fill);
-                    let clip = egui::Rect::from_min_max(row.min, egui::pos2(run_rect.left() - 4.0, row.bottom()));
+                    let clip = egui::Rect::from_min_max(row.min, egui::pos2(run_rect.left() - 4.0, row.bottom())).intersect(ui.clip_rect());
                     let p = ui.painter().with_clip_rect(clip);
                     p.text(row.left_center() + Vec2::new(10.0, -8.0), egui::Align2::LEFT_CENTER, &sn.name, egui::FontId::proportional(13.5), pal::TEXT());
                     let first = sn.command.lines().next().unwrap_or("");

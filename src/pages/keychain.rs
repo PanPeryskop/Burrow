@@ -119,7 +119,7 @@ pub(super) fn keychain_page(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(12.0);
     let hosts: Vec<(String, String)> = app.vault.hosts.iter().map(|h| (h.id.clone(), h.display_name())).collect();
     let mut remove = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if app.vault.keys.is_empty() {
             ui.label(RichText::new("No keys yet. Generate one above, then use \"Install on server\" so you can log in without a password.").color(pal::MUTED()));
         }

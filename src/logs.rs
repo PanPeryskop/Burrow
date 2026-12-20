@@ -36,6 +36,7 @@ pub enum Link {
 #[derive(Default)]
 struct Board {
     lines: VecDeque<Line>,
+    version: u64,
     wanted: Vec<String>,
     links: HashMap<String, Link>,
     seen: Option<Instant>,
@@ -47,6 +48,7 @@ impl Board {
         while self.lines.len() > KEEP {
             self.lines.pop_front();
         }
+        self.version = self.version.wrapping_add(1);
     }
 
     fn needs(&self, id: &str) -> bool {
@@ -60,6 +62,8 @@ pub struct State {
     tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     filter: String,
     frozen: Option<Vec<Line>>,
+    cache_key: Option<(u64, bool, String, Vec<String>)>,
+    cached: Vec<Line>,
     new: LogSource,
     adding: bool,
 }
@@ -370,7 +374,9 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             st.frozen = if paused { None } else { Some(st.board.lock().lines.iter().cloned().collect()) };
         }
         if ui.button(format!("{}  Clear", icon::ERASER)).clicked() {
-            st.board.lock().lines.clear();
+            let mut b = st.board.lock();
+            b.lines.clear();
+            b.version = b.version.wrapping_add(1);
             st.frozen = None;
         }
         if paused {
@@ -380,14 +386,19 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(6.0);
     let board = st.board.clone();
     let filter = st.filter.clone();
-    let name_of = |id: &str| names.get(id).map_or("", |n| n.0.as_str());
-    let shown: Vec<Line> = match &st.frozen {
-        Some(f) => f.iter().filter(|l| matches(&filter, name_of(&l.source), &l.text)).cloned().collect(),
-        None => board.lock().lines.iter().filter(|l| matches(&filter, name_of(&l.source), &l.text)).cloned().collect(),
-    };
-    let on: Vec<&str> = sources.iter().filter(|s| s.on).map(|s| s.id.as_str()).collect();
-    let shown: Vec<Line> = shown.into_iter().filter(|l| on.contains(&l.source.as_str())).collect();
-    let widest = on.iter().map(|id| name_of(id).chars().count()).max().unwrap_or(0).min(26);
+    let on: Vec<String> = sources.iter().filter(|s| s.on).map(|s| s.id.clone()).collect();
+    let version = board.lock().version;
+    let key = (version, st.frozen.is_some(), filter.clone(), on.clone());
+    if st.cache_key.as_ref() != Some(&key) {
+        let name_of = |id: &str| names.get(id).map_or("", |n| n.0.as_str());
+        st.cached = match &st.frozen {
+            Some(f) => f.iter().filter(|l| on.iter().any(|id| id == &l.source) && matches(&filter, name_of(&l.source), &l.text)).cloned().collect(),
+            None => board.lock().lines.iter().filter(|l| on.iter().any(|id| id == &l.source) && matches(&filter, name_of(&l.source), &l.text)).cloned().collect(),
+        };
+        st.cache_key = Some(key);
+    }
+    let shown = &st.cached;
+    let widest = on.iter().map(|id| names.get(id).map_or(0, |n| n.0.chars().count())).max().unwrap_or(0).min(26);
     egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.set_min_height(ui.available_height());

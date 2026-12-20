@@ -18,7 +18,7 @@ pub(super) fn known_hosts_page(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     let mut remove = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if app.vault.known_hosts.is_empty() {
             ui.label(RichText::new("Nothing yet. Servers are added here the first time you connect.").color(pal::MUTED()));
         }
@@ -55,7 +55,7 @@ pub(super) fn logs_page(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     let mut connect = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if app.vault.history.is_empty() {
             ui.label(RichText::new("No connections yet.").color(pal::MUTED()));
         }

@@ -206,6 +206,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         load_hints(&v, &rt, ctx, &vault);
     }
     egui::Window::new(format!("{}  Disk usage on {}", icon::HARD_DRIVES, v.host.display_name()))
+        .id(egui::Id::unique("disk-usage"))
         .open(&mut open)
         .pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center())
         .default_size([760.0_f32.min(ctx.content_rect().width() * 0.85), 600.0_f32.min(ctx.content_rect().height() * 0.78)])
@@ -280,7 +281,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, Vec2::new(120.0 * frac.max(0.01), 8.0)), 4.0, if frac > 0.5 { pal::WARN() } else { pal::ACCENT() });
                     let ic = if it.dir { icon::FOLDER } else { icon::FILE };
                     ui.painter().text(row.left_center() + Vec2::new(12.0, 0.0), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(15.0), if it.dir { pal::ACCENT() } else { pal::MUTED() });
-                    let clip = egui::Rect::from_min_max(row.min, egui::pos2(bar.left() - 8.0, row.max.y));
+                    let clip = egui::Rect::from_min_max(row.min, egui::pos2(bar.left() - 8.0, row.max.y)).intersect(ui.clip_rect());
                     ui.painter().with_clip_rect(clip).text(row.left_center() + Vec2::new(28.0, 0.0), egui::Align2::LEFT_CENTER, &it.name, egui::FontId::proportional(13.5), pal::TEXT());
                     ui.painter().text(row.right_center() - Vec2::new(8.0, 0.0), egui::Align2::RIGHT_CENTER, job::human(it.bytes), egui::FontId::monospace(12.5), pal::TEXT());
                     let full = format!("{}/{}", l.path.trim_end_matches('/'), it.name);

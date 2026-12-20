@@ -89,7 +89,7 @@ pub(super) fn forwarding_page(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(10.0);
     }
     let mut remove = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if app.vault.forwards.is_empty() {
             ui.label(RichText::new("No tunnels yet. Example: listen on 127.0.0.1:5433 → 127.0.0.1:5432 through your database server.").color(pal::MUTED()));
         }

@@ -139,10 +139,11 @@ fn start() -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("runtime");
     let handle = rt.handle().clone();
 
+    let saved = app::saved_window();
     let mut vp = egui::ViewportBuilder::default()
         .with_title("Burrow")
-        .with_inner_size(app::saved_window().map_or([1280.0, 800.0], |w| [w.width, w.height]))
-        .with_maximized(app::saved_window().is_some_and(|w| w.maximized))
+        .with_inner_size(saved.map_or([1280.0, 800.0], |w| [w.width, w.height]))
+        .with_maximized(saved.is_some_and(|w| w.maximized))
         .with_min_inner_size([820.0, 520.0])
         .with_drag_and_drop(true);
     if let Some(icon) = ui::app_icon() {

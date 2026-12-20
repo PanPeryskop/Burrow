@@ -932,7 +932,8 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
     let busy = app.pages.backups.restoring.running();
     let host = app.vault.host_by_id(&j.host_id).map(|h| h.display_name()).unwrap_or_default();
     let production = app.vault.host_by_id(&j.host_id).is_some_and(|h| h.production);
-    egui::Window::new(format!("Restore {}", j.name)).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(480.0).show(ctx, |ui| {
+    let room = ctx.content_rect().size() - egui::Vec2::new(40.0, 90.0);
+    egui::Window::new(format!("Restore {}", j.name)).id(egui::Id::unique("backup-restore")).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(480.0_f32.min(room.x.max(280.0))).max_size(room).show(ctx, |ui| {
         if production {
             ui.label(RichText::new(format!("{host} is a production server. Its users see the change right away.")).strong().color(pal::DANGER()));
         }

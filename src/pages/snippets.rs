@@ -61,7 +61,7 @@ pub(super) fn snippets_page(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(10.0);
     }
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for s in app.vault.snippets.clone() {
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());

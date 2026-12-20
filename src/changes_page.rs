@@ -241,7 +241,7 @@ pub fn changes_page(app: &mut App, ui: &mut egui::Ui) {
                     let undone = status.is_some_and(|x| x.undone);
                     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
                     ui.painter().hline(row.x_range(), row.top(), (1.0, pal::LINE()));
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(Vec2::new(4.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("change-row", &s.id, &c.id)).max_rect(row.shrink2(Vec2::new(4.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
                     let tint = if undone { pal::MUTED() } else if !c.ok { pal::WARN() } else { pal::ACCENT() };
                     let (ir, _) = child.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
                     child.painter().rect_filled(ir, 7.0, tint.gamma_multiply(0.16));
@@ -382,15 +382,18 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
                 });
                 ui.add_space(6.0);
                 egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
-                    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    let font = egui::FontId::monospace(12.0);
+                    let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 4.0;
+                    egui::ScrollArea::both().id_salt("diff-scroll").auto_shrink([false, false]).show_rows(ui, row_h, d.lines.len().max(1), |ui, range| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if d.lines.is_empty() {
                             ui.label(RichText::new("The file content did not change.").color(pal::MUTED()));
+                            return;
                         }
-                        for l in &d.lines {
+                        for l in &d.lines[range] {
                             match l {
                                 None => {
-                                    ui.label(RichText::new("   ⋯").monospace().size(12.0).color(pal::MUTED()));
+                                    ui.label(RichText::new("   ⋯").font(font.clone()).color(pal::MUTED()));
                                 }
                                 Some((k, text)) => {
                                     let (bg, fg) = match k {
@@ -398,10 +401,17 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
                                         '-' => (pal::DANGER().gamma_multiply(0.14), pal::DANGER()),
                                         _ => (Color32::TRANSPARENT, pal::TEXT().gamma_multiply(0.8)),
                                     };
-                                    egui::Frame::new().fill(bg).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.label(RichText::new(format!("{k} {text}")).monospace().size(12.0).color(fg));
-                                    });
+                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+                                    if bg != Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(rect, 0.0, bg);
+                                    }
+                                    ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
+                                        rect.left_center() + Vec2::new(6.0, 0.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        format!("{k} {text}"),
+                                        font.clone(),
+                                        fg,
+                                    );
                                 }
                             }
                         }

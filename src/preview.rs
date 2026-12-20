@@ -321,8 +321,9 @@ impl View {
                             }
                             let mut x = rect.left();
                             for (c, w) in widths.iter().enumerate() {
+                                let cell = egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(*w, rect.height()));
                                 let text: String = rows[i].get(c).map(|t| t.chars().take(WIDEST).collect::<String>().replace('\n', " ")).unwrap_or_default();
-                                ui.painter().text(egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), if i == 0 { pal::ACCENT() } else { pal::TEXT() });
+                                ui.painter().with_clip_rect(cell.intersect(ui.clip_rect())).text(egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), if i == 0 { pal::ACCENT() } else { pal::TEXT() });
                                 x += w;
                             }
                         }

@@ -642,7 +642,7 @@ impl FilesTab {
         ui.add_space(10.0);
         ui.add(kit::field(&mut self.panes[i].picker_search).hint_text("\u{E30C}  Search").desired_width(f32::INFINITY));
         ui.add_space(14.0);
-        egui::ScrollArea::vertical().id_salt(("picker", self.id, i)).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("picker", self.id, i)).auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
                 for h in hosts {
