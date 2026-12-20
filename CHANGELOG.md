@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 Anything that could get in your way is off until you turn it on in Settings.
 
