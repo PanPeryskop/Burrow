@@ -645,7 +645,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                         if ui.button(format!("{}  Restore...", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
                             restore_of = Some(j.clone());
                         }
-                        if ui.add_enabled(!running.contains(&j.id), kit::primary_button("Back up now")).clicked() {
+                        if ui.add_enabled(!running.contains(&j.id), egui::Button::new("Back up now")).clicked() {
                             go = Some(j.clone());
                         }
                     });

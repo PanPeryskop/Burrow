@@ -151,7 +151,14 @@ use super::*;impl App {
                     self.active = 0;
                     self.page = Page::Agents;
                 }
+                let keys = self.search_keys();
+                let label = if tight { "\u{E30C}".to_string() } else { format!("\u{E30C}  Search   {keys}") };
+                if kit::ghost(ui, egui::Button::new(RichText::new(label).size(if tight { 15.0 } else { 12.0 }).color(pal::MUTED())).frame(false)).on_hover_text(format!("Search everything ({keys})")).clicked() {
+                    self.palette = Some((String::new(), 0));
+                }
                 if let Some(Tab::Term(panes)) = self.tabs.get(self.active) {
+                    let (div, _) = ui.allocate_exact_size(Vec2::new(6.0, 20.0), Sense::hover());
+                    ui.painter().line_segment([Pos2::new(div.center().x, div.top() + 2.0), Pos2::new(div.center().x, div.bottom() - 2.0)], egui::Stroke::new(1.0, pal::LINE()));
                     let panes = panes.all.len();
                     let size = Vec2::new(30.0, 28.0);
                     let panel_on = self.side_panel && self.side_tab != 3;
@@ -186,11 +193,6 @@ use super::*;impl App {
                         egui::Popup::toggle_id(ui.ctx(), split_popup);
                     }
                     crate::ui::popup_below(split_popup, &split, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| crate::panes::menu(self, ui));
-                }
-                let keys = self.search_keys();
-                let label = if tight { "\u{E30C}".to_string() } else { format!("\u{E30C}  Search   {keys}") };
-                if kit::ghost(ui, egui::Button::new(RichText::new(label).size(if tight { 15.0 } else { 12.0 }).color(pal::MUTED())).frame(false)).on_hover_text(format!("Search everything ({keys})")).clicked() {
-                    self.palette = Some((String::new(), 0));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
@@ -296,8 +298,27 @@ use super::*;impl App {
                 }
                         });
                     });
-                    let plus = kit::ghost(ui, egui::Button::new(RichText::new("+").size(16.0)).frame(false)).on_hover_text("New connection");
-                    if plus.clicked() {
+                    let (prect, presp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                    let presp = presp.button("New connection");
+                    let pfill = if presp.is_pointer_button_down_on() {
+                        pal::SELECTED()
+                    } else if presp.hovered() {
+                        pal::CARD_HOVER()
+                    } else {
+                        pal::PANEL2()
+                    };
+                    let pstroke = if presp.is_pointer_button_down_on() {
+                        pal::ACCENT()
+                    } else if presp.hovered() || presp.has_focus() {
+                        pal::ACCENT().gamma_multiply(0.55)
+                    } else {
+                        pal::LINE()
+                    };
+                    let pfg = if presp.hovered() || presp.has_focus() { pal::TEXT() } else { pal::MUTED() };
+                    ui.painter().rect_filled(prect, 7.0, pfill);
+                    ui.painter().rect_stroke(prect, 7.0, egui::Stroke::new(1.0, pstroke), egui::StrokeKind::Inside);
+                    ui.painter().text(prect.center(), egui::Align2::CENTER_CENTER, egui_phosphor::regular::PLUS, egui::FontId::proportional(14.0), pfg);
+                    if presp.on_hover_text("New connection").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         new_menu = true;
                     }
                 });

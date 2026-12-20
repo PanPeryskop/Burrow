@@ -95,7 +95,7 @@ pub async fn run(items: Vec<Item>) -> Result<Outcome> {
 #[derive(Default)]
 pub struct View {
     items: Vec<Item>,
-    loaded: Option<Instant>,
+    pub(crate) loaded: Option<Instant>,
     loading: Job<Vec<Item>>,
     open: HashSet<String>,
     work: Job<Outcome>,
@@ -129,7 +129,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
     }
     let busy = st.work.running();
     let items = st.items.clone();
-    let (mut go, mut drop, mut toggle): (Option<Vec<String>>, Option<Vec<String>>, Option<String>) = (None, None, None);
+    let (mut go, mut drop, mut discard_all, mut toggle): (Option<Vec<String>>, Option<Vec<String>>, bool, Option<String>) = (None, None, false, None);
     let all = || items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
     kit::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -140,8 +140,8 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
                 if ui.add_enabled(!busy, kit::primary_button(&format!("{}  Do all {}", icon::PLAY, items.len()))).on_hover_text("From the oldest to the newest. Stops at the first one that fails.").clicked() {
                     go = Some(all());
                 }
-                if ui.add_enabled(!busy, egui::Button::new("Discard all")).clicked() {
-                    drop = Some(all());
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new("Discard all").color(pal::DANGER()))).clicked() {
+                    discard_all = true;
                 }
                 if busy {
                     ui.spinner();
@@ -194,6 +194,14 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
     if let Some(ids) = drop {
         ids.iter().for_each(|id| forget(id));
         st.loaded = None;
+    }
+    if discard_all {
+        app.confirm = Some(crate::confirm::Ask::new(
+            format!("Discard all {} planned changes?", items.len()),
+            "Nothing was run on your servers yet. The queued changes will be removed.",
+            "Discard all",
+            crate::confirm::Act::DiscardPlanned(all()),
+        ));
     }
     if let Some(ids) = go {
         let serious = items.iter().any(|i| ids.contains(&i.id) && (i.production || !i.warning.is_empty()));

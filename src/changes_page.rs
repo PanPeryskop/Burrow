@@ -192,6 +192,7 @@ pub fn changes_page(app: &mut App, ui: &mut egui::Ui) {
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         crate::planned::card(app, ui);
+        let mut open_agents = false;
         let st = &app.pages.changes;
         if st.sessions.is_empty() {
             kit::card_frame().show(ui, |ui| {
@@ -202,9 +203,16 @@ pub fn changes_page(app: &mut App, ui: &mut egui::Ui) {
                     ui.add_space(6.0);
                     ui.label(RichText::new("No agent changes yet").strong().size(15.0).color(pal::TEXT()));
                     ui.label(RichText::new("When an assistant changes files, servers or apps through Burrow, you'll see it here and can undo it.").color(pal::MUTED()));
+                    ui.add_space(8.0);
+                    if ui.add(kit::primary_button("Set up agent access")).clicked() {
+                        open_agents = true;
+                    }
                 });
                 ui.add_space(18.0);
             });
+            if open_agents {
+                app.page = crate::app::Page::Agents;
+            }
             return;
         }
         for (si, s) in st.sessions.iter().enumerate() {

@@ -218,19 +218,32 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     egui::Panel::bottom("nav-bottom").frame(egui::Frame::NONE).show_separator_line(false).show(ui, |ui| {
         nav_item(app, ui, last, compact);
         ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(2.0);
         let terminals = app.shared.sessions.lock().len();
         let tunnels = app.shared.forwards.lock().iter().filter(|f| f.running.load(std::sync::atomic::Ordering::Relaxed)).count();
         let on = app.shared.bridge_port.lock().is_some();
         let (dot, color) = if on { ("●", pal::OK()) } else { ("○", pal::MUTED()) };
         let tip = if on { "AI agents on this computer can reach this window" } else { "AI agents can't reach this window" };
         let status = format!("Open now: {terminals} terminals, {tunnels} tunnels");
-        if compact {
-            ui.vertical_centered(|ui| ui.label(RichText::new(format!("{dot} Agents")).size(10.5).color(color)).on_hover_text(format!("{tip}\n{status}")));
+        let open_agents = if compact {
+            ui.vertical_centered(|ui| {
+                kit::ghost(ui, egui::Button::new(RichText::new(format!("{dot} Agents")).size(10.5).color(color)).frame(false))
+                    .on_hover_text(format!("{tip}\n{status}"))
+                    .clicked()
+            })
+            .inner
         } else {
             ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.label(RichText::new(format!("{dot} {}", if on { "Agents can connect" } else { "Agents are off" })).size(11.5).color(color)).on_hover_text(format!("{tip}\n{status}"));
-            });
+                ui.add_space(4.0);
+                kit::ghost(ui, egui::Button::new(RichText::new(format!("{dot} {}", if on { "Agents can connect" } else { "Agents are off" })).size(11.5).color(color)).frame(false))
+                    .on_hover_text(format!("{tip}\n{status}"))
+                    .clicked()
+            })
+            .inner
+        };
+        if open_agents {
+            app.page = Page::Agents;
         }
     });
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {

@@ -55,6 +55,7 @@ impl Port {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Finding {
     pub ok: bool,
+    pub critical: bool,
     pub title: String,
     pub detail: String,
     pub fix: Option<Fix>,
@@ -76,9 +77,9 @@ impl Fix {
         match self {
             Fix::KeysOnly => "Allow only keys",
             Fix::NoRootPassword => "Block root passwords",
-            Fix::Firewall => "Turn on the firewall",
+            Fix::Firewall => "Enable firewall",
             Fix::Fail2ban => "Install fail2ban",
-            Fix::AutoUpdates => "Turn on",
+            Fix::AutoUpdates => "Enable auto-updates",
             Fix::Update => "Install updates",
             Fix::Reboot => "Restart server",
         }
@@ -158,29 +159,29 @@ pub fn uses_key(h: &Host) -> bool {
 
 pub fn findings(r: &Report, h: &Host) -> Vec<Finding> {
     let mut v = vec![];
-    let f = |ok: bool, title: &str, detail: &str, fix: Option<Fix>| Finding { ok, title: title.into(), detail: detail.into(), fix: if ok { None } else { fix } };
+    let f = |ok: bool, critical: bool, title: &str, detail: &str, fix: Option<Fix>| Finding { ok, critical: !ok && critical, title: title.into(), detail: detail.into(), fix: if ok { None } else { fix } };
     let apt = r.manager == "apt";
     match r.password_login {
         Some(on) => {
             let can = uses_key(h) && r.keys > 0;
             let detail = if on && !can { "Log in with a key first (Security > Keys > Install on server), then Burrow can turn passwords off." } else { "Anyone who guesses a password could get in. Keys can't be guessed." };
-            v.push(f(!on, if on { "Logging in with a password is allowed" } else { "Only keys can log in" }, detail, can.then_some(Fix::KeysOnly)));
+            v.push(f(!on, true, if on { "Logging in with a password is allowed" } else { "Only keys can log in" }, detail, can.then_some(Fix::KeysOnly)));
         }
-        None => v.push(Finding { ok: false, title: "Could not read the SSH settings".into(), detail: "Burrow needs sudo without a password to read them.".into(), fix: None }),
+        None => v.push(Finding { ok: false, critical: true, title: "Could not read the SSH settings".into(), detail: "Burrow needs sudo without a password to read them.".into(), fix: None }),
     }
     if let Some(root) = &r.root_login {
         let open = root == "yes";
         let can = !(h.username == "root" && !uses_key(h));
         let detail = if can { "The root account is the one attackers try first." } else { "The root account is the one attackers try first. Burrow logs in as root with a password, so add a key first, then it can turn this off." };
-        v.push(f(!open, if open { "root can log in with a password" } else { "root can't log in with a password" }, detail, can.then_some(Fix::NoRootPassword)));
+        v.push(f(!open, true, if open { "root can log in with a password" } else { "root can't log in with a password" }, detail, can.then_some(Fix::NoRootPassword)));
     }
     let fw_on = r.firewall == "active";
-    v.push(f(fw_on, if fw_on { "The firewall is on" } else { "The firewall is off" }, "A firewall keeps ports you didn't mean to open unreachable.", apt.then_some(Fix::Firewall)));
+    v.push(f(fw_on, true, if fw_on { "The firewall is on" } else { "The firewall is off" }, "A firewall keeps ports you didn't mean to open unreachable.", apt.then_some(Fix::Firewall)));
     let f2b = r.fail2ban == "active";
-    v.push(f(f2b, if f2b { "fail2ban is running" } else { "Nothing blocks password guessing" }, "fail2ban bans addresses that keep trying wrong passwords.", apt.then_some(Fix::Fail2ban)));
+    v.push(f(f2b, true, if f2b { "fail2ban is running" } else { "Nothing blocks password guessing" }, "fail2ban bans addresses that keep trying wrong passwords.", apt.then_some(Fix::Fail2ban)));
     if apt {
         let on = r.auto_updates == "on";
-        v.push(f(on, if on { "Security updates install by themselves" } else { "Security updates don't install by themselves" }, "Most break-ins use holes that already have a fix.", Some(Fix::AutoUpdates)));
+        v.push(f(on, false, if on { "Security updates install by themselves" } else { "Security updates don't install by themselves" }, "Most break-ins use holes that already have a fix.", Some(Fix::AutoUpdates)));
     }
     if !r.manager.is_empty() {
         let n = r.updates;
@@ -189,16 +190,16 @@ pub fn findings(r: &Report, h: &Host) -> Vec<Finding> {
             (n, 0) => format!("{n} updates waiting"),
             (n, s) => format!("{n} updates waiting, {s} of them for security"),
         };
-        v.push(f(n == 0, &title, "Updates fix bugs and security holes.", Some(Fix::Update)));
+        v.push(f(n == 0, r.security_updates > 0, &title, "Updates fix bugs and security holes.", Some(Fix::Update)));
     }
     if r.reboot {
-        v.push(f(false, "The server needs a restart", "Some updates only take effect after a restart.", Some(Fix::Reboot)));
+        v.push(f(false, false, "The server needs a restart", "Some updates only take effect after a restart.", Some(Fix::Reboot)));
     }
     if !r.sudo {
         for x in v.iter_mut() {
             x.fix = None;
         }
-        v.push(Finding { ok: false, title: "Burrow can't fix things on this server".into(), detail: format!("{} can't use sudo without a password. Fix things in a terminal, or allow passwordless sudo for this user.", h.username), fix: None });
+        v.push(Finding { ok: false, critical: false, title: "Burrow can't fix things on this server".into(), detail: format!("{} can't use sudo without a password. Fix things in a terminal, or allow passwordless sudo for this user.", h.username), fix: None });
     }
     v
 }
@@ -406,7 +407,7 @@ pub struct SecurityState {
     pub confirm: Option<(String, Fix, Report)>,
     pub keys: HashMap<String, Job<Vec<AuthKey>>>,
     pub remove: Option<(String, AuthKey)>,
-    pub removing: Job<String>,
+    pub removing: Option<(String, Job<String>)>,
     pub update_all: Option<Job<Vec<(String, std::result::Result<String, String>)>>>,
     pub confirm_all: bool,
     pub stop_updates: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -524,7 +525,13 @@ fn findings_ui(app: &mut App, ui: &mut egui::Ui, h: &Host, r: &Report) {
     let busy = fixing.as_ref().is_some_and(|(_, j)| j.running());
     for f in findings(r, h) {
         ui.horizontal(|ui| {
-            let (mark, color) = if f.ok { (icon::CHECK_CIRCLE, pal::OK()) } else { (icon::WARNING, pal::WARN()) };
+            let (mark, color) = if f.ok {
+                (icon::CHECK_CIRCLE, pal::OK())
+            } else if f.critical {
+                (icon::SHIELD_WARNING, pal::DANGER())
+            } else {
+                (icon::WARNING, pal::WARN())
+            };
             ui.label(RichText::new(mark).color(color));
             ui.vertical(|ui| {
                 ui.label(RichText::new(&f.title).color(pal::TEXT()));
@@ -534,7 +541,7 @@ fn findings_ui(app: &mut App, ui: &mut egui::Ui, h: &Host, r: &Report) {
             });
             if let Some(fix) = f.fix {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!busy, egui::Button::new(fix.label())).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new(fix.label()).min_size(egui::Vec2::new(152.0, 26.0))).clicked() {
                         app.pages.security.confirm = Some((h.id.clone(), fix, r.clone()));
                     }
                 });
@@ -597,14 +604,18 @@ fn authorized_ui(app: &mut App, ui: &mut egui::Ui, h: &Host) {
         }
         None => {}
     }
-    match app.pages.security.removing.result() {
-        Some(Ok(m)) => {
-            ui.label(RichText::new(m).size(12.0).color(pal::OK()));
+    if let Some((hid, job)) = &app.pages.security.removing {
+        if *hid == h.id {
+            match job.result() {
+                Some(Ok(m)) => {
+                    ui.label(RichText::new(m).size(12.0).color(pal::OK()));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
+                }
+                None => {}
+            }
         }
-        Some(Err(e)) => {
-            ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
-        }
-        None => {}
     }
 }
 
@@ -811,11 +822,13 @@ fn dialogs(app: &mut App, ctx: &egui::Context) {
                 let vault = app.vault.clone();
                 let list_job = app.pages.security.keys.entry(id.clone()).or_default().clone();
                 let (rt, ctx2) = (app.shared.rt.clone(), app.shared.ctx.clone());
-                app.pages.security.removing.start(&app.shared.rt, &app.shared.ctx, async move {
+                let job = Job::default();
+                job.start(&app.shared.rt, &app.shared.ctx, async move {
                     job::sh_ok(&h, &vault, &remove_key_cmd(&key.blob)?, 30).await?;
                     list_job.start(&rt, &ctx2, read_keys(h, vault));
                     Ok("Key removed.".to_string())
                 });
+                app.pages.security.removing = Some((id, job));
             }
         }
         if answer.is_some() {

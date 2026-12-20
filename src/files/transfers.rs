@@ -201,14 +201,18 @@ use super::*;impl FilesTab {
         if hovered > 0 {
             let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("osdrop")));
             let r = self.panes[target].rect.shrink(6.0);
-            painter.rect_filled(r, 10.0, pal::ACCENT().gamma_multiply(0.18));
+            painter.rect_filled(r, 10.0, pal::ACCENT().gamma_multiply(0.16));
             painter.rect_stroke(r, 10.0, (2.0, pal::ACCENT()), egui::StrokeKind::Inside);
             let what = match self.panes[target].mode {
                 Mode::Remote => format!("Drop to upload to {}\n{}", self.panes[target].title(), self.panes[target].path),
                 Mode::Local => format!("Drop to copy into\n{}", self.panes[target].path),
                 Mode::Picker => "Connect to a server first".to_string(),
             };
-            painter.text(r.center(), egui::Align2::CENTER_CENTER, what, egui::FontId::proportional(18.0), Color32::WHITE);
+            let galley = painter.layout(what, egui::FontId::proportional(16.0), pal::TEXT(), (r.width() - 48.0).max(120.0));
+            let badge = Rect::from_center_size(r.center(), galley.size() + Vec2::new(32.0, 22.0));
+            painter.rect_filled(badge, 10.0, pal::PANEL().gamma_multiply(0.95));
+            painter.rect_stroke(badge, 10.0, (1.5, pal::ACCENT()), egui::StrokeKind::Inside);
+            painter.galley(badge.center() - galley.size() / 2.0, galley, pal::TEXT());
         }
         let paths: Vec<PathBuf> = dropped.iter().map(|f| f.path().to_path_buf()).collect();
         if paths.is_empty() || !self.panes[target].ready() {

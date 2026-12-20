@@ -47,6 +47,7 @@ pub struct State {
     saved: Vec<SavedTab>,
     pub offer: Vec<SavedTab>,
     pub naming: Option<String>,
+    naming_focus: bool,
     saving: crate::job::Job<Vec<SavedTab>>,
     failed_at: Option<std::time::Instant>,
 }
@@ -257,10 +258,14 @@ pub fn menu(app: &mut App, ui: &mut egui::Ui) {
         for (id, name, tabs) in all {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if kit::ghost(ui, egui::Button::new(RichText::new(egui_phosphor::regular::TRASH).size(13.0)).frame(false)).on_hover_text("Delete this workspace. Servers and tabs stay.").clicked() {
-                        app.vault.settings.workspaces.retain(|w| w.id != id);
-                        app.dirty = true;
-                        app.toast(format!("Deleted \"{name}\""), true);
+                    if kit::ghost(ui, egui::Button::new(RichText::new(egui_phosphor::regular::TRASH).size(13.0).color(pal::DANGER())).frame(false)).on_hover_text("Delete this workspace. Servers and tabs stay.").clicked() {
+                        app.confirm = Some(crate::confirm::Ask::new(
+                            format!("Delete the workspace \"{name}\"?"),
+                            "Your servers and open tabs stay as they are.",
+                            "Delete",
+                            crate::confirm::Act::DeleteWorkspace(id.clone(), name.clone()),
+                        ));
+                        ui.close();
                     }
                     let wide = ui.available_width();
                     if ui.add(egui::Button::new(&name).min_size(Vec2::new(wide, 26.0)).truncate()).on_hover_text(tabs).clicked() {
@@ -274,6 +279,7 @@ pub fn menu(app: &mut App, ui: &mut egui::Ui) {
         let any = !open_tabs(app).is_empty() || !running_tunnels(app).is_empty();
         if ui.add_enabled(any, egui::Button::new("Save what is open now…")).on_disabled_hover_text("Open a terminal, files or a tunnel first").clicked() {
             app.spaces.naming = Some(String::new());
+            app.spaces.naming_focus = true;
             ui.close();
         }
     });
@@ -295,7 +301,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             ui.label(RichText::new(format!("Running tunnels: {tunnels}")).size(12.5).color(pal::MUTED()));
         }
         let r = ui.add(kit::field(&mut name).hint_text("Name, e.g. Shop").desired_width(f32::INFINITY));
-        if !r.has_focus() && !r.lost_focus() {
+        if std::mem::take(&mut app.spaces.naming_focus) {
             r.request_focus();
         }
         let ready = !name.trim().is_empty();

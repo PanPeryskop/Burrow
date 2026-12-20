@@ -110,14 +110,19 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
             }
             let groups = app.vault.groups();
             if !groups.is_empty() {
-                egui::ComboBox::from_id_salt("group-filter")
-                    .selected_text(if app.group_filter.is_empty() { "All groups".to_string() } else { app.group_filter.clone() })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut app.group_filter, String::new(), "All groups");
-                        for g in groups {
-                            ui.selectable_value(&mut app.group_filter, g.clone(), g);
+                let label = if app.group_filter.is_empty() { "All groups".to_string() } else { app.group_filter.clone() };
+                crate::ui::menu_button(ui, format!("{label}  \u{E136}"), |ui| {
+                    if ui.selectable_label(app.group_filter.is_empty(), "All groups").clicked() {
+                        app.group_filter.clear();
+                        ui.close();
+                    }
+                    for g in groups {
+                        if ui.selectable_label(app.group_filter == g, &g).clicked() {
+                            app.group_filter = g;
+                            ui.close();
                         }
-                    }).response.on_hover_text("Show one group");
+                    }
+                }).response.on_hover_text("Show one group");
             }
         });
     });
@@ -131,8 +136,9 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
             ui.painter().rect_filled(rect, 8.0, pal::CARD());
             ui.painter().rect_stroke(rect, 8.0, (2.0, pal::ACCENT()), egui::StrokeKind::Inside);
             let icon = egui::Rect::from_min_size(rect.min + Vec2::new(12.0, 10.0), Vec2::splat(40.0));
-            ui.painter().rect_filled(icon, 9.0, kit::host_color(&ed.host));
-            ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, "\u{E560}", egui::FontId::proportional(16.0), Color32::WHITE);
+            let bg = kit::host_color(&ed.host);
+            ui.painter().rect_filled(icon, 9.0, bg);
+            ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, "\u{E560}", egui::FontId::proportional(16.0), pal::on(bg));
             let (name, color) = if ed.host.address.is_empty() { ("New server".to_string(), pal::MUTED()) } else { (if ed.host.label.is_empty() { ed.host.address.clone() } else { ed.host.label.clone() }, pal::TEXT()) };
             ui.painter().text(icon.right_center() + Vec2::new(12.0, -9.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), color);
             ui.painter().text(icon.right_center() + Vec2::new(12.0, 10.0), egui::Align2::LEFT_CENTER, "ssh", egui::FontId::proportional(11.5), pal::MUTED());

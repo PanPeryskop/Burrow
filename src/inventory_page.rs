@@ -12,7 +12,7 @@ pub struct InventoryState {
     pub host: String,
     pub compare: Option<usize>,
     pub filter: String,
-    history: Option<(String, Vec<Snapshot>)>,
+    pub(crate) history: Option<(String, Vec<Snapshot>)>,
     other: Option<(String, Option<Snapshot>)>,
     scan: Arc<Mutex<Scan>>,
 }
@@ -228,7 +228,7 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
         }
         if !history.is_empty() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Forget scans").on_hover_text("Delete the saved scans of this server from this computer").clicked() {
+                if ui.add(egui::Button::new(RichText::new("Forget scans").color(pal::DANGER()))).on_hover_text("Delete the saved scans of this server from this computer").clicked() {
                     forget = true;
                 }
             });
@@ -243,9 +243,12 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
         start_scan(app, &host);
     }
     if forget {
-        inventory::forget(&host.id);
-        app.pages.inventory.history = None;
-        return;
+        app.confirm = Some(crate::confirm::Ask::new(
+            format!("Forget scans of {}?", host.display_name()),
+            "Deletes the saved snapshots on this computer. Nothing changes on the server.",
+            "Forget scans",
+            crate::confirm::Act::ForgetScans(host.id.clone()),
+        ));
     }
     let Some(cur) = history.last().cloned() else {
         ui.add_space(20.0);
@@ -273,15 +276,16 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
             ("Packages", cur.packages.len().to_string()),
         ];
         let room = ui.available_width();
-        let columns = if room > 900.0 { 6 } else { 3 };
-        let width = (room - 10.0 * (columns - 1) as f32) / columns as f32;
+        let columns = if room > 860.0 { 6 } else if room > 500.0 { 3 } else { 2 };
+        let width = ((room - 10.0 * (columns - 1) as f32) / columns as f32).floor();
+        let stroke = if pal::STRONG() { egui::Stroke::new(1.0, pal::LINE()) } else { egui::Stroke::NONE };
         ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
         for row in stats.chunks(columns) {
             ui.horizontal(|ui| {
                 for (label, value) in row {
-                    egui::Frame::new().fill(pal::CARD()).corner_radius(10.0).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                    egui::Frame::new().fill(pal::CARD()).stroke(stroke).corner_radius(10.0).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.set_width(width - 28.0);
+                            ui.set_width((width - 28.0).max(70.0));
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(RichText::new(*label).size(11.5).color(pal::MUTED()));
                             ui.add(egui::Label::new(RichText::new(value).strong().size(15.0).color(pal::TEXT())).truncate());

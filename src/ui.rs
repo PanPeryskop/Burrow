@@ -55,8 +55,20 @@ pub mod pal {
         }
     }
 
+    pub fn luminance(fill: Color32) -> f32 {
+        let c = egui::Rgba::from(fill);
+        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+    }
+
     pub fn on(fill: Color32) -> Color32 {
-        if STRONG() && egui::Rgba::from(fill).intensity() > 0.18 { Color32::BLACK } else { Color32::WHITE }
+        let l = luminance(fill);
+        if STRONG() {
+            if l > 0.18 { Color32::BLACK } else { Color32::WHITE }
+        } else if l > 0.35 {
+            Color32::from_rgb(0x10, 0x13, 0x1A)
+        } else {
+            Color32::WHITE
+        }
     }
 
     pub fn TOP() -> Color32 { get(0) }
@@ -306,7 +318,7 @@ pub fn primary_button(text: &str) -> egui::Button<'static> {
 pub fn avatar(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     ui.painter().rect_filled(rect, size * 0.25, color);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.42), if egui::Rgba::from(color).intensity() > 0.6 { pal::MUTED() } else { Color32::WHITE });
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.42), pal::on(color));
     resp
 }
 
@@ -348,18 +360,24 @@ fn card_body(ui: &egui::Ui, h: &Host, rect: Rect, over: bool, right: f32) {
         ui.painter().rect_stroke(rect, 8.0, (1.0, pal::LINE()), egui::StrokeKind::Inside);
     }
     let icon = Rect::from_min_size(rect.min + Vec2::new(9.0, 9.0), Vec2::splat(36.0));
-    ui.painter().rect_filled(icon, 8.0, host_color(h));
-    ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, h.initials(), egui::FontId::proportional(14.5), Color32::WHITE);
-    if h.production {
-        let tag = Rect::from_center_size(Pos2::new(icon.center().x, icon.bottom() - 1.0), Vec2::new(32.0, 13.0));
-        ui.painter().rect_filled(tag, 4.0, pal::DANGER());
-        ui.painter().text(tag.center(), egui::Align2::CENTER_CENTER, "PROD", egui::FontId::proportional(8.5), pal::on(pal::DANGER()));
-    }
+    let bg = host_color(h);
+    ui.painter().rect_filled(icon, 8.0, bg);
+    ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, h.initials(), egui::FontId::proportional(14.5), pal::on(bg));
     let x = icon.right() + 10.0;
     let clip = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(right, rect.bottom()));
     let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
     let star = if h.favorite { format!("{}  ", egui_phosphor::regular::STAR) } else { String::new() };
-    p.text(Pos2::new(x, rect.top() + 18.0), egui::Align2::LEFT_CENTER, format!("{star}{}", h.display_name()), egui::FontId::proportional(14.0), pal::TEXT());
+    let name_room = if h.production { (right - x - 42.0).max(20.0) } else { (right - x).max(20.0) };
+    let mut job = egui::text::LayoutJob::simple_singleline(format!("{star}{}", h.display_name()), egui::FontId::proportional(14.0), pal::TEXT());
+    job.wrap = egui::text::TextWrapping::truncate_at_width(name_room);
+    let galley = p.layout_job(job);
+    let name_w = galley.size().x;
+    p.galley(Pos2::new(x, rect.top() + 18.0 - galley.size().y / 2.0), galley, pal::TEXT());
+    if h.production && x + name_w + 6.0 + 34.0 <= right + 2.0 {
+        let tag = Rect::from_min_size(Pos2::new(x + name_w + 6.0, rect.top() + 11.0), Vec2::new(34.0, 14.0));
+        p.rect_filled(tag, 4.0, pal::DANGER());
+        p.text(tag.center(), egui::Align2::CENTER_CENTER, "PROD", egui::FontId::proportional(8.5), pal::on(pal::DANGER()));
+    }
     p.text(Pos2::new(x, rect.top() + 37.0), egui::Align2::LEFT_CENTER, card_details(h), egui::FontId::proportional(11.5), pal::MUTED());
 }
 
@@ -449,8 +467,9 @@ pub fn connect_card(
 ) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-        ui.painter().rect_filled(rect, 9.0, host_color(host));
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, host.initials(), egui::FontId::proportional(16.0), Color32::WHITE);
+        let bg = host_color(host);
+        ui.painter().rect_filled(rect, 9.0, bg);
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, host.initials(), egui::FontId::proportional(16.0), pal::on(bg));
         ui.vertical(|ui| {
             ui.label(RichText::new(host.display_name()).strong().color(pal::TEXT()));
             ui.label(RichText::new(format!("SSH {}", host.target())).size(12.0).color(pal::MUTED()));
@@ -478,9 +497,10 @@ pub fn connect_card(
     };
     ui.painter().line_segment([a, a + (b - a) * frac], Stroke::new(3.0_f32, color));
     ui.painter().circle_filled(a, 11.0, pal::ACCENT());
-    ui.painter().text(a, egui::Align2::CENTER_CENTER, "\u{E2DE}", egui::FontId::proportional(11.0), Color32::WHITE);
-    ui.painter().circle_filled(b, 11.0, if frac >= 1.0 && error.is_none() { pal::ACCENT() } else { pal::CARD_HOVER() });
-    ui.painter().text(b, egui::Align2::CENTER_CENTER, ">_", egui::FontId::monospace(9.0), Color32::WHITE);
+    ui.painter().text(a, egui::Align2::CENTER_CENTER, "\u{E2DE}", egui::FontId::proportional(11.0), pal::on(pal::ACCENT()));
+    let b_fill = if frac >= 1.0 && error.is_none() { pal::ACCENT() } else { pal::CARD_HOVER() };
+    ui.painter().circle_filled(b, 11.0, b_fill);
+    ui.painter().text(b, egui::Align2::CENTER_CENTER, ">_", egui::FontId::monospace(9.0), if frac >= 1.0 && error.is_none() { pal::on(b_fill) } else { pal::TEXT() });
     ui.add_space(10.0);
     if let Some(e) = error {
         egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.15)).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
@@ -644,9 +664,7 @@ pub fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusiv
 pub fn slider_row(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, text: impl Fn(f32) -> String) -> egui::Response {
     ui.horizontal(|ui| {
         let r = slider(ui, value, range, step);
-        egui::Frame::new().fill(pal::INSET()).stroke((1.0, pal::LINE())).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
-            ui.label(RichText::new(text(*value)).monospace().size(12.5).color(pal::TEXT()));
-        });
+        ui.add_sized([54.0, 22.0], egui::Label::new(RichText::new(text(*value)).monospace().size(12.5).color(pal::MUTED())));
         r
     })
     .inner

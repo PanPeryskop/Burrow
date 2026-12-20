@@ -64,8 +64,8 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                 });
                 ui.add_space(10.0);
                 ui.label(RichText::new("Accent color").size(12.5).color(pal::MUTED()));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                     for (name, c) in kit::ACCENTS {
                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
                         let resp = resp.choice(egui::accesskit::Role::RadioButton, name, s.accent == c);
@@ -81,9 +81,10 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                             changed = true;
                         }
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Custom").size(12.0).color(pal::MUTED()));
                     let mut custom = s.accent;
-                    if ui.color_edit_button_srgb(&mut custom).on_hover_text("Pick any color").changed() {
+                    if ui.color_edit_button_srgb(&mut custom).on_hover_text("Pick any accent color").changed() {
                         s.accent = custom;
                         changed = true;
                     }

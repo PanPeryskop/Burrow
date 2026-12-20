@@ -67,12 +67,36 @@ pub(super) fn snippets_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     kit::avatar(ui, "\u{E860}", pal::ACCENT(), 32.0);
                     ui.vertical(|ui| {
-                        ui.set_max_width((ui.available_width() - 390.0).max(140.0));
+                        ui.set_max_width((ui.available_width() - 420.0).max(140.0));
                         ui.label(RichText::new(&s.name).strong().color(pal::TEXT()));
-                        ui.add(egui::Label::new(RichText::new(s.command.lines().next().unwrap_or("")).monospace().size(12.0).color(pal::MUTED())).truncate());
+                        let line = s.command.lines().next().unwrap_or("");
+                        let mut job = egui::text::LayoutJob::default();
+                        let font = egui::FontId::monospace(12.0);
+                        let mut rest = line;
+                        while let Some(start) = rest.find("{{") {
+                            if start > 0 {
+                                job.append(&rest[..start], 0.0, egui::TextFormat::simple(font.clone(), pal::MUTED()));
+                            }
+                            if let Some(end) = rest[start + 2..].find("}}") {
+                                let token = &rest[start..start + 2 + end + 2];
+                                job.append(token, 0.0, egui::TextFormat::simple(font.clone(), pal::ACCENT()));
+                                rest = &rest[start + 2 + end + 2..];
+                            } else {
+                                job.append(&rest[start..], 0.0, egui::TextFormat::simple(font.clone(), pal::MUTED()));
+                                rest = "";
+                                break;
+                            }
+                        }
+                        if !rest.is_empty() {
+                            job.append(rest, 0.0, egui::TextFormat::simple(font, pal::MUTED()));
+                        }
+                        ui.add(egui::Label::new(job).truncate());
                         crate::timed::badge(app, ui, &s);
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new(egui_phosphor::regular::TRASH).color(pal::DANGER()))).on_hover_text("Delete snippet").clicked() {
+                            app.confirm = Some(crate::confirm::Ask::new(format!("Delete the snippet \"{}\"?", s.name), "", "Delete", crate::confirm::Act::DeleteSnippet(s.id.clone())).code(s.command.clone()));
+                        }
                         if ui.button("\u{E3B4}").on_hover_text("Edit").clicked() {
                             app.pages.snip_edit = Some((s.clone(), false));
                         }

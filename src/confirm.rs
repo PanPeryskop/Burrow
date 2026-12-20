@@ -10,6 +10,9 @@ pub enum Act {
     DeleteTunnel(String),
     DeleteSnippet(String),
     DeleteScenario(String),
+    DeleteWorkspace(String, String),
+    ForgetScans(String),
+    DiscardPlanned(Vec<String>),
     SaveSnippet(Box<crate::model::Snippet>),
     OpenLink(crate::links::Link),
     ForgetKnown { host: String, port: u16, retry: Option<u64> },
@@ -189,6 +192,24 @@ fn run(app: &mut App, ctx: &egui::Context, act: Act) {
             app.save();
         }
         Act::DeleteScenario(id) => crate::scenarios::forget(app, &id),
+        Act::DeleteWorkspace(id, name) => {
+            app.vault.settings.workspaces.retain(|w| w.id != id);
+            app.dirty = true;
+            app.toast(format!("Deleted \"{name}\""), true);
+        }
+        Act::ForgetScans(host_id) => {
+            crate::inventory::forget(&host_id);
+            app.pages.inventory.history = None;
+            app.pages.inventory.compare = None;
+            app.toast("Saved scans deleted", true);
+        }
+        Act::DiscardPlanned(ids) => {
+            for id in ids {
+                crate::planned::forget(&id);
+            }
+            app.pages.planned.loaded = None;
+            app.toast("Discarded planned changes", true);
+        }
         Act::SaveSnippet(s) => crate::pages::save_snippet(app, *s),
         Act::OpenLink(link) => crate::links::open(app, &link),
         Act::ForgetKnown { host, port, retry } => {
