@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: PanPeryskop.Burrow
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: PanPeryskop
+PublisherUrl: https://github.com/PanPeryskop
+PublisherSupportUrl: https://github.com/PanPeryskop/Burrow/issues
+PackageName: Burrow
+PackageUrl: https://github.com/PanPeryskop/Burrow
+License: MIT
+LicenseUrl: https://github.com/PanPeryskop/Burrow/blob/v1.0.0/LICENSE
+ShortDescription: SSH terminal, SFTP and tunnels with a built-in MCP server for AI agents
+Moniker: burrow
+Tags:
+- ai
+- mcp
+- sftp
+- ssh
+- terminal
+- tunnel
+ReleaseNotesUrl: https://github.com/PanPeryskop/Burrow/releases/tag/v1.0.0
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0
