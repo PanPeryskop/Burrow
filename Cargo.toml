@@ -8,8 +8,8 @@ license = "MIT"
 repository = "https://github.com/PanPeryskop/burrow"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "accesskit", "x11", "wayland"] }
-egui = "0.31"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit", "x11", "wayland"] }
+egui = "0.38"
 russh = "0.66"
 russh-sftp = "4"
 tokio = { version = "1", features = ["full"] }
@@ -21,14 +21,14 @@ anyhow = "1"
 dirs = "5"
 uuid = { version = "1", features = ["v4"] }
 rfd = "0.15"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 chacha20poly1305 = "0.10"
 argon2 = "0.5"
 rand = "0.8"
 base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = "1.1"
 raw-window-handle = "0.6"
-egui-phosphor = "0.9"
+egui-phosphor = "0.15"
 tar = "0.4"
 ureq = { version = "2", features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -44,6 +44,7 @@ parking_lot = "0.12"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 spake2 = "0.4"
 regex-lite = "0.1.9"
+age = "0.13"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 drag = "2"
@@ -58,7 +59,9 @@ apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1.0", features = ["rt-async-io-crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_System_WinRT"] }
+windows-future = "0.3"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "=0.1.17"
