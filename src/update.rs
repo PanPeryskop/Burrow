@@ -429,6 +429,20 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_release_versions_sort_without_panicking() {
+        let list = serde_json::json!([
+            {"tag_name": "v1.0.0", "body": "a"},
+            {"tag_name": "v1.0.0", "body": "b"},
+            {"tag_name": "v1.0.0", "body": "c"},
+            {"tag_name": "v1.0.1", "body": "d"},
+            {"tag_name": "v1.0.0", "body": "e"}
+        ]);
+        let r = super::pick_releases(&list, "0.9.0", "1.0.1");
+        assert_eq!(r[0].version, "1.0.1");
+        assert_eq!(r.len(), 5);
+    }
+
+    #[test]
     fn checksum_parse() {
         let h = "a".repeat(64);
         assert_eq!(super::parse_checksum(&format!("{h}  burrow_0.3.0_x64-setup.exe\n")), Some(h.clone()));

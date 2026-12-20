@@ -166,12 +166,41 @@ fn the_whole_menu_is_visible_and_every_page_opens() {
 #[test]
 fn the_top_bar_keeps_its_buttons() {
     for size in SIZES {
-        let s = Screen::new(size, &vault(), App::new);
-        for i in ["+", egui_phosphor::regular::BELL] {
+        let mut s = Screen::new(size, &vault(), App::new);
+        for i in [egui_phosphor::regular::PLUS, egui_phosphor::regular::BELL] {
             assert!(s.seen.iter().any(|x| x.text.contains(i) && x.whole && x.rect.bottom() < 46.0), "{i:?} is missing at {size:?}");
         }
         s.need("server-0");
+        let plus = s.seen.iter().find(|x| x.text.contains(egui_phosphor::regular::PLUS) && x.whole && x.rect.bottom() < 46.0).unwrap().rect.center();
+        s.click(plus);
+        assert!(s.app.palette.is_some());
     }
+}
+
+#[test]
+fn zoomed_ui_fits_all_pages_and_keeps_contrast() {
+    let mut v = vault();
+    v.settings.ui_scale = 1.4;
+    let size = (820.0, 520.0);
+    let mut s = Screen::new(size, &v, App::new);
+    let wide = 80.0;
+    let rects: Vec<Rect> = crate::pages::MENU.iter().map(|g| menu_item(&s, g.1, wide)).collect();
+    for ((_, _, pages), at) in crate::pages::MENU.iter().zip(rects) {
+        s.click(at.center());
+        for (page, title) in pages.iter() {
+            let tab = s.seen.iter().find(|x| x.text == *title && x.whole && x.rect.left() > wide && x.rect.top() < 110.0).map(|x| x.rect.center());
+            s.click(tab.unwrap_or_else(|| panic!("no \"{title}\" title at zoomed {size:?}")));
+            assert!(s.app.page == *page);
+            let cut: Vec<&str> = s.seen.iter().filter(|x| x.rect.right() > size.0 + 2.0 || x.rect.left() < -2.0).map(|x| x.text.as_str()).collect();
+            assert!(cut.is_empty(), "zoomed text runs off screen on \"{title}\": {cut:?}");
+        }
+    }
+    let mint = egui::Color32::from_rgb(0x3D, 0xD6, 0x8C);
+    let amber = egui::Color32::from_rgb(0xF5, 0xB9, 0x42);
+    let blue = egui::Color32::from_rgb(0x1E, 0x90, 0xFF);
+    assert_ne!(crate::ui::pal::on(mint), egui::Color32::WHITE);
+    assert_ne!(crate::ui::pal::on(amber), egui::Color32::WHITE);
+    assert_eq!(crate::ui::pal::on(blue), egui::Color32::WHITE);
 }
 
 #[test]

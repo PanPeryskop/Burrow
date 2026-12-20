@@ -1745,6 +1745,13 @@ mod tests {
     }
 
     #[test]
+    fn bom_prefixed_vault_json_parses() {
+        let raw = format!("\u{FEFF}{}", serde_json::to_string(&Vault::starter()).unwrap());
+        let parsed: Vault = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).unwrap();
+        assert_eq!(parsed.snippets.len(), Vault::starter().snippets.len());
+    }
+
+    #[test]
     fn data_dir_guard_covers_parents_and_children() {
         let dir = data_dir();
         assert!(touches_data_dir(&dir));

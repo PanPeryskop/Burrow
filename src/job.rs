@@ -198,8 +198,7 @@ mod tests {
         while job.running() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        tx.send(()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(tx.send(()).is_err());
         assert_eq!(job.result(), Some(Ok(2)));
         job.start(rt.handle(), &ctx, std::future::pending());
         job.cancel();

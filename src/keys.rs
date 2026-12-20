@@ -127,7 +127,10 @@ fn problem(s: &Settings, a: Action, text: &str) -> Option<String> {
     if letter && !m.shift && !m.alt && m.ctrl | (m.command && !cfg!(target_os = "macos")) {
         return Some("The shell on the server uses this key. Add Shift or Alt.".into());
     }
-    if matches!(key, Key::C | Key::V | Key::X) && m.command && !m.shift && !m.alt {
+    if matches!(key, Key::C | Key::V) && m.command && !m.alt {
+        return Some("This is used for copy and paste".into());
+    }
+    if key == Key::X && m.command && !m.shift && !m.alt {
         return Some("This is used for copy and paste".into());
     }
     if matches!(key, Key::A | Key::Z | Key::S) && m.command && !m.shift && !m.alt {

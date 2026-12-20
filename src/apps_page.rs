@@ -598,8 +598,7 @@ fn refresh(app: &mut App) {
                 let r = ssh::exec(&handle, history::STATS_CMD, Duration::from_secs(15), None).await?;
                 let (s, uptime) = history::parse(&r.stdout).ok_or_else(|| anyhow::anyhow!("not a Linux server (no /proc)"))?;
                 let hid = h.id.clone();
-                let s_copy = s.clone();
-                let _ = tokio::task::spawn_blocking(move || history::record(&hid, &s_copy)).await;
+                let _ = tokio::task::spawn_blocking(move || history::record(&hid, &s)).await;
                 Ok(Stat::Ok { load: s.load, cpus: s.cpus, mem: s.mem, disk: s.disk, uptime })
             }
             .await;

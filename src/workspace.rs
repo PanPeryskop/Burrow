@@ -345,18 +345,25 @@ mod tests {
             });
             assert_eq!(s.app.tabs.len(), 1);
             s.need("Open last time: web, web (files)");
-            remember(&mut s.app);
+            let flush = |app: &mut App| {
+                remember(app);
+                while app.spaces.saving.running() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                remember(app);
+            };
+            flush(&mut s.app);
             assert_eq!(load().len(), 3);
             let go = s.need("Reopen");
             s.click(go);
             assert_eq!(s.app.tabs.len(), 3);
             assert!(s.app.spaces.offer.is_empty());
-            remember(&mut s.app);
+            flush(&mut s.app);
             assert_eq!(load(), [tab(Kind::Terminal, "h"), SavedTab { local_folder: load()[1].local_folder.clone(), ..tab(Kind::Files, "h") }]);
             while s.app.tabs.len() > 1 {
                 s.app.close_tab(1);
             }
-            remember(&mut s.app);
+            flush(&mut s.app);
             assert!(load().is_empty());
         }
     }
