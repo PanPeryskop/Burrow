@@ -22,7 +22,11 @@ for shell in zsh fish; do
     shells="$shells burrow-$shell"
   fi
 done
-[ ! -d /home/burrow-zsh ] || install -m 644 -o burrow-zsh -g burrow-zsh /dev/null /home/burrow-zsh/.zshrc
+if [ -d /home/burrow-zsh ]; then
+  install -m 644 -o burrow-zsh -g burrow-zsh /dev/null /home/burrow-zsh/.zshrc
+  printf 'skip_global_compinit=1\n' > /home/burrow-zsh/.zshenv
+  chown burrow-zsh:burrow-zsh /home/burrow-zsh/.zshenv
+fi
 
 rm -f "$home"/host "$home"/host.pub "$dir"/id "$dir"/id.pub
 ssh-keygen -q -t ed25519 -N "" -f "$home/host"
