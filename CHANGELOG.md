@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.1
+
+### Fixes
+- Move file pickers, periodic saves, Windows Hello checks and disk reads off the UI thread so the window never freezes.
+- Abort stale background tasks and connecting SSH sessions when a tab or tool window closes, and fix sorting when releases share a version.
+- Fix macOS Cmd+C/Cmd+X in the terminal, modal shortcut leaks, focus traps and custom shortcut conflicts.
+- Fix DPI window sizing, scroll area clipping, narrow window collisions and scrolled editors across all pages.
+- Redesign the new-connection `+` button on the tab bar, improve text contrast on bright accents and avatars in every theme, and ask before discarding planned changes, scans or workspaces.
+
 ## 1.1.0
 
 Anything that could get in your way is off until you turn it on in Settings.
