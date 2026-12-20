@@ -1575,12 +1575,16 @@ pub fn show(
                 egui::Event::Copy => {
                     if let Some(t) = &selected_text {
                         out.copied = Some(t.clone());
-                    } else {
+                    } else if !cfg!(target_os = "macos") {
                         buf.push(3);
                         view.typed.clear();
                     }
                 }
-                egui::Event::Cut => buf.push(0x18),
+                egui::Event::Cut => {
+                    if !cfg!(target_os = "macos") {
+                        buf.push(0x18);
+                    }
+                }
                 egui::Event::Paste(s) => {
                     let mut s = clean_paste(&s);
                     let reasons = if guard { crate::danger::check(&s.replace('\r', "\n")) } else { vec![] };

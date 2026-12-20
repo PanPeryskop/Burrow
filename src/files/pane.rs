@@ -95,13 +95,19 @@ impl FilesTab {
             }
             ui.add_space(4.0);
             if let Some(mut s) = self.panes[i].editing_path.take() {
-                let r = ui.add(kit::field(&mut s).desired_width(ui.available_width() - 10.0));
+                let focus_id = ui.scope_id().with(("edit-path-focus", i));
+                let need_focus = !ui.ctx().data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
+                let r = ui.add(kit::field(&mut s).desired_width((ui.available_width() - 10.0).max(80.0)));
+                if need_focus {
+                    r.request_focus();
+                    ui.ctx().data_mut(|d| d.insert_temp(focus_id, true));
+                }
                 if r.lost_focus() {
+                    ui.ctx().data_mut(|d| d.remove::<bool>(focus_id));
                     if ui.input(|i| i.key_pressed(Key::Enter)) {
                         self.acts.push(Act::Navigate(i, s.trim().to_string()));
                     }
                 } else {
-                    r.request_focus();
                     self.panes[i].editing_path = Some(s);
                 }
             } else {

@@ -39,12 +39,12 @@ impl Default for BundleState {
 }
 
 pub enum Import {
-    Password { path: std::path::PathBuf, pw: String, error: Option<String> },
+    Password { path: std::path::PathBuf, pw: String, error: Option<String>, focused: bool },
     Preview { path: std::path::PathBuf, contents: Box<Contents>, parts: HashSet<Part>, replace: bool, confirm: bool },
 }
 
 pub fn start_import(app: &mut App, path: std::path::PathBuf) {
-    app.pages.bundle.import = Some(Import::Password { path, pw: String::new(), error: None });
+    app.pages.bundle.import = Some(Import::Password { path, pw: String::new(), error: None, focused: false });
 }
 
 pub fn pick_import(app: &mut App) {
@@ -202,7 +202,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
     let Some(step) = app.pages.bundle.import.take() else { return };
     let mut keep = true;
     let next = match step {
-        Import::Password { path, mut pw, mut error } => {
+        Import::Password { path, mut pw, mut error, mut focused } => {
             let mut open = false;
             let busy = app.pages.bundle.opening.running();
             crate::changes_page::modal(ctx, "bundle-password", |ui| {
@@ -216,8 +216,9 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(10.0);
                 ui.label("Password");
                 let r = ui.add_enabled(!busy, kit::field(&mut pw).password(true).desired_width(f32::INFINITY));
-                if !busy {
+                if !busy && !focused {
                     r.request_focus();
+                    focused = true;
                 }
                 if let Some(e) = &error {
                     ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
@@ -251,9 +252,9 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                 }
                 Some(Err(e)) => {
                     app.pages.bundle.opening.reset();
-                    Import::Password { path, pw, error: Some(e) }
+                    Import::Password { path, pw, error: Some(e), focused: false }
                 }
-                None => Import::Password { path, pw, error },
+                None => Import::Password { path, pw, error, focused },
             }
         }
         Import::Preview { path, contents, mut parts, mut replace, mut confirm } => {

@@ -79,6 +79,9 @@ fn write(m: Modifiers, key: Key) -> String {
     let mut out = String::new();
     if m.command {
         out.push_str("Mod+");
+        if cfg!(target_os = "macos") && m.ctrl {
+            out.push_str("Ctrl+");
+        }
     } else if m.ctrl {
         out.push_str("Ctrl+");
     }
@@ -124,8 +127,14 @@ fn problem(s: &Settings, a: Action, text: &str) -> Option<String> {
     if letter && !m.shift && !m.alt && m.ctrl | (m.command && !cfg!(target_os = "macos")) {
         return Some("The shell on the server uses this key. Add Shift or Alt.".into());
     }
-    if matches!(key, Key::C | Key::V | Key::X) && m.command {
+    if matches!(key, Key::C | Key::V | Key::X) && m.command && !m.shift && !m.alt {
         return Some("This is used for copy and paste".into());
+    }
+    if matches!(key, Key::A | Key::Z | Key::S) && m.command && !m.shift && !m.alt {
+        return Some("Text fields and the editor use this key".into());
+    }
+    if key == Key::F && m.command && m.shift && !m.alt {
+        return Some("Terminal search uses this key".into());
     }
     Action::ALL.into_iter().find(|o| *o != a && parse(&combo(s, *o)) == Some((m, key))).map(|o| format!("Already used: {}", o.label()))
 }
@@ -140,24 +149,28 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
     let mut changed = false;
     let (s, ed) = (&mut app.vault.settings, &mut app.pages.keys);
     if let Some(a) = ed.waiting {
-        let got = ui.input_mut(|i| {
-            let hit = i.events.iter().find_map(|e| match e {
-                Event::Key { key, pressed: true, modifiers, .. } => Some((*modifiers, *key)),
-                _ => None,
-            });
-            i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_)));
-            hit
-        });
-        if let Some((m, key)) = got {
+        if ui.input(|i| i.pointer.any_pressed()) {
             ed.waiting = None;
-            ed.error = None;
-            if key != Key::Escape || m.any() {
-                let text = write(m, key);
-                match problem(s, a, &text) {
-                    Some(e) => ed.error = Some((a, e)),
-                    None => {
-                        s.shortcuts.insert(a.id().into(), text);
-                        changed = true;
+        } else {
+            let got = ui.input_mut(|i| {
+                let hit = i.events.iter().find_map(|e| match e {
+                    Event::Key { key, pressed: true, modifiers, .. } => Some((*modifiers, *key)),
+                    _ => None,
+                });
+                i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_)));
+                hit
+            });
+            if let Some((m, key)) = got {
+                ed.waiting = None;
+                ed.error = None;
+                if key != Key::Escape || m.any() {
+                    let text = write(m, key);
+                    match problem(s, a, &text) {
+                        Some(e) => ed.error = Some((a, e)),
+                        None => {
+                            s.shortcuts.insert(a.id().into(), text);
+                            changed = true;
+                        }
                     }
                 }
             }

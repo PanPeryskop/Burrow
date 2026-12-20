@@ -16,7 +16,7 @@ pub struct AppsState {
     jobs: HashMap<String, Arc<Job>>,
     removing: HashMap<String, (String, Arc<Job>)>,
     open_log: Option<String>,
-    confirm_remove: Option<(String, bool)>,
+    pub confirm_remove: Option<(String, bool)>,
     plan: Option<Result<serde_json::Value, String>>,
     pick_folder: crate::job::Job<Option<std::path::PathBuf>>,
 }

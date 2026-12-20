@@ -713,6 +713,9 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use crate::keys::{self, Action};
+        if self.active != 0 || self.page != Page::Settings || self.pages.settings_tab != 1 {
+            self.pages.keys.waiting = None;
+        }
         if self.pages.keys.waiting.is_some() {
             return;
         }

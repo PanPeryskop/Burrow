@@ -25,17 +25,18 @@ impl FilesTab {
             Dialog::Unsaved => "Unsaved changes",
         };
         let mut discard = false;
-        egui::Window::new(title)
-            .id(egui::Id::unique(("files-dialog", self.id)))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_min_width(340.0);
+        let focus_id = egui::Id::unique(("files-dialog-focus", self.id));
+        let need_focus = !ctx.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
+        crate::changes_page::modal(ctx, "files-dialog", |ui| {
+                kit::heading(ui, title);
+                ui.add_space(4.0);
                 match &mut d {
                     Dialog::NewFolder(_, name) | Dialog::NewFile(_, name) | Dialog::GoTo(_, name) => {
                         let r = ui.add(kit::field(name).desired_width(f32::INFINITY));
-                        r.request_focus();
+                        if need_focus {
+                            r.request_focus();
+                            ctx.data_mut(|d| d.insert_temp(focus_id, true));
+                        }
                         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             ok = true;
                         }
@@ -125,31 +126,32 @@ impl FilesTab {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    let label = match &d {
+                        Dialog::Delete(..) => "Delete",
+                        Dialog::GoTo(..) => "Go",
+                        Dialog::Replace(..) => "Replace",
+                        Dialog::Unsaved => "Save",
+                        _ => "OK",
+                    };
+                    let danger = matches!(d, Dialog::Delete(..) | Dialog::Replace(..));
+                    let b = if danger { kit::danger_button(label) } else { kit::primary_button(label) };
+                    if ui.add(b).clicked() {
+                        ok = true;
+                    }
+                    if matches!(d, Dialog::Unsaved) && ui.button("Don't save").clicked() {
+                        discard = true;
+                    }
                     if ui.button("Cancel").clicked() {
                         keep = false;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = match &d {
-                            Dialog::Delete(..) => "Delete",
-                            Dialog::GoTo(..) => "Go",
-                            Dialog::Replace(..) => "Replace",
-                            Dialog::Unsaved => "Save",
-                            _ => "OK",
-                        };
-                        let danger = matches!(d, Dialog::Delete(..) | Dialog::Replace(..));
-                        let b = if danger { kit::danger_button(label) } else { kit::primary_button(label) };
-                        if ui.add(b).clicked() {
-                            ok = true;
-                        }
-                        if matches!(d, Dialog::Unsaved) && ui.button("Don't save").clicked() {
-                            discard = true;
-                        }
-                    });
                 });
                 if ui.input(|i| i.key_pressed(Key::Escape)) {
                     keep = false;
                 }
             });
+        if discard || ok || !keep {
+            ctx.data_mut(|d| d.remove::<bool>(focus_id));
+        }
         if discard {
             self.editor = None;
         } else if ok {

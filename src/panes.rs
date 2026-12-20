@@ -509,7 +509,23 @@ impl App {
     }
 
     fn pane_grid(&mut self, ui: &mut egui::Ui, idx: usize, rect: Rect, count: usize) {
-        let frozen = crate::ask::open() || crate::changes_page::modal_open(ui.ctx()) || self.held.is_some() || self.paste_confirm.is_some() || self.confirm.is_some();
+        let floating = self.palette.is_some()
+            || self.snippet_ask.is_some()
+            || self.disk.is_some()
+            || self.cron.is_some()
+            || self.dbview.is_some()
+            || self.pages.database.is_some()
+            || self.pages.docker.is_some()
+            || self.pages.access.is_some()
+            || self.pages.recordings.is_some()
+            || self.pages.history.is_some()
+            || self.pages.bundle.import.is_some()
+            || self.pages.backups.restore.is_some()
+            || self.pages.backups.lock_window.is_some()
+            || self.pages.backups.delete.is_some()
+            || self.pages.apps.confirm_remove.is_some()
+            || self.notes.state.lock().open;
+        let frozen = floating || crate::ask::open() || crate::changes_page::modal_open(ui.ctx()) || self.held.is_some() || self.paste_confirm.is_some() || self.confirm.is_some();
         if count > 1 {
             ui.painter().rect_filled(rect, 0.0, pal::LINE());
         }

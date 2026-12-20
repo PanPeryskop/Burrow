@@ -414,6 +414,11 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
     }
 }
 
+pub fn mark_modal(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("modal-shown"), pass));
+}
+
 pub fn modal_open(ctx: &egui::Context) -> bool {
     let shown: Option<u64> = ctx.data(|d| d.get_temp(egui::Id::unique("modal-shown")));
     shown.is_some_and(|at| ctx.cumulative_pass_nr() <= at + 1)

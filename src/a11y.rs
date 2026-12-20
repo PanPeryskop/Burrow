@@ -119,8 +119,11 @@ fn name_fields(nodes: &mut [(NodeId, Node)]) {
         let Some(at) = n.bounds() else { continue };
         let middle = (at.y0 + at.y1) / 2.0;
         let beside = labels.iter().filter(|(_, l)| l.x1 <= at.x0 + 4.0 && l.y0 <= middle && l.y1 >= middle).max_by(|a, b| a.1.x1.total_cmp(&b.1.x1));
+        let right = matches!(n.role(), Role::CheckBox | Role::Switch)
+            .then(|| labels.iter().filter(|(_, l)| l.x0 >= at.x1 - 4.0 && l.x0 - at.x1 < 48.0 && l.y0 <= middle && l.y1 >= middle).min_by(|a, b| a.1.x0.total_cmp(&b.1.x0)))
+            .flatten();
         let above = labels.iter().filter(|(_, l)| l.y1 <= at.y0 + 4.0 && at.y0 - l.y1 < 40.0 && l.x0 <= at.x0 + 24.0 && l.x1 >= at.x0).max_by(|a, b| a.1.y1.total_cmp(&b.1.y1));
-        if let Some((id, _)) = beside.or(above) {
+        if let Some((id, _)) = beside.or(right).or(above) {
             n.set_labelled_by(vec![*id]);
         }
     }

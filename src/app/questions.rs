@@ -76,52 +76,59 @@ use super::*;impl App {
         let Some(mut ask) = self.snippet_ask.take() else { return };
         let mut done = None;
         let mut keep = true;
-        egui::Window::new(format!("{}  {}", egui_phosphor::regular::CODE, ask.snippet.name))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, -60.0])
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                ui.label(RichText::new("Fill in the values for this snippet.").color(pal::MUTED()));
-                ui.add_space(6.0);
-                let mut first = true;
-                egui::Grid::new("snippet-values").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                    for (name, value) in ask.values.iter_mut() {
-                        ui.label(name.as_str());
-                        let r = ui.add(kit::field(value).desired_width(280.0));
-                        if first && !ui.ctx().memory(|m| m.focused().is_some()) {
-                            r.request_focus();
-                        }
-                        first = false;
-                        ui.end_row();
+        let focus_id = egui::Id::unique("snippet-ask-focus");
+        let need_focus = !ctx.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
+        crate::changes_page::modal(ctx, "snippet-ask", |ui| {
+            kit::heading(ui, &format!("{}  {}", egui_phosphor::regular::CODE, ask.snippet.name));
+            ui.label(RichText::new("Fill in the values for this snippet.").color(pal::MUTED()));
+            ui.add_space(6.0);
+            let mut first = true;
+            let mut submitted = false;
+            egui::Grid::new("snippet-values").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                let field_w = (ui.available_width() - 120.0).clamp(140.0, 280.0);
+                for (name, value) in ask.values.iter_mut() {
+                    ui.label(name.as_str());
+                    let r = ui.add(kit::field(value).desired_width(field_w));
+                    if first && need_focus {
+                        r.request_focus();
+                        ctx.data_mut(|d| d.insert_temp(focus_id, true));
                     }
-                });
-                let preview = model::fill_snippet(&ask.snippet.command, &ask.values);
-                ui.add_space(6.0);
-                ui.label(RichText::new(preview.lines().take(6).collect::<Vec<_>>().join("\n")).monospace().size(12.0).color(pal::MUTED()));
-                ui.add_space(8.0);
-                let enter = crate::a11y::enter(ui);
-                ui.horizontal(|ui| {
-                    let label = match ask.then {
-                        SnipThen::Paste => "Paste",
-                        SnipThen::Run => "Run",
-                        SnipThen::Hosts => "Run on servers",
-                    };
-                    if ui.add(kit::primary_button(label)).clicked() || enter {
-                        done = Some(preview.clone());
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submitted = true;
                     }
-                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        keep = false;
-                    }
-                });
+                    first = false;
+                    ui.end_row();
+                }
             });
+            let preview = model::fill_snippet(&ask.snippet.command, &ask.values);
+            ui.add_space(6.0);
+            ui.label(RichText::new(preview.lines().take(6).collect::<Vec<_>>().join("\n")).monospace().size(12.0).color(pal::MUTED()));
+            ui.add_space(8.0);
+            let enter = submitted || crate::a11y::enter(ui);
+            ui.horizontal(|ui| {
+                let label = match ask.then {
+                    SnipThen::Paste => "Paste",
+                    SnipThen::Run => "Run",
+                    SnipThen::Hosts => "Run on servers",
+                };
+                if ui.add(kit::primary_button(label)).clicked() || enter {
+                    done = Some(preview.clone());
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    keep = false;
+                }
+            });
+        });
         if let Some(cmd) = done {
+            ctx.data_mut(|d| d.remove::<bool>(focus_id));
             let (sn, then) = (ask.snippet.clone(), ask.then);
             self.finish_snippet(&sn, &cmd, then);
             return;
         }
         if keep {
             self.snippet_ask = Some(ask);
+        } else {
+            ctx.data_mut(|d| d.remove::<bool>(focus_id));
         }
     }
 
