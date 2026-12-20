@@ -95,13 +95,13 @@ pub(super) fn mcp_clients_ui(app: &mut App, ui: &mut egui::Ui, exe: &str) {
 pub(super) fn copy_box(ui: &mut egui::Ui, app_toast: &mut Vec<String>, text: &str) {
     egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0).color(pal::TEXT())).wrap());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(text.to_string());
-                    app_toast.push("Copied".into());
-                }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            if ui.button("Copy").clicked() {
+                ui.ctx().copy_text(text.to_string());
+                app_toast.push("Copied".into());
+            }
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0).color(pal::TEXT())).wrap());
             });
         });
     });
@@ -120,7 +120,10 @@ pub(super) fn agent_servers(app: &mut App, ui: &mut egui::Ui) {
         Some(model::ConfirmLevel::Changes) => "Ask before any change",
     };
     let mut dirty = false;
-    egui::Grid::new("agent-hosts").num_columns(if more { 3 } else { 2 }).spacing([16.0, 6.0]).show(ui, |ui| {
+    let avail = ui.available_width();
+    let level_w = if more { (avail * 0.30).clamp(120.0, 210.0) } else { (avail * 0.35).clamp(120.0, 150.0) };
+    let ask_w = (avail * 0.28).clamp(120.0, 190.0);
+    egui::Grid::new("agent-hosts").num_columns(if more { 3 } else { 2 }).spacing([12.0, 6.0]).show(ui, |ui| {
         let levels = ["Blocked", "Read only", "Full access"];
         for h in app.vault.hosts.iter_mut() {
             ui.horizontal(|ui| {
@@ -133,7 +136,7 @@ pub(super) fn agent_servers(app: &mut App, ui: &mut egui::Ui) {
             let timed = more && h.agent_access && h.agent_read_only && left > 0;
             let current = if !h.agent_access { 0 } else if h.agent_read_only { 1 } else { 2 };
             let text = if timed { format!("Full access, {} left", crate::done::lasted(Duration::from_secs(left as u64))) } else { levels[current].to_string() };
-            egui::ComboBox::from_id_salt(("agent-level", &h.id)).width(if more { 210.0 } else { 150.0 }).selected_text(text).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(("agent-level", &h.id)).width(level_w).selected_text(text).show_ui(ui, |ui| {
                 for (i, label) in levels.iter().enumerate() {
                     if ui.selectable_label(!timed && current == i, *label).clicked() {
                         h.agent_access = i > 0;
@@ -152,7 +155,7 @@ pub(super) fn agent_servers(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             if more {
-                let choice = egui::ComboBox::from_id_salt(("agent-ask", &h.id)).width(190.0).selected_text(ask(h.agent_confirm)).show_ui(ui, |ui| {
+                let choice = egui::ComboBox::from_id_salt(("agent-ask", &h.id)).width(ask_w).selected_text(ask(h.agent_confirm)).show_ui(ui, |ui| {
                     for l in [None, Some(model::ConfirmLevel::Off), Some(model::ConfirmLevel::Risky), Some(model::ConfirmLevel::Changes)] {
                         dirty |= ui.selectable_value(&mut h.agent_confirm, l, ask(l)).changed();
                     }

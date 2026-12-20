@@ -312,9 +312,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     let mut clicked = None;
     egui::Window::new(format!("{}  {} on {}", icon::DATABASE, v.db.db, v.host.display_name())).id(egui::Id::unique("db-browser")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(screen.center() + Vec2::new(0.0, 12.0)).fixed_size([1080.0_f32.min(room.x), 640.0_f32.min(room.y)]).show(ctx, |ui| {
         ui.set_min_size(ui.available_size());
-        egui::Panel::left("db-tables").resizable(false).exact_size(190.0).frame(egui::Frame::new()).show(ui, |ui| {
+        let side_w = 190.0_f32.min((ui.available_width() * 0.28).max(120.0));
+        egui::Panel::left("db-tables").resizable(false).exact_size(side_w).frame(egui::Frame::new()).show(ui, |ui| {
             ui.set_min_height(ui.available_height());
-            ui.add(kit::field(&mut v.filter).hint_text(format!("{}  Filter tables", icon::MAGNIFYING_GLASS)).desired_width(170.0));
+            ui.add(kit::field(&mut v.filter).hint_text(format!("{}  Filter tables", icon::MAGNIFYING_GLASS)).desired_width((side_w - 16.0).max(90.0)));
             ui.add_space(4.0);
             match v.tables.result() {
                 None => {
@@ -348,7 +349,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         });
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 0, top: 0, bottom: 0 })).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let field = ui.add(egui::TextEdit::singleline(&mut v.sql).font(FontId::monospace(13.0)).hint_text("SELECT ... (reading only)").desired_width(ui.available_width() - 90.0).margin(egui::Margin::symmetric(10, 7)));
+                let field = ui.add(egui::TextEdit::singleline(&mut v.sql).font(FontId::monospace(13.0)).hint_text("SELECT ... (reading only)").desired_width((ui.available_width() - 90.0).max(100.0)).margin(egui::Margin::symmetric(10, 7)));
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 run = ui.add_enabled(!v.sql.trim().is_empty() && !v.rows.running(), kit::primary_button("Run")).clicked() || enter && !v.sql.trim().is_empty();
             });
@@ -357,31 +358,35 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             egui::Panel::bottom("db-foot").show_separator_line(false).frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 0 })).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let Some(Ok(r)) = &result else {
-                        ui.label(RichText::new("Burrow only reads here: it can't change or delete anything in the database.").size(12.0).color(pal::MUTED()));
+                        ui.add(egui::Label::new(RichText::new("Burrow only reads here: it can't change or delete anything in the database.").size(12.0).color(pal::MUTED())).truncate());
                         return;
                     };
-                    if v.table.is_some() {
-                        if ui.add_enabled(v.page > 0, egui::Button::new(icon::CARET_LEFT)).on_hover_text("Previous rows").clicked() {
-                            v.page -= 1;
-                            load = true;
-                        }
-                        if ui.add_enabled(r.rows.len() > PAGE, egui::Button::new(icon::CARET_RIGHT)).on_hover_text("Next rows").clicked() {
-                            v.page += 1;
-                            load = true;
-                        }
-                        let n = r.rows.len().min(PAGE);
-                        ui.label(RichText::new(if n == 0 { "No rows".into() } else { format!("Rows {} to {}", v.page * PAGE + 1, v.page * PAGE + n) }).size(12.5).color(pal::MUTED()));
-                    } else {
-                        let text = if r.rows.len() > MOST || r.cut { format!("First {} rows shown. Add LIMIT to ask for less.", r.rows.len().min(MOST)) } else { format!("{} rows", r.rows.len()) };
-                        ui.label(RichText::new(text).size(12.5).color(pal::MUTED()));
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if v.export.running() {
                             ui.spinner();
                         } else {
                             export = ui.button(format!("{}  Save as CSV", icon::DOWNLOAD_SIMPLE)).on_hover_text(if v.table.is_some() { "The whole table, up to 16 MB" } else { "The result of your question" }).clicked();
                         }
-                        ui.label(RichText::new("click a cell to copy it").size(11.5).color(pal::MUTED()));
+                        if ui.available_width() > 360.0 {
+                            ui.label(RichText::new("click a cell to copy it").size(11.5).color(pal::MUTED()));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if v.table.is_some() {
+                                if ui.add_enabled(v.page > 0, egui::Button::new(icon::CARET_LEFT)).on_hover_text("Previous rows").clicked() {
+                                    v.page -= 1;
+                                    load = true;
+                                }
+                                if ui.add_enabled(r.rows.len() > PAGE, egui::Button::new(icon::CARET_RIGHT)).on_hover_text("Next rows").clicked() {
+                                    v.page += 1;
+                                    load = true;
+                                }
+                                let n = r.rows.len().min(PAGE);
+                                ui.add(egui::Label::new(RichText::new(if n == 0 { "No rows".into() } else { format!("Rows {} to {}", v.page * PAGE + 1, v.page * PAGE + n) }).size(12.5).color(pal::MUTED())).truncate());
+                            } else {
+                                let text = if r.rows.len() > MOST || r.cut { format!("First {} rows shown. Add LIMIT to ask for less.", r.rows.len().min(MOST)) } else { format!("{} rows", r.rows.len()) };
+                                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(pal::MUTED())).truncate());
+                            }
+                        });
                     });
                 });
             });

@@ -15,111 +15,126 @@ pub(super) fn keychain_page(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     head(app, ui, "SSH keys let you log in without a password. Private keys stay in your vault on this computer.", |_, _| {});
-    ui.columns(2, |cols| {
-        kit::card_frame().show(&mut cols[0], |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(140.0);
-            kit::heading(ui, "Create a new key");
-            ui.label(RichText::new("A fresh key pair, kept in your vault.").size(12.0).color(pal::MUTED()));
-            ui.add_space(8.0);
-            egui::Grid::new("key-new").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Name");
-                ui.add(kit::field(&mut app.pages.key_name).hint_text("laptop-2026").desired_width(220.0));
-                ui.end_row();
-                ui.label("Type");
-                let types = ["Ed25519 (recommended)", "RSA 4096", "ECDSA P-256"];
-                egui::ComboBox::from_id_salt("keytype").width(220.0).selected_text(types[app.pages.key_type]).show_ui(ui, |ui| {
-                    for (i, t) in types.iter().enumerate() {
-                        ui.selectable_value(&mut app.pages.key_type, i, *t);
-                    }
-                });
-                ui.end_row();
-            });
-            ui.add_space(8.0);
-            let making = app.pages.key_job.running();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!making, kit::primary_button(&format!("{}  Generate key", egui_phosphor::regular::KEY))).clicked() {
-                    let name = if app.pages.key_name.trim().is_empty() { format!("key-{}", app.vault.keys.len() + 1) } else { app.pages.key_name.trim().to_string() };
-                    let kind = ["ed25519", "rsa", "ecdsa"][app.pages.key_type];
-                    app.pages.key_job.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || ssh::generate_key(&name, kind)).await? });
-                }
-                if making {
-                    ui.spinner();
-                    ui.label(RichText::new("Making the key...").color(pal::MUTED()));
-                }
-            });
-        });
-        kit::card_frame().show(&mut cols[1], |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(140.0);
-            kit::heading(ui, "Import a key");
-            ui.vertical(|ui| ui.label(RichText::new("Use a private key file you already have, e.g. ~/.ssh/id_ed25519.").size(12.0).color(pal::MUTED())));
-            ui.add_space(8.0);
-            egui::Grid::new("key-import").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Passphrase");
-                ui.add(kit::field(&mut app.pages.import_pass).password(true).hint_text("only if the file has one").desired_width(220.0));
-                ui.end_row();
-            });
-            ui.add_space(8.0);
-            if let Some(res) = app.pages.key_import_job.take() {
-                match res {
-                    Ok(Some((k, certified))) => {
-                        let name = k.name.clone();
-                        app.vault.keys.push(k);
-                        app.save();
-                        app.pages.import_pass.clear();
-                        app.toast(format!("Imported {name}{}", if certified { " with its certificate" } else { "" }), true);
-                    }
-                    Ok(None) => {}
-                    Err(e) => app.toast(e, false),
-                }
-            }
-            if let Some(res) = app.pages.key_cert_job.take() {
-                match res {
-                    Ok(Some((kid, cert))) => {
-                        if let Some(x) = app.vault.keys.iter_mut().find(|x| x.id == kid) {
-                            match crate::ssh_cert::check(x, &cert) {
-                                Ok(i) => {
-                                    x.certificate = cert;
-                                    app.pages.cert_lines.remove(&kid);
-                                    app.save();
-                                    app.toast(i.describe(crate::ssh_cert::now()), true);
-                                }
-                                Err(e) => app.toast(e.to_string(), false),
-                            }
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => app.toast(e, false),
-                }
-            }
-            if ui.horizontal(|ui| ui.add_enabled(!app.pages.key_import_job.running(), egui::Button::new(format!("{}  Choose key file", egui_phosphor::regular::FOLDER_OPEN))).clicked()).inner {
-                let start = dirs::home_dir().unwrap_or_default().join(".ssh");
-                let fut = rfd::AsyncFileDialog::new().set_directory(start).pick_file();
-                let pass = app.pages.import_pass.clone();
-                app.pages.key_import_job.start(&app.shared.rt, ui.ctx(), async move {
-                    let Some(h) = fut.await else { return Ok(None) };
-                    let p = h.path().to_path_buf();
-                    tokio::task::spawn_blocking(move || {
-                        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                        let pem = std::fs::read_to_string(&p)?;
-                        let mut k = ssh::key_from_pem(&name, &pem, &pass)?;
-                        let beside = crate::ssh_cert::beside(&p).to_string_lossy().to_string();
-                        let certified = crate::ssh_cert::check(&k, &beside).is_ok();
-                        if certified {
-                            k.certificate = beside;
-                        }
-                        Ok(Some((k, certified)))
-                    })
-                    .await?
-                });
-            }
-        });
-    });
-    ui.add_space(12.0);
     let hosts: Vec<(String, String)> = app.vault.hosts.iter().map(|h| (h.id.clone(), h.display_name())).collect();
     let mut remove = None;
+    let wide_cols = ui.available_width() >= 680.0;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let draw_create = |app: &mut App, ui: &mut egui::Ui| {
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(140.0);
+                kit::heading(ui, "Create a new key");
+                ui.label(RichText::new("A fresh key pair, kept in your vault.").size(12.0).color(pal::MUTED()));
+                ui.add_space(8.0);
+                let fw = (ui.available_width() - 90.0).clamp(110.0, 220.0);
+                egui::Grid::new("key-new").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add(kit::field(&mut app.pages.key_name).hint_text("laptop-2026").desired_width(fw));
+                    ui.end_row();
+                    ui.label("Type");
+                    let types = ["Ed25519 (recommended)", "RSA 4096", "ECDSA P-256"];
+                    egui::ComboBox::from_id_salt("keytype").width(fw).selected_text(types[app.pages.key_type]).show_ui(ui, |ui| {
+                        for (i, t) in types.iter().enumerate() {
+                            ui.selectable_value(&mut app.pages.key_type, i, *t);
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                let making = app.pages.key_job.running();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!making, kit::primary_button(&format!("{}  Generate key", egui_phosphor::regular::KEY))).clicked() {
+                        let name = if app.pages.key_name.trim().is_empty() { format!("key-{}", app.vault.keys.len() + 1) } else { app.pages.key_name.trim().to_string() };
+                        let kind = ["ed25519", "rsa", "ecdsa"][app.pages.key_type];
+                        app.pages.key_job.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || ssh::generate_key(&name, kind)).await? });
+                    }
+                    if making {
+                        ui.spinner();
+                        ui.label(RichText::new("Making the key...").color(pal::MUTED()));
+                    }
+                });
+            });
+        };
+        let draw_import = |app: &mut App, ui: &mut egui::Ui| {
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(140.0);
+                kit::heading(ui, "Import a key");
+                ui.vertical(|ui| ui.label(RichText::new("Use a private key file you already have, e.g. ~/.ssh/id_ed25519.").size(12.0).color(pal::MUTED())));
+                ui.add_space(8.0);
+                let fw = (ui.available_width() - 100.0).clamp(110.0, 220.0);
+                egui::Grid::new("key-import").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Passphrase");
+                    ui.add(kit::field(&mut app.pages.import_pass).password(true).hint_text("only if the file has one").desired_width(fw));
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                if let Some(res) = app.pages.key_import_job.take() {
+                    match res {
+                        Ok(Some((k, certified))) => {
+                            let name = k.name.clone();
+                            app.vault.keys.push(k);
+                            app.save();
+                            app.pages.import_pass.clear();
+                            app.toast(format!("Imported {name}{}", if certified { " with its certificate" } else { "" }), true);
+                        }
+                        Ok(None) => {}
+                        Err(e) => app.toast(e, false),
+                    }
+                }
+                if let Some(res) = app.pages.key_cert_job.take() {
+                    match res {
+                        Ok(Some((kid, cert))) => {
+                            if let Some(x) = app.vault.keys.iter_mut().find(|x| x.id == kid) {
+                                match crate::ssh_cert::check(x, &cert) {
+                                    Ok(i) => {
+                                        x.certificate = cert;
+                                        app.pages.cert_lines.remove(&kid);
+                                        app.save();
+                                        app.toast(i.describe(crate::ssh_cert::now()), true);
+                                    }
+                                    Err(e) => app.toast(e.to_string(), false),
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => app.toast(e, false),
+                    }
+                }
+                if ui.horizontal(|ui| ui.add_enabled(!app.pages.key_import_job.running(), egui::Button::new(format!("{}  Choose key file", egui_phosphor::regular::FOLDER_OPEN))).clicked()).inner {
+                    let start = dirs::home_dir().unwrap_or_default().join(".ssh");
+                    let fut = rfd::AsyncFileDialog::new().set_directory(start).pick_file();
+                    let pass = app.pages.import_pass.clone();
+                    app.pages.key_import_job.start(&app.shared.rt, ui.ctx(), async move {
+                        let Some(h) = fut.await else { return Ok(None) };
+                        let p = h.path().to_path_buf();
+                        tokio::task::spawn_blocking(move || {
+                            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                            let pem = std::fs::read_to_string(&p)?;
+                            let mut k = ssh::key_from_pem(&name, &pem, &pass)?;
+                            let beside = crate::ssh_cert::beside(&p).to_string_lossy().to_string();
+                            let certified = crate::ssh_cert::check(&k, &beside).is_ok();
+                            if certified {
+                                k.certificate = beside;
+                            }
+                            Ok(Some((k, certified)))
+                        })
+                        .await?
+                    });
+                }
+            });
+        };
+        if wide_cols {
+            ui.columns(2, |cols| {
+                draw_create(app, &mut cols[0]);
+                draw_import(app, &mut cols[1]);
+            });
+        } else {
+            draw_create(app, ui);
+            ui.add_space(8.0);
+            draw_import(app, ui);
+        }
+        ui.add_space(12.0);
         if app.vault.keys.is_empty() {
             ui.label(RichText::new("No keys yet. Generate one above, then use \"Install on server\" so you can log in without a password.").color(pal::MUTED()));
         }

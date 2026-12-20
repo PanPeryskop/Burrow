@@ -122,13 +122,14 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                     if selected {
                         ui.painter().rect_stroke(rect, 8.0, (1.5, pal::ACCENT()), egui::StrokeKind::Inside);
                     }
-                    ui.painter().text(rect.left_top() + Vec2::new(12.0, 10.0), egui::Align2::LEFT_TOP, kind.label(), egui::FontId::proportional(14.5), pal::TEXT());
+                    let card_clip = rect.shrink2(Vec2::new(8.0, 4.0)).intersect(ui.clip_rect());
+                    ui.painter().with_clip_rect(card_clip).text(rect.left_top() + Vec2::new(12.0, 10.0), egui::Align2::LEFT_TOP, kind.label(), egui::FontId::proportional(14.5), pal::TEXT());
                     let (status, color) = match installed(&app.pages.agent_chat, kind) {
                         Some(true) => ("\u{E182} Installed", pal::OK()),
                         Some(false) => ("Not installed", pal::MUTED()),
                         None => ("Any program you like", pal::MUTED()),
                     };
-                    ui.painter().text(rect.left_bottom() + Vec2::new(12.0, -10.0), egui::Align2::LEFT_BOTTOM, status, egui::FontId::proportional(12.0), color);
+                    ui.painter().with_clip_rect(card_clip).text(rect.left_bottom() + Vec2::new(12.0, -10.0), egui::Align2::LEFT_BOTTOM, status, egui::FontId::proportional(12.0), color);
                     if resp.clicked() && !selected {
                         chat.kind = kind;
                         changed = true;
@@ -142,16 +143,18 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
             }
             let ag_ready = installed(&app.pages.agent_chat, chat.kind) == Some(true);
             note = antigravity_connect(ui, &mut app.pages.agent_chat, chat.kind, ag_ready);
+            let field_w = (ui.available_width() - 120.0).clamp(160.0, 420.0);
+            let folder_w = (field_w - 110.0).max(120.0);
             egui::Grid::new("agent-start").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 if chat.kind == AgentKind::Custom {
                     ui.label("Command");
-                    changed |= ui.add(kit::field(&mut chat.custom_command).hint_text("e.g. aider --model sonnet").desired_width(420.0)).changed();
+                    changed |= ui.add(kit::field(&mut chat.custom_command).hint_text("e.g. aider --model sonnet").desired_width(field_w)).changed();
                     ui.end_row();
                 }
                 ui.label("Folder");
                 ui.horizontal(|ui| {
                     let home = dirs::home_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                    changed |= ui.add(kit::field(&mut chat.folder).hint_text(home).desired_width(330.0)).changed();
+                    changed |= ui.add(kit::field(&mut chat.folder).hint_text(home).desired_width(folder_w)).changed();
                     if ui.button("\u{E24A}  Browse…").clicked() {
                         let fut = rfd::AsyncFileDialog::new().pick_folder();
                         app.pages.agent_chat.pick_folder.start(&app.shared.rt, ui.ctx(), async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
@@ -170,7 +173,7 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                 });
                 ui.end_row();
                 ui.label("First message");
-                ui.add(egui::TextEdit::multiline(&mut app.pages.agent_chat.prompt).hint_text("Optional, e.g. check disk space on all production servers").desired_rows(3).desired_width(420.0));
+                ui.add(egui::TextEdit::multiline(&mut app.pages.agent_chat.prompt).hint_text("Optional, e.g. check disk space on all production servers").desired_rows(3).desired_width(field_w));
                 ui.end_row();
             });
             if changed {
@@ -182,7 +185,7 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                 AgentKind::Custom => !chat.custom_command.trim().is_empty(),
                 k => installed(&app.pages.agent_chat, k) == Some(true),
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(ready, kit::primary_button(&format!("{}  Start {}", egui_phosphor::regular::PLAY, chat.kind.label()))).clicked() {
                     start = true;
                 }
@@ -214,9 +217,6 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                             SessState::Connected => ("running".to_string(), pal::OK()),
                             SessState::Closed(w) => (w, pal::MUTED()),
                         };
-                        ui.label(RichText::new(spec.title()).strong().color(pal::TEXT()));
-                        ui.label(RichText::new(spec.cwd.display().to_string()).size(12.0).color(pal::MUTED()));
-                        ui.label(RichText::new(text).size(12.0).color(color));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if s.state() == SessState::Connected && ui.button("Stop").clicked() {
                                 stop = Some(s.clone());
@@ -224,6 +224,11 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                             if ui.button("Show").clicked() {
                                 show = Some(s.id);
                             }
+                            ui.label(RichText::new(text).size(12.0).color(color));
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(spec.title()).strong().color(pal::TEXT()));
+                                ui.add(egui::Label::new(RichText::new(spec.cwd.display().to_string()).size(12.0).color(pal::MUTED())).truncate());
+                            });
                         });
                     });
                 }

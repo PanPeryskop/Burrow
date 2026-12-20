@@ -494,9 +494,11 @@ pub fn connect_card(
     if *show_log {
         egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            for l in log {
-                ui.label(RichText::new(l).monospace().size(11.5).color(pal::MUTED()));
-            }
+            egui::ScrollArea::vertical().id_salt("connect-log").max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
+                for l in log {
+                    ui.label(RichText::new(l).monospace().size(11.5).color(pal::MUTED()));
+                }
+            });
         });
         ui.add_space(8.0);
     }

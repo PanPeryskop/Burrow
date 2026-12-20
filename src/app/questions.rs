@@ -26,7 +26,7 @@ use super::*;impl App {
                     });
                 });
                 ui.add_space(12.0);
-                let list_h = (ctx.content_rect().height() * 0.62).max(240.0);
+                let list_h = (ctx.content_rect().height() * 0.58).min((ctx.content_rect().height() - 160.0).max(100.0)).max(100.0);
                 egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if loading {
@@ -136,37 +136,30 @@ use super::*;impl App {
         let Some((sess, text, mut dont_ask)) = self.paste_confirm.take() else { return };
         let lines: Vec<&str> = text.trim_end_matches('\r').split('\r').collect();
         let mut answer = None;
-        egui::Window::new("paste-confirm")
-            .title_bar(false)
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size([520.0, 0.0])
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(RichText::new(format!("Paste {} lines?", lines.len())).strong().size(16.0).color(pal::TEXT()));
-                ui.label(RichText::new("Each line runs as a command as soon as it is pasted.").size(12.5).color(pal::MUTED()));
-                ui.add_space(6.0);
-                egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        for l in lines.iter().take(200) {
-                            ui.label(RichText::new(*l).monospace().size(12.0).color(pal::TEXT()));
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                ui.checkbox(&mut dont_ask, "Don't ask again");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.add(kit::primary_button("Paste")).clicked() {
-                        answer = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        answer = Some(false);
+        crate::changes_page::modal_fixed(ctx, "paste-confirm", |ui| {
+            ui.label(RichText::new(format!("Paste {} lines?", lines.len())).strong().size(16.0).color(pal::TEXT()));
+            ui.label(RichText::new("Each line runs as a command as soon as it is pasted.").size(12.5).color(pal::MUTED()));
+            ui.add_space(6.0);
+            egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("paste-preview").max_height(220.0_f32.min((ctx.content_rect().height() - 210.0).max(90.0))).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for l in lines.iter().take(200) {
+                        ui.label(RichText::new(*l).monospace().size(12.0).color(pal::TEXT()));
                     }
                 });
             });
+            ui.add_space(6.0);
+            ui.checkbox(&mut dont_ask, "Don't ask again");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add(kit::primary_button("Paste")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    answer = Some(false);
+                }
+            });
+        });
         match answer {
             None => self.paste_confirm = Some((sess, text, dont_ask)),
             Some(go) => {
@@ -219,14 +212,6 @@ use super::*;impl App {
                 Some(Ok(list)) => {
                     for k in list {
                         ui.horizontal(|ui| {
-                            let (dot, tip) = if k.attached { (pal::OK(), "open in a terminal right now") } else { (pal::MUTED(), "running in the background") };
-                            ui.label(RichText::new("\u{25CF}").color(dot)).on_hover_text(tip);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(RichText::new(&k.name).strong().color(pal::TEXT()));
-                                let what = if k.command.is_empty() { String::new() } else { format!(" · running {}", k.command) };
-                                ui.label(RichText::new(format!("since {}{what}", k.created)).size(11.5).color(pal::MUTED()));
-                            });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add_enabled(busy.is_none(), egui::Button::new("End")).on_hover_text("Stop it and everything running in it").clicked() {
                                     kill = Some(k.name.clone());
@@ -234,6 +219,16 @@ use super::*;impl App {
                                 if ui.add(kit::primary_button("Attach")).clicked() {
                                     attach = Some(k.name.clone());
                                 }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    let (dot, tip) = if k.attached { (pal::OK(), "open in a terminal right now") } else { (pal::MUTED(), "running in the background") };
+                                    ui.label(RichText::new("\u{25CF}").color(dot)).on_hover_text(tip);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.add(egui::Label::new(RichText::new(&k.name).strong().color(pal::TEXT())).truncate());
+                                        let what = if k.command.is_empty() { String::new() } else { format!(" · running {}", k.command) };
+                                        ui.add(egui::Label::new(RichText::new(format!("since {}{what}", k.created)).size(11.5).color(pal::MUTED())).truncate());
+                                    });
+                                });
                             });
                         });
                         ui.add_space(4.0);
@@ -402,7 +397,8 @@ use super::*;impl App {
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(settled, egui::Button::new(RichText::new("Allow").strong().color(pal::on(pal::ACCENT()))).fill(if ask.production || !ask.warning.is_empty() { pal::DANGER() } else { pal::ACCENT() }).min_size(Vec2::new(110.0, 32.0))).clicked() {
+                    let allow_fill = if ask.production || !ask.warning.is_empty() { pal::DANGER() } else { pal::ACCENT() };
+                    if ui.add_enabled(settled, egui::Button::new(RichText::new("Allow").strong().color(pal::on(allow_fill))).fill(allow_fill).min_size(Vec2::new(110.0, 32.0))).clicked() {
                         answer = Some(crate::shared::Answer::Once);
                     }
                     if ui.add(egui::Button::new("Deny").min_size(Vec2::new(90.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -443,10 +439,14 @@ use super::*;impl App {
         let shown: Vec<Toast> = self.toasts.iter().rev().take(4).cloned().collect();
         for t in shown {
             let r = egui::Area::new(egui::Id::unique(("toast", t.id))).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_BOTTOM).fixed_pos(Pos2::new(screen.right() - 16.0, y)).show(ctx, |ui| {
-                let g = ui.painter().layout(t.text.clone(), egui::FontId::proportional(13.5), Color32::WHITE, 360.0);
+                let wrap_w = (screen.width() - 90.0).clamp(180.0, 360.0);
+                let g = ui.painter().layout(t.text.clone(), egui::FontId::proportional(13.5), Color32::WHITE, wrap_w);
                 let (r, resp) = ui.allocate_exact_size(g.size() + Vec2::new(46.0, 20.0), Sense::CLICK);
                 crate::a11y::announce(&resp, &t.text, !t.ok);
                 ui.painter().rect_filled(r, 8.0, if t.ok { Color32::from_rgb(0x2E, 0x33, 0x4A) } else { Color32::from_rgb(0xB0, 0x32, 0x45) });
+                if pal::STRONG() {
+                    ui.painter().rect_stroke(r, 8.0, (1.5, Color32::WHITE), egui::StrokeKind::Inside);
+                }
                 ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(4.0, r.height())), 2.0, if t.ok { pal::ACCENT() } else { Color32::WHITE });
                 ui.painter().galley(r.min + Vec2::new(14.0, 10.0), g, Color32::WHITE);
                 ui.painter().text(Pos2::new(r.right() - 14.0, r.top() + 16.0), egui::Align2::CENTER_CENTER, egui_phosphor::regular::X, egui::FontId::proportional(11.0), Color32::from_white_alpha(if resp.hovered() { 255 } else { 130 }));

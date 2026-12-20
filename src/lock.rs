@@ -466,7 +466,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) -> bool {
                 }
             });
         });
-        if cfg!(windows) && crate::hello::available() {
+        if cfg!(windows) && crate::hello::available_for(ui.ctx()) {
             changed |= ui.checkbox(&mut s.hello, "Unlock with Windows Hello too (the start always needs the password)").changed();
         }
         changed |= ui.checkbox(&mut s.agents_continue, "Let AI agents keep working while Burrow is locked").changed();

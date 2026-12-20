@@ -19,49 +19,48 @@ pub(super) fn snippets_page(app: &mut App, ui: &mut egui::Ui) {
         return crate::scenarios::page(app, ui);
     }
     let hosts: Vec<Host> = app.vault.hosts.clone();
-    if let Some((mut s, is_new)) = app.pages.snip_edit.take() {
-        let mut keep = true;
-        kit::card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            field(ui, "Name");
-            ui.add(kit::field(&mut s.name).desired_width(f32::INFINITY));
-            field(ui, "Commands (one per line)");
-            ui.add(egui::TextEdit::multiline(&mut s.command).code_editor().desired_rows(4).desired_width(f32::INFINITY));
-            ui.label(RichText::new("Write {{name}} or {{name:default}} where a value goes, like git checkout {{branch:main}}. Burrow asks for it before running.").size(11.5).color(pal::MUTED()));
-            ui.checkbox(&mut s.stop_on_error, "Stop at the first command that fails");
-            crate::timed::editor(ui, &mut s, &hosts);
-            field(ui, "Description");
-            ui.add(kit::field(&mut s.description).desired_width(f32::INFINITY));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let problem = crate::timed::problem(&s);
-                if ui.add_enabled(problem.is_none(), kit::primary_button("Save")).on_disabled_hover_text(problem.unwrap_or_default()).clicked() {
-                    crate::timed::approve(&mut s);
-                    let risks = crate::danger::check(&s.timer.command);
-                    let old = app.vault.snippets.iter().find(|x| x.id == s.id).map(|x| x.timer.command.clone()).unwrap_or_default();
-                    if risks.is_empty() || old == s.timer.command {
-                        save_snippet(app, s.clone());
-                        keep = false;
-                    } else {
-                        let text = format!("This command can do damage: {}. It will run {} without asking you.", risks.join(", "), crate::timed::every(s.timer.every_hours).to_lowercase());
-                        app.confirm = Some(crate::confirm::Ask::new(format!("Let \"{}\" run by itself?", s.name), text, "Let it run", crate::confirm::Act::SaveSnippet(Box::new(s.clone()))).code(s.timer.command.clone()));
-                    }
-                }
-                if ui.button("Cancel").clicked() {
-                    keep = false;
-                }
-                if !is_new && ui.add(egui::Button::new(RichText::new("Delete").color(pal::DANGER()))).clicked() {
-                    app.confirm = Some(crate::confirm::Ask::new(format!("Delete the snippet \"{}\"?", s.name), "", "Delete", crate::confirm::Act::DeleteSnippet(s.id.clone())).code(s.command.clone()));
-                }
-            });
-        });
-        if keep {
-            app.pages.snip_edit = Some((s, is_new));
-        }
-        ui.add_space(10.0);
-    }
-
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if let Some((mut s, is_new)) = app.pages.snip_edit.take() {
+            let mut keep = true;
+            kit::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                field(ui, "Name");
+                ui.add(kit::field(&mut s.name).desired_width(f32::INFINITY));
+                field(ui, "Commands (one per line)");
+                ui.add(egui::TextEdit::multiline(&mut s.command).code_editor().desired_rows(4).desired_width(f32::INFINITY));
+                ui.label(RichText::new("Write {{name}} or {{name:default}} where a value goes, like git checkout {{branch:main}}. Burrow asks for it before running.").size(11.5).color(pal::MUTED()));
+                ui.checkbox(&mut s.stop_on_error, "Stop at the first command that fails");
+                crate::timed::editor(ui, &mut s, &hosts);
+                field(ui, "Description");
+                ui.add(kit::field(&mut s.description).desired_width(f32::INFINITY));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let problem = crate::timed::problem(&s);
+                    if ui.add_enabled(problem.is_none(), kit::primary_button("Save")).on_disabled_hover_text(problem.unwrap_or_default()).clicked() {
+                        crate::timed::approve(&mut s);
+                        let risks = crate::danger::check(&s.timer.command);
+                        let old = app.vault.snippets.iter().find(|x| x.id == s.id).map(|x| x.timer.command.clone()).unwrap_or_default();
+                        if risks.is_empty() || old == s.timer.command {
+                            save_snippet(app, s.clone());
+                            keep = false;
+                        } else {
+                            let text = format!("This command can do damage: {}. It will run {} without asking you.", risks.join(", "), crate::timed::every(s.timer.every_hours).to_lowercase());
+                            app.confirm = Some(crate::confirm::Ask::new(format!("Let \"{}\" run by itself?", s.name), text, "Let it run", crate::confirm::Act::SaveSnippet(Box::new(s.clone()))).code(s.timer.command.clone()));
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if !is_new && ui.add(egui::Button::new(RichText::new("Delete").color(pal::DANGER()))).clicked() {
+                        app.confirm = Some(crate::confirm::Ask::new(format!("Delete the snippet \"{}\"?", s.name), "", "Delete", crate::confirm::Act::DeleteSnippet(s.id.clone())).code(s.command.clone()));
+                    }
+                });
+            });
+            if keep {
+                app.pages.snip_edit = Some((s, is_new));
+            }
+            ui.add_space(10.0);
+        }
         for s in app.vault.snippets.clone() {
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());

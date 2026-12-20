@@ -441,12 +441,12 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     }
-    update_all_ui(app, ui);
     let hosts = app.vault.hosts.clone();
     let mut check_ids = vec![];
     let mut read_keys_for = None;
     let mut manage = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        update_all_ui(app, ui);
         keys_card(app, ui);
         ui.add_space(8.0);
         for h in &hosts {
@@ -743,20 +743,19 @@ fn dialogs(app: &mut App, ctx: &egui::Context) {
     if let Some((id, fix, mut report)) = app.pages.security.confirm.take() {
         let Some(h) = host_of(app, &id) else { return };
         let mut answer = None;
-        egui::Window::new(format!("{} on {}", fix.label(), h.display_name())).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_max_width(440.0);
+        crate::changes_page::modal(ctx, "security-fix", |ui| {
+            kit::heading(ui, &format!("{} on {}", fix.label(), h.display_name()));
+            ui.add_space(4.0);
             ui.label(fix.explain());
             if fix == Fix::Firewall {
                 ui.add_space(6.0);
                 ui.label(RichText::new("Keep reachable from outside:").strong().color(pal::TEXT()));
                 ui.label(RichText::new(format!("{} (SSH, always)", report.ssh_port)).color(pal::MUTED()));
                 let ssh_port = report.ssh_port;
-                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                    for p in report.ports.iter_mut().filter(|p| p.udp || p.number != ssh_port) {
-                        let label = p.label();
-                        ui.checkbox(&mut p.open, label);
-                    }
-                });
+                for p in report.ports.iter_mut().filter(|p| p.udp || p.number != ssh_port) {
+                    let label = p.label();
+                    ui.checkbox(&mut p.open, label);
+                }
                 ui.label(RichText::new("Databases and other internal services start unticked.").size(12.0).color(pal::MUTED()));
             }
             if h.production {
@@ -767,7 +766,7 @@ fn dialogs(app: &mut App, ctx: &egui::Context) {
                 if ui.add(kit::primary_button(fix.label())).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                 }
             });
@@ -793,14 +792,16 @@ fn dialogs(app: &mut App, ctx: &egui::Context) {
     }
     if let Some((id, key)) = app.pages.security.remove.clone() {
         let mut answer = None;
-        egui::Window::new("Remove key").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_max_width(440.0);
+        crate::changes_page::modal(ctx, "security-remove-key", |ui| {
+            kit::heading(ui, "Remove key");
+            ui.add_space(4.0);
             ui.label(format!("Whoever has this key can no longer log in. Burrow keeps a copy of the old list in ~/.ssh/authorized_keys.burrow-bak.\n\n{} {}", key.kind, key.comment));
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("Remove").color(egui::Color32::WHITE)).fill(pal::DANGER())).clicked() {
+                if ui.add(kit::danger_button("Remove")).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                 }
             });
@@ -823,15 +824,17 @@ fn dialogs(app: &mut App, ctx: &egui::Context) {
     }
     if app.pages.security.confirm_all {
         let mut answer = None;
-        egui::Window::new("Update all servers").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_max_width(440.0);
+        crate::changes_page::modal(ctx, "security-update-all", |ui| {
+            kit::heading(ui, "Update all servers");
+            ui.add_space(4.0);
             let prod = app.vault.hosts.iter().filter(|h| h.production).count();
             ui.label(format!("Burrow installs waiting updates on all {} servers, one at a time{}. It stops at the first server where something goes wrong. Services may restart for a moment. Servers that need a restart are only marked, not restarted.", app.vault.hosts.len(), if prod > 0 { format!(", the {prod} production ones last") } else { String::new() }));
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.add(kit::primary_button("Update all")).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                 }
             });
@@ -850,14 +853,16 @@ fn dialogs(app: &mut App, ctx: &egui::Context) {
         let mut answer = None;
         let old = app.vault.keys.iter().find(|k| k.id == old_id).cloned();
         let users: Vec<Host> = app.vault.hosts.iter().filter(|h| h.key_id == old_id).cloned().collect();
-        egui::Window::new("Replace key").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_max_width(440.0);
+        crate::changes_page::modal(ctx, "security-replace-key", |ui| {
+            kit::heading(ui, "Replace key");
+            ui.add_space(4.0);
             ui.label(format!("Burrow creates a new key and puts it on {} server{}: {}. Where the new key works, the old one is removed from the server and Burrow switches to the new key. The old key stays under Security > Keys until you delete it.", users.len(), if users.len() == 1 { "" } else { "s" }, users.iter().map(|h| h.display_name()).collect::<Vec<_>>().join(", ")));
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.add(kit::primary_button("Replace")).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                 }
             });

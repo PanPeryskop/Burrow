@@ -100,7 +100,7 @@ pub fn delete_key(app: &App, id: &str) -> Option<Ask> {
 pub fn window(app: &mut App, ctx: &egui::Context) {
     let Some(mut ask) = app.confirm.take() else { return };
     let mut answer = None;
-    crate::changes_page::modal(ctx, "confirm", |ui| {
+    crate::changes_page::modal_fixed(ctx, "confirm", |ui| {
         ui.label(RichText::new(&ask.title).strong().size(16.0).color(pal::TEXT()));
         ui.add_space(4.0);
         ui.add(egui::Label::new(RichText::new(&ask.text).color(pal::TEXT().gamma_multiply(0.9))).wrap());

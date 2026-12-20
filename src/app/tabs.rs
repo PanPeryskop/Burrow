@@ -106,11 +106,13 @@ use super::*;impl App {
                 }
                 let mut see_all = false;
                 crate::ui::popup_below(bell_popup, &bell, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                    ui.set_width(400.0);
+                    let screen = ui.ctx().content_rect();
+                    ui.set_width(400.0_f32.min((screen.width() - 40.0).max(240.0)));
+                    let half_h = ((screen.height() - 180.0) * 0.45).clamp(80.0, 170.0);
                     if !self.recent.is_empty() {
                         ui.label(RichText::new("Messages").strong().color(pal::TEXT()));
                         ui.add_space(2.0);
-                        egui::ScrollArea::vertical().id_salt("recent-toasts").max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("recent-toasts").max_height(half_h).auto_shrink([false, true]).show(ui, |ui| {
                             for t in self.recent.iter().take(20) {
                                 ui.horizontal_top(|ui| {
                                     ui.label(RichText::new(&t.time).size(11.5).color(pal::MUTED()));
@@ -124,15 +126,18 @@ use super::*;impl App {
                     ui.add_space(4.0);
                     if self.bell_entries.is_empty() {
                         ui.label(RichText::new("No agent activity yet. Connect an assistant under Agents > Access.").size(12.5).color(pal::MUTED()));
-                    }
-                    for e in &self.bell_entries {
-                        ui.horizontal(|ui| {
-                            let (icon, color) = if e.ok { ("\u{E182}", pal::OK()) } else { ("\u{E4F6}", pal::DANGER()) };
-                            ui.label(RichText::new(icon).color(color));
-                            ui.label(RichText::new(e.at.get(11..16).unwrap_or(&e.at)).size(11.5).color(pal::MUTED()));
-                            ui.label(RichText::new(&e.tool).monospace().size(12.0).color(pal::ACCENT()));
-                            if e.summary != e.tool {
-                                ui.add(egui::Label::new(RichText::new(&e.summary).size(12.0).color(pal::TEXT())).truncate());
+                    } else {
+                        egui::ScrollArea::vertical().id_salt("bell-agent-activity").max_height(half_h).auto_shrink([false, true]).show(ui, |ui| {
+                            for e in &self.bell_entries {
+                                ui.horizontal(|ui| {
+                                    let (icon, color) = if e.ok { ("\u{E182}", pal::OK()) } else { ("\u{E4F6}", pal::DANGER()) };
+                                    ui.label(RichText::new(icon).color(color));
+                                    ui.label(RichText::new(e.at.get(11..16).unwrap_or(&e.at)).size(11.5).color(pal::MUTED()));
+                                    ui.label(RichText::new(&e.tool).monospace().size(12.0).color(pal::ACCENT()));
+                                    if e.summary != e.tool {
+                                        ui.add(egui::Label::new(RichText::new(&e.summary).size(12.0).color(pal::TEXT())).truncate());
+                                    }
+                                });
                             }
                         });
                     }
@@ -191,7 +196,7 @@ use super::*;impl App {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     ui.add_space(6.0);
                     let home = if tight { 40.0 } else { 92.0 };
-                    let room = (ui.available_width() - 44.0).max(120.0);
+                    let room = (ui.available_width() - 44.0).max(40.0);
                     let others = self.tabs.len().saturating_sub(1).max(1) as f32;
                     let each = ((room - home) / others - 5.0).clamp(104.0, 190.0);
                     ui.style_mut().always_scroll_the_only_direction = true;

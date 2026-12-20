@@ -12,7 +12,7 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
     let mut delete = false;
     let mut find_mac = false;
     let mut check = false;
-    // header: title, \u{E1FE} menu, close
+    let can_save = !ed.host.address.trim().is_empty();
     ui.horizontal(|ui| {
         ui.label(RichText::new(if ed.is_new { "New server" } else { "Edit server" }).strong().size(16.0).color(pal::TEXT()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -20,7 +20,7 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
                 close = true;
             }
             crate::ui::menu_button(ui, RichText::new("\u{E2F0}").size(15.0), |ui| {
-                if ui.button("\u{E248}  Save without connecting").clicked() {
+                if ui.add_enabled(can_save, egui::Button::new("\u{E248}  Save without connecting")).clicked() {
                     save = true;
                     ui.close();
                 }
@@ -32,7 +32,6 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
         });
     });
     ui.add_space(10.0);
-    let can_save = !ed.host.address.trim().is_empty();
     // the big button stays pinned to the bottom, like the original
     egui::Panel::bottom("host-editor-bottom")
         .frame(egui::Frame::new().fill(pal::PANEL()).inner_margin(egui::Margin { left: 0, right: 0, top: 10, bottom: 0 }))
@@ -68,8 +67,8 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
                 if ui.add_enabled(can_save, egui::Button::new(RichText::new("Save").strong()).min_size(Vec2::new(w * 0.3, 38.0))).clicked() {
                     save = true;
                 }
-                let label = RichText::new("Connect").strong().size(14.5).color(if can_save { Color32::WHITE } else { pal::MUTED() });
                 let fill = if can_save { pal::ACCENT() } else { pal::CARD() };
+                let label = RichText::new("Connect").strong().size(14.5).color(if can_save { pal::on(fill) } else { pal::MUTED() });
                 if ui.add_enabled(can_save, egui::Button::new(label).fill(fill).min_size(Vec2::new(ui.available_width(), 38.0))).on_hover_text("Save and open a terminal").clicked() {
                     save = true;
                     connect = true;
@@ -81,8 +80,9 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
         section(ui, "Address", |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                ui.painter().rect_filled(r, 7.0, Color32::from_rgb(h.color[0], h.color[1], h.color[2]));
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "\u{E560}", egui::FontId::proportional(15.0), Color32::WHITE);
+                let bg = Color32::from_rgb(h.color[0], h.color[1], h.color[2]);
+                ui.painter().rect_filled(r, 7.0, bg);
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "\u{E560}", egui::FontId::proportional(15.0), pal::on(bg));
                 boxed(ui, "", "IP address or name", &mut h.address, false, true);
             });
         });
@@ -90,7 +90,7 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
             boxed(ui, "", "Label", &mut h.label, false, false);
             ui.horizontal(|ui| {
                 let w = ui.available_width();
-                ui.allocate_ui(Vec2::new(w - 48.0, 36.0), |ui| boxed(ui, "\u{E24A}", "Group", &mut h.group, false, false));
+                ui.allocate_ui(Vec2::new((w - 48.0).max(80.0), 36.0), |ui| boxed(ui, "\u{E24A}", "Group", &mut h.group, false, false));
                 crate::ui::menu_button(ui, "\u{E136}", |ui| {
                     if groups.is_empty() {
                         ui.label(RichText::new("No groups yet. Type a name.").color(pal::MUTED()));
@@ -132,7 +132,7 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
             boxed(ui, "\u{E4C2}", "Username (root)", &mut h.username, false, false);
             ui.horizontal(|ui| {
                 let w = ui.available_width();
-                ui.allocate_ui(Vec2::new(w - 36.0, 36.0), |ui| boxed(ui, "\u{E2FA}", "Password", &mut h.password, !ed.show_pw, false));
+                ui.allocate_ui(Vec2::new((w - 36.0).max(80.0), 36.0), |ui| boxed(ui, "\u{E2FA}", "Password", &mut h.password, !ed.show_pw, false));
                 if kit::ghost(ui, egui::Button::new(if ed.show_pw { "\u{E224}" } else { "\u{E220}" }).frame(false)).on_hover_text("Show or hide").clicked() {
                     ed.show_pw = !ed.show_pw;
                 }
@@ -196,7 +196,7 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(egui_phosphor::regular::POWER).color(pal::MUTED()));
                 let w = ui.available_width();
-                ui.add(kit::field(&mut h.mac).hint_text("MAC address, to wake it up").desired_width(w - 60.0));
+                ui.add(kit::field(&mut h.mac).hint_text("MAC address, to wake it up").desired_width((w - 60.0).max(80.0)));
                 if ed.mac_job.running() {
                     ui.spinner();
                 } else if ui.small_button("Find").on_hover_text("Ask the server for its network card address. Wake-on-LAN works for computers on your own network.").clicked() {

@@ -304,17 +304,19 @@ impl View {
                         Kind::Changed => ("different", pal::WARN()),
                         Kind::Unsure => ("not sure", pal::MUTED()),
                     };
-                    let side = (rect.width() * 0.25).min(190.0);
-                    let text = |x: f32, t: &str, c, align| ui.painter().text(egui::pos2(x, rect.center().y), align, t, egui::FontId::proportional(12.5), c);
-                    let name_room = rect.width() - 2.0 * side - 90.0;
+                    let side = (rect.width() * 0.25).clamp(80.0, 190.0);
+                    let name_room = (rect.width() - 2.0 * side - 90.0).max(60.0);
                     let name = if r.files > 1 { format!("{}  ({} files)", r.path, r.files) } else { r.path.clone() };
                     let mut job = egui::text::LayoutJob::simple_singleline(name, egui::FontId::proportional(13.0), pal::TEXT());
                     job.wrap = egui::text::TextWrapping::truncate_at_width(name_room);
                     let g = ui.painter().layout_job(job);
                     ui.painter().galley(egui::pos2(rect.left() + 8.0, rect.center().y - g.size().y / 2.0), g, pal::TEXT());
-                    text(rect.left() + name_room + 12.0, mark, color, egui::Align2::LEFT_CENTER);
-                    text(rect.right() - side - 8.0, &when(r.left), pal::MUTED(), egui::Align2::RIGHT_CENTER);
-                    text(rect.right() - 8.0, &when(r.right), pal::MUTED(), egui::Align2::RIGHT_CENTER);
+                    let mark_clip = egui::Rect::from_min_max(egui::pos2(rect.left() + name_room + 10.0, rect.top()), egui::pos2(rect.right() - 2.0 * side, rect.bottom())).intersect(ui.clip_rect());
+                    ui.painter().with_clip_rect(mark_clip).text(egui::pos2(rect.left() + name_room + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, mark, egui::FontId::proportional(12.5), color);
+                    let left_clip = egui::Rect::from_min_max(egui::pos2(rect.right() - 2.0 * side, rect.top()), egui::pos2(rect.right() - side - 4.0, rect.bottom())).intersect(ui.clip_rect());
+                    let right_clip = egui::Rect::from_min_max(egui::pos2(rect.right() - side, rect.top()), rect.max).intersect(ui.clip_rect());
+                    ui.painter().with_clip_rect(left_clip).text(egui::pos2(rect.right() - side - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, &when(r.left), egui::FontId::proportional(12.5), pal::MUTED());
+                    ui.painter().with_clip_rect(right_clip).text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, &when(r.right), egui::FontId::proportional(12.5), pal::MUTED());
                     let resp = if r.kind == Kind::Unsure { resp.on_hover_text("The size is the same, but the contents were not compared (a big or unreadable file)") } else { resp.on_hover_text(&r.path) };
                     if resp.clicked() && !self.chosen.remove(&r.path) {
                         self.chosen.insert(r.path.clone());

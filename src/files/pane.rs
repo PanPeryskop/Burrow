@@ -55,11 +55,6 @@ impl FilesTab {
                     (Color32::from_rgb(h.color[0], h.color[1], h.color[2]), h.initials())
                 }
             };
-            kit::avatar(ui, &initials, color, 26.0);
-            ui.add(egui::Label::new(RichText::new(self.panes[i].title()).strong().size(15.0).color(if self.active_pane == i { pal::ACCENT() } else { pal::TEXT() })).truncate());
-            if self.panes[i].remote.as_ref().is_some_and(|r| r.host.production) {
-                kit::prod_badge(ui);
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 crate::ui::menu_button(ui, RichText::new("Actions \u{E136}").strong().color(pal::TEXT()), |ui| self.actions_menu(ui, i));
                 if kit::ghost(ui, egui::Button::new(RichText::new("\u{E30C} Filter").strong().color(pal::TEXT())).frame(false)).clicked() {
@@ -70,8 +65,16 @@ impl FilesTab {
                     }
                 }
                 if self.panes[i].show_filter {
-                    ui.add(kit::field(&mut self.panes[i].filter).hint_text("Filter by name").desired_width(150.0));
+                    let fw = (ui.available_width() * 0.45).clamp(72.0, 150.0);
+                    ui.add(kit::field(&mut self.panes[i].filter).hint_text("Filter by name").desired_width(fw));
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    kit::avatar(ui, &initials, color, 26.0);
+                    if self.panes[i].remote.as_ref().is_some_and(|r| r.host.production) {
+                        kit::prod_badge(ui);
+                    }
+                    ui.add(egui::Label::new(RichText::new(self.panes[i].title()).strong().size(15.0).color(if self.active_pane == i { pal::ACCENT() } else { pal::TEXT() })).truncate());
+                });
             });
         });
         hu.add_space(4.0);
@@ -161,7 +164,7 @@ impl FilesTab {
             let resp = ui.interact(r, ui.scope_id().with(("col", i, k)), Sense::click()).button(&format!("Sort by {name}"));
             let p = &self.panes[i];
             let arrow = if p.sort_col == k as u8 { if p.sort_asc { "  \u{E13C}" } else { "  \u{E136}" } } else { "" };
-            ui.painter().text(
+            ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).text(
                 Pos2::new(x0 + 16.0, r.center().y),
                 egui::Align2::LEFT_CENTER,
                 format!("{name}{arrow}"),

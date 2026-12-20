@@ -32,29 +32,19 @@ mod system {
 
 pub use system::ask;
 
-pub fn available() -> bool {
-    available_with(None)
-}
-
 pub fn available_for(ctx: &egui::Context) -> bool {
-    available_with(Some(ctx.clone()))
-}
-
-fn available_with(ctx: Option<egui::Context>) -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
     static STATE: AtomicU8 = AtomicU8::new(0);
     match STATE.load(Ordering::Acquire) {
         3 => true,
-        2 => false,
-        1 => false,
+        2 | 1 => false,
         _ => {
             if STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     let ok = system::available();
                     STATE.store(if ok { 3 } else { 2 }, Ordering::Release);
-                    if let Some(c) = ctx {
-                        c.request_repaint();
-                    }
+                    ctx.request_repaint();
                 });
             }
             false

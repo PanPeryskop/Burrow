@@ -165,76 +165,78 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
             });
         }
         1 => {
-            ui.label(RichText::new(s.host.display_name()).strong().size(15.0).color(pal::TEXT()));
-            ui.label(RichText::new(s.host.target()).color(pal::MUTED()));
-            ui.label(RichText::new(format!("Opened {}", s.started)).size(12.0).color(pal::MUTED()));
-            if s.by_agent {
-                ui.label(RichText::new("\u{EB5A} Opened by an AI agent").color(pal::WARN()));
-            }
-            if s.tmux.is_some() {
-                ui.add_space(4.0);
-                ui.label(RichText::new("\u{221E}  Persistent terminal").strong().color(pal::ACCENT()));
-                ui.label(RichText::new("It keeps running on the server in tmux. Closing this tab or losing the connection leaves it running; type exit to end it.").size(12.0).color(pal::MUTED()));
-                if ui.button("\u{221E}  All persistent terminals here").clicked() {
-                    let h = s.host.clone();
-                    app.show_kept(&h);
+            egui::ScrollArea::vertical().id_salt("side-session").auto_shrink([false, false]).show(ui, |ui| {
+                ui.label(RichText::new(s.host.display_name()).strong().size(15.0).color(pal::TEXT()));
+                ui.label(RichText::new(s.host.target()).color(pal::MUTED()));
+                ui.label(RichText::new(format!("Opened {}", s.started)).size(12.0).color(pal::MUTED()));
+                if s.by_agent {
+                    ui.label(RichText::new("\u{EB5A} Opened by an AI agent").color(pal::WARN()));
                 }
-            }
-            ui.add_space(10.0);
-            if ui.button("\u{E24A}  Browse files on this server").clicked() {
-                let h = s.host.clone();
-                app.open_sftp(Some(&h));
-            }
-            if ui.button("\u{E036}  Reconnect").clicked() {
-                app.reconnect(s.id);
-            }
-            if app.vault.settings.record_terminals && ui.button(format!("{}  Recordings", egui_phosphor::regular::RECORD)).clicked() {
-                crate::record::open(app);
-            }
-            if ui.button("\u{E198}  Copy screen text").clicked() {
-                ui.ctx().copy_text(s.screen_text());
-                app.toast("Copied", true);
-            }
-            if ui.button("\u{E3B4}  Edit server").clicked() {
-                let id = s.host.id.clone();
-                app.edit_host(&id);
-            }
-            ui.add_space(10.0);
-            let mut all = app.broadcast;
-            if ui.checkbox(&mut all, "Type into all open terminals").on_hover_text("Everything you type goes to every connected terminal").changed() {
-                app.set_broadcast(all);
-            }
-            ui.add_space(10.0);
-            ui.separator();
-            egui::ScrollArea::vertical().id_salt("host-notes").auto_shrink([false, true]).show(ui, |ui| {
+                if s.tmux.is_some() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("\u{221E}  Persistent terminal").strong().color(pal::ACCENT()));
+                    ui.label(RichText::new("It keeps running on the server in tmux. Closing this tab or losing the connection leaves it running; type exit to end it.").size(12.0).color(pal::MUTED()));
+                    if ui.button("\u{221E}  All persistent terminals here").clicked() {
+                        let h = s.host.clone();
+                        app.show_kept(&h);
+                    }
+                }
+                ui.add_space(10.0);
+                if ui.button("\u{E24A}  Browse files on this server").clicked() {
+                    let h = s.host.clone();
+                    app.open_sftp(Some(&h));
+                }
+                if ui.button("\u{E036}  Reconnect").clicked() {
+                    app.reconnect(s.id);
+                }
+                if app.vault.settings.record_terminals && ui.button(format!("{}  Recordings", egui_phosphor::regular::RECORD)).clicked() {
+                    crate::record::open(app);
+                }
+                if ui.button("\u{E198}  Copy screen text").clicked() {
+                    ui.ctx().copy_text(s.screen_text());
+                    app.toast("Copied", true);
+                }
+                if ui.button("\u{E3B4}  Edit server").clicked() {
+                    let id = s.host.id.clone();
+                    app.edit_host(&id);
+                }
+                ui.add_space(10.0);
+                let mut all = app.broadcast;
+                if ui.checkbox(&mut all, "Type into all open terminals").on_hover_text("Everything you type goes to every connected terminal").changed() {
+                    app.set_broadcast(all);
+                }
+                ui.add_space(10.0);
+                ui.separator();
                 crate::notes::view(app, ui, s);
             });
         }
         _ => {
-            let mut changed = false;
-            ui.label("Font size");
-            changed |= kit::slider_row(ui, &mut app.vault.settings.font_size, 9.0..=26.0, 1.0, |v| format!("{v:.0} px")).changed();
-            ui.add_space(8.0);
-            ui.label("Theme");
-            for (i, t) in app.themes.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-                let resp = resp.choice(egui::accesskit::Role::RadioButton, t.name, app.vault.settings.term_theme == i);
-                ui.painter().rect_filled(r, 6.0, t.bg);
-                ui.painter().text(r.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, t.name, egui::FontId::proportional(13.0), t.fg);
-                for k in 0..6 {
-                    ui.painter().circle_filled(r.right_center() - Vec2::new(14.0 + k as f32 * 13.0, 0.0), 4.0, t.palette[k + 1]);
+            egui::ScrollArea::vertical().id_salt("side-look").auto_shrink([false, false]).show(ui, |ui| {
+                let mut changed = false;
+                ui.label("Font size");
+                changed |= kit::slider_row(ui, &mut app.vault.settings.font_size, 9.0..=26.0, 1.0, |v| format!("{v:.0} px")).changed();
+                ui.add_space(8.0);
+                ui.label("Theme");
+                for (i, t) in app.themes.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                    let resp = resp.choice(egui::accesskit::Role::RadioButton, t.name, app.vault.settings.term_theme == i);
+                    ui.painter().rect_filled(r, 6.0, t.bg);
+                    ui.painter().text(r.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, t.name, egui::FontId::proportional(13.0), t.fg);
+                    for k in 0..6 {
+                        ui.painter().circle_filled(r.right_center() - Vec2::new(14.0 + k as f32 * 13.0, 0.0), 4.0, t.palette[k + 1]);
+                    }
+                    if app.vault.settings.term_theme == i {
+                        ui.painter().rect_stroke(r, 6.0, (2.0, pal::ACCENT()), egui::StrokeKind::Inside);
+                    }
+                    if resp.clicked() {
+                        app.vault.settings.term_theme = i;
+                        changed = true;
+                    }
                 }
-                if app.vault.settings.term_theme == i {
-                    ui.painter().rect_stroke(r, 6.0, (2.0, pal::ACCENT()), egui::StrokeKind::Inside);
+                if changed {
+                    app.dirty = true;
                 }
-                if resp.clicked() {
-                    app.vault.settings.term_theme = i;
-                    changed = true;
-                }
-            }
-            if changed {
-                app.dirty = true;
-            }
+            });
         }
     }
 }

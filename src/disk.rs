@@ -313,27 +313,23 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         });
     if let Some((title, cmd)) = v.confirm.clone() {
         let mut answer = None;
-        egui::Window::new("Clean up")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_max_width(460.0);
-                ui.label(RichText::new(&title).strong().color(pal::TEXT()));
-                ui.add_space(4.0);
-                ui.label(RichText::new("This can't be undone. Burrow runs:").size(12.5).color(pal::MUTED()));
-                ui.label(RichText::new(cmd.strip_prefix(SUDO).unwrap_or(&cmd).replace("$S ", "sudo ")).monospace().size(12.0).color(pal::TEXT()));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Clean up").color(egui::Color32::WHITE)).fill(pal::DANGER())).clicked() {
-                        answer = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        answer = Some(false);
-                    }
-                });
+        crate::changes_page::modal(ctx, "disk-clean-up", |ui| {
+            kit::heading(ui, "Clean up");
+            ui.add_space(4.0);
+            ui.label(RichText::new(&title).strong().color(pal::TEXT()));
+            ui.add_space(4.0);
+            ui.label(RichText::new("This can't be undone. Burrow runs:").size(12.5).color(pal::MUTED()));
+            ui.label(RichText::new(cmd.strip_prefix(SUDO).unwrap_or(&cmd).replace("$S ", "sudo ")).monospace().size(12.0).color(pal::TEXT()));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(kit::danger_button("Clean up")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    answer = Some(false);
+                }
             });
+        });
         match answer {
             Some(true) => {
                 v.confirm = None;
@@ -394,20 +390,23 @@ fn hints_ui(ui: &mut egui::Ui, v: &mut DiskView) {
                 ui.label(RichText::new("Nothing big to clean up: logs, caches and Docker look tidy.").size(12.5).color(pal::MUTED()));
             }
             Some(Ok(list)) => {
-                for h in list {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([86.0, 18.0], egui::Label::new(RichText::new(job::human(h.bytes)).monospace().strong().color(pal::WARN())));
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(h.title).color(pal::TEXT()));
-                            ui.label(RichText::new(h.detail).size(11.5).color(pal::MUTED()));
+                let max_h = (ui.available_height() * 0.35).clamp(64.0, 180.0);
+                egui::ScrollArea::vertical().id_salt("disk-hints").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                    for h in list {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([86.0, 18.0], egui::Label::new(RichText::new(job::human(h.bytes)).monospace().strong().color(pal::WARN())));
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(h.title).color(pal::TEXT()));
+                                ui.label(RichText::new(h.detail).size(11.5).color(pal::MUTED()));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_enabled(!v.action.running(), egui::Button::new("Clean up")).clicked() {
+                                    v.confirm = Some((format!("{} ({})", h.title, job::human(h.bytes)), h.command.clone()));
+                                }
+                            });
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add_enabled(!v.action.running(), egui::Button::new("Clean up")).clicked() {
-                                v.confirm = Some((format!("{} ({})", h.title, job::human(h.bytes)), h.command.clone()));
-                            }
-                        });
-                    });
-                }
+                    }
+                });
             }
         }
     });

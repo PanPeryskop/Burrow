@@ -108,8 +108,9 @@ pub fn vault(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| sidebar(app, ui, compact));
 
     if app.page == Page::Hosts && app.editor.is_some() {
+        let editor_w = (ui.available_width() * 0.48).clamp(240.0, if compact { 330.0 } else { 360.0 });
         egui::Panel::right("host-editor")
-            .exact_size(if compact { 330.0 } else { 360.0 })
+            .exact_size(editor_w)
             .resizable(false)
             .frame(egui::Frame::new().fill(pal::PANEL()).inner_margin(14.0))
             .show(ui, |ui| host_editor(app, ui));

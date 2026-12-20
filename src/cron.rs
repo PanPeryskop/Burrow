@@ -392,7 +392,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center())
-        .default_size([640.0, 460.0_f32.min(ctx.content_rect().height() * 0.75)])
+        .default_size([640.0_f32.min((ctx.content_rect().width() - 40.0).max(320.0)), 460.0_f32.min(ctx.content_rect().height() * 0.75)])
         .max_height(ctx.content_rect().height() * 0.85)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -436,18 +436,6 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                                 v.lines[i] = Line::Job { on: o, when: when.clone(), command: command.clone() };
                                 v.changed = true;
                             }
-                            ui.vertical(|ui| {
-                                let color = if on { pal::TEXT() } else { pal::MUTED() };
-                                ui.label(RichText::new(describe(&when)).strong().color(color));
-                                let next = now.as_ref().and_then(|(n, _)| next_run(&when, *n).map(|t| (t, *n)));
-                                let sub = match (on, next) {
-                                    (false, _) => "Paused".to_string(),
-                                    (true, Some((t, n))) => format!("Next run {} ({})", until(n, t), t.strftime("%a %d %b %H:%M")),
-                                    (true, None) => when.clone(),
-                                };
-                                ui.label(RichText::new(sub).size(11.5).color(pal::MUTED()));
-                                ui.label(RichText::new(&command).monospace().size(12.0).color(color));
-                            });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                                 if ui.small_button(icon::TRASH).on_hover_text("Delete").clicked() {
                                     v.delete = Some(i);
@@ -466,6 +454,18 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                                         Ok(format!("Exit code {}\n{}", r.exit_code.map(|c| c.to_string()).unwrap_or("?".into()), out.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))
                                     });
                                 }
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    let color = if on { pal::TEXT() } else { pal::MUTED() };
+                                    ui.label(RichText::new(describe(&when)).strong().color(color));
+                                    let next = now.as_ref().and_then(|(n, _)| next_run(&when, *n).map(|t| (t, *n)));
+                                    let sub = match (on, next) {
+                                        (false, _) => "Paused".to_string(),
+                                        (true, Some((t, n))) => format!("Next run {} ({})", until(n, t), t.strftime("%a %d %b %H:%M")),
+                                        (true, None) => when.clone(),
+                                    };
+                                    ui.label(RichText::new(sub).size(11.5).color(pal::MUTED()));
+                                    ui.add(egui::Label::new(RichText::new(&command).monospace().size(12.0).color(color)).truncate());
+                                });
                             });
                         });
                     });
@@ -522,16 +522,19 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     editor(app, ctx, &mut v);
     if let Some(i) = v.delete {
         let mut answer = None;
-        egui::Window::new("Delete task").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::changes_page::modal(ctx, "cron-delete", |ui| {
+            kit::heading(ui, "Delete task");
+            ui.add_space(4.0);
             if let Line::Job { command, .. } = &v.lines[i] {
-                ui.label(RichText::new(command).monospace());
+                ui.add(egui::Label::new(RichText::new(command).monospace()).wrap());
             }
             ui.label("It is removed when you press Save.");
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Delete").clicked() {
+                if ui.add(kit::danger_button("Delete")).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                 }
             });
@@ -557,11 +560,12 @@ fn editor(app: &mut App, ctx: &egui::Context, v: &mut CronView) {
     let Some((idx, mut when, mut command)) = v.edit.take() else { return };
     let mut done = None;
     let now = v.table.result().and_then(|r| r.ok()).and_then(|t| t.now);
-    egui::Window::new(if idx.is_some() { "Edit task" } else { "New task" }).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-        ui.set_width(460.0);
+    crate::changes_page::modal(ctx, "cron-editor", |ui| {
+        kit::heading(ui, if idx.is_some() { "Edit task" } else { "New task" });
+        ui.add_space(4.0);
         ui.label("When");
         ui.horizontal(|ui| {
-            ui.add(kit::field(&mut when).desired_width(180.0).font(egui::TextStyle::Monospace));
+            ui.add(kit::field(&mut when).desired_width((ui.available_width() - 100.0).clamp(110.0, 180.0)).font(egui::TextStyle::Monospace));
             egui::ComboBox::from_id_salt("cron-presets").selected_text("Pick").show_ui(ui, |ui| {
                 for (name, spec) in PRESETS {
                     if ui.selectable_label(when == spec, name).clicked() {

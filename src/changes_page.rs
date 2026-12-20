@@ -322,7 +322,7 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
                 if ui.add(egui::Button::new(RichText::new("Undo anyway").strong().color(pal::on(pal::DANGER()))).fill(pal::DANGER()).min_size(Vec2::new(120.0, 32.0))).clicked() {
                     answer = Some(true);
                 }
-                if ui.add(egui::Button::new("Keep it").min_size(Vec2::new(100.0, 32.0))).clicked() {
+                if ui.add(egui::Button::new("Keep it").min_size(Vec2::new(100.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                 }
             });
@@ -345,7 +345,7 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
                 if ui.add(egui::Button::new(RichText::new("Forget").strong().color(pal::on(pal::DANGER()))).fill(pal::DANGER()).min_size(Vec2::new(100.0, 32.0))).clicked() {
                     answer = Some(true);
                 }
-                if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(100.0, 32.0))).clicked() {
+                if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(100.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                 }
             });
@@ -362,12 +362,17 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
     }
     let mut close = false;
     if let Some(d) = &app.pages.changes.diff {
+        let room = [
+            (ctx.content_rect().width() - 40.0).max(260.0),
+            (ctx.content_rect().height() - 40.0).max(200.0),
+        ];
         egui::Window::new("diff")
             .title_bar(false)
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(true)
-            .default_size([760.0_f32.min(ctx.content_rect().width() - 60.0), 520.0_f32.min(ctx.content_rect().height() * 0.8)])
+            .default_size([760.0_f32.min(room[0]), 520.0_f32.min(ctx.content_rect().height() * 0.8)])
+            .max_size(room)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -436,6 +441,14 @@ pub fn modal_open(ctx: &egui::Context) -> bool {
 
 pub fn modal(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut egui::Ui)) {
     let screen = ctx.content_rect();
+    let max_h = (screen.height() * 0.85 - 36.0).max(120.0);
+    modal_fixed(ctx, id, |ui| {
+        egui::ScrollArea::vertical().id_salt((id, "scroll")).max_height(max_h).min_scrolled_height(max_h).auto_shrink([false, true]).show(ui, add);
+    });
+}
+
+pub fn modal_fixed(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let screen = ctx.content_rect();
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("modal-shown"), pass));
     crate::a11y::backdrop(ctx, id, 130);
@@ -444,10 +457,10 @@ pub fn modal(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut egui::Ui)) {
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
-        .fixed_size([480.0_f32.min(screen.width() - 40.0), 0.0])
+        .fixed_size([480.0_f32.min((screen.width() - 40.0).max(240.0)), 0.0])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(egui::Frame::window(&ctx.global_style()).inner_margin(18.0).corner_radius(12.0))
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical().id_salt((id, "scroll")).max_height(screen.height() * 0.85 - 36.0).min_scrolled_height(screen.height() * 0.85 - 36.0).auto_shrink([false, true]).show(ui, add);
+            add(ui);
         });
 }

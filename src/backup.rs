@@ -597,11 +597,11 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         (false, None) => ui.label(RichText::new("The files are not encrypted: anyone who can open this folder can read them.").size(12.0).color(pal::MUTED())),
     };
     ui.add_space(10.0);
-    editor(app, ui);
     let running = app.pages.backups.running.lock().clone();
     let mut go: Option<BackupJob> = None;
     let mut restore_of: Option<BackupJob> = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        editor(app, ui);
         if app.vault.backups.is_empty() && app.pages.backups.edit.is_none() {
             ui.label(RichText::new("No backups yet. Click New backup, pick a server and Burrow finds its databases for you.").color(pal::MUTED()));
         }
@@ -665,13 +665,16 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(id) = app.pages.backups.delete.clone() {
         let mut answer = None;
-        egui::Window::new("Delete backup plan").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::changes_page::modal(ui.ctx(), "delete-backup-plan", |ui| {
+            kit::heading(ui, "Delete backup plan");
+            ui.add_space(4.0);
             ui.label("Burrow stops making these backups. Files already saved on this computer stay where they are.");
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("Delete").color(egui::Color32::WHITE)).fill(pal::DANGER())).clicked() {
+                if ui.add(kit::danger_button("Delete")).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                 }
             });
@@ -817,14 +820,15 @@ fn editor(app: &mut App, ui: &mut egui::Ui) {
             ui.end_row();
             if j.kind == BackupKind::Folder {
                 ui.label("Folder");
-                ui.add(kit::field(&mut j.target).hint_text("/var/www/uploads").desired_width(320.0));
+                let fw = (ui.available_width() - 16.0).clamp(140.0, 320.0);
+                ui.add(kit::field(&mut j.target).hint_text("/var/www/uploads").desired_width(fw));
                 ui.end_row();
             } else {
                 ui.label("Database");
-                ui.horizontal(|ui| {
-                    ui.add(kit::field(&mut j.target).hint_text("name").desired_width(160.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(kit::field(&mut j.target).hint_text("name").desired_width(150.0));
                     ui.label(RichText::new("container").color(pal::MUTED()));
-                    ui.add(kit::field(&mut j.container).hint_text("none").desired_width(140.0));
+                    ui.add(kit::field(&mut j.container).hint_text("none").desired_width(130.0));
                     if ui.add_enabled(!app.pages.backups.found.running() && !j.host_id.is_empty(), egui::Button::new(format!("{}  Find on server", icon::MAGNIFYING_GLASS))).clicked() {
                         find = true;
                     }
@@ -842,7 +846,8 @@ fn editor(app: &mut App, ui: &mut egui::Ui) {
             ui.add(egui::DragValue::new(&mut j.keep).range(1..=365).suffix(" newest copies"));
             ui.end_row();
             ui.label("Name");
-            ui.add(kit::field(&mut j.name).hint_text("shown in the list").desired_width(260.0));
+            let nw = (ui.available_width() - 16.0).clamp(140.0, 260.0);
+            ui.add(kit::field(&mut j.name).hint_text("shown in the list").desired_width(nw));
             ui.end_row();
         });
         if j.kind != BackupKind::Folder {
@@ -972,7 +977,7 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
             app.pages.backups.no_safety_copy = !safety;
         }
         ui.horizontal(|ui| {
-            if ui.add_enabled(pick.is_some() && !busy, egui::Button::new(RichText::new("Restore this copy").color(egui::Color32::WHITE)).fill(pal::DANGER())).clicked() {
+            if ui.add_enabled(pick.is_some() && !busy, kit::danger_button("Restore this copy")).clicked() {
                 go = true;
             }
             if ui.button(format!("{}  Other file...", icon::FILE)).clicked() {

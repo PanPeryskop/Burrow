@@ -50,7 +50,7 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
     let bar = egui::Frame::new().fill(if hovered || focused { pal::CARD() } else { pal::PANEL() }).stroke(bar_stroke).corner_radius(8.0).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("\u{E30C}").size(15.0).color(pal::MUTED()));
-            let w = ui.available_width() - 90.0;
+            let w = (ui.available_width() - 90.0).max(100.0);
             let r = ui.add(
                 egui::TextEdit::singleline(&mut app.search)
                     .hint_text("Find a server, or type user@address to connect")
@@ -205,12 +205,19 @@ pub(super) fn host_row(app: &mut App, ui: &mut egui::Ui, h: &Host, picked: bool)
         ui.painter().rect_stroke(rect, 6.0, (1.5, pal::ACCENT()), egui::StrokeKind::Inside);
     }
     let icon = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 6.0), Vec2::splat(28.0));
-    ui.painter().rect_filled(icon, 7.0, kit::host_color(h));
-    ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, h.initials(), egui::FontId::proportional(12.0), Color32::WHITE);
-    ui.painter().text(icon.right_center() + Vec2::new(12.0, -8.0), egui::Align2::LEFT_CENTER, h.display_name(), egui::FontId::proportional(14.0), pal::TEXT());
-    ui.painter().text(icon.right_center() + Vec2::new(12.0, 9.0), egui::Align2::LEFT_CENTER, h.target(), egui::FontId::proportional(11.5), pal::MUTED());
+    let bg = kit::host_color(h);
+    ui.painter().rect_filled(icon, 7.0, bg);
+    ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, h.initials(), egui::FontId::proportional(12.0), pal::on(bg));
     let last = if h.last_connected.is_empty() { "never".to_string() } else { h.last_connected.clone() };
-    ui.painter().text(rect.right_center() - Vec2::new(74.0, 0.0), egui::Align2::RIGHT_CENTER, format!("last: {last}"), egui::FontId::proportional(11.5), pal::MUTED());
+    let last_text = format!("last: {last}");
+    let last_font = egui::FontId::proportional(11.5);
+    let last_w = ui.painter().layout_no_wrap(last_text.clone(), last_font.clone(), pal::MUTED()).size().x;
+    let text_right = (rect.right() - 78.0 - last_w - 8.0).max(icon.right() + 40.0);
+    let text_clip = egui::Rect::from_min_max(egui::pos2(icon.right() + 8.0, rect.top()), egui::pos2(text_right, rect.bottom())).intersect(ui.clip_rect());
+    ui.painter().with_clip_rect(text_clip).text(icon.right_center() + Vec2::new(12.0, -8.0), egui::Align2::LEFT_CENTER, h.display_name(), egui::FontId::proportional(14.0), pal::TEXT());
+    ui.painter().with_clip_rect(text_clip).text(icon.right_center() + Vec2::new(12.0, 9.0), egui::Align2::LEFT_CENTER, h.target(), egui::FontId::proportional(11.5), pal::MUTED());
+    let last_clip = egui::Rect::from_min_max(egui::pos2(text_right + 4.0, rect.top()), egui::pos2(rect.right() - 70.0, rect.bottom())).intersect(ui.clip_rect());
+    ui.painter().with_clip_rect(last_clip).text(rect.right_center() - Vec2::new(74.0, 0.0), egui::Align2::RIGHT_CENTER, last_text, last_font, pal::MUTED());
     let mut buttons = ui.new_child(egui::UiBuilder::new().id_salt(("row-buttons", &h.id)).max_rect(egui::Rect::from_min_max(egui::pos2(rect.right() - 66.0, rect.top()), rect.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
     let more = kit::icon_toggle(&mut buttons, egui_phosphor::regular::DOTS_THREE_VERTICAL, false, Vec2::splat(26.0)).on_hover_text("More actions");
     let files = kit::icon_toggle(&mut buttons, egui_phosphor::regular::FOLDER, false, Vec2::splat(26.0)).on_hover_text("Browse files").clicked();

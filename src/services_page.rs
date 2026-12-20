@@ -325,12 +325,14 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     let list = listing.as_ref().and_then(|l| l.get(kind).clone());
     let mut close_logs = false;
     if let Some((k, n, text)) = &logs {
-        let max_h = (ui.available_height() - 140.0).max(180.0);
+        let max_h = (ui.available_height() - 140.0).max(120.0);
+        let min_h = 100.0_f32.min(max_h);
+        let def_h = (ui.available_height() * 0.42).clamp(min_h, max_h);
         egui::Panel::bottom(egui::Id::unique("services-logs"))
             .resizable(true)
-            .min_size(140.0)
+            .min_size(min_h)
             .max_size(max_h)
-            .default_size((ui.available_height() * 0.42).max(200.0))
+            .default_size(def_h)
             .frame(egui::Frame::new().fill(pal::BG()).inner_margin(egui::Margin { left: 0, right: 0, top: 12, bottom: 0 }))
             .show(ui, |ui| {
                 ui.set_min_height(ui.max_rect().height());

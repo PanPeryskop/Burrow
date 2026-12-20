@@ -68,10 +68,14 @@ pub(super) fn logs_page(app: &mut App, ui: &mut egui::Ui) {
             let color = app.vault.host_by_id(&e.host_id).map(kit::host_color).unwrap_or(pal::CARD_HOVER());
             let icon = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::splat(24.0));
             ui.painter().rect_filled(icon, 6.0, color);
-            ui.painter().text(rect.left_center() + Vec2::new(44.0, -7.0), egui::Align2::LEFT_CENTER, &e.label, egui::FontId::proportional(14.0), pal::TEXT());
+            let at_font = egui::FontId::proportional(12.0);
+            let at_w = ui.painter().layout_no_wrap(e.at.clone(), at_font.clone(), pal::MUTED()).size().x;
+            let text_right = (rect.right() - at_w - 22.0).max(rect.left() + 80.0);
+            let text_clip = egui::Rect::from_min_max(egui::pos2(rect.left() + 40.0, rect.top()), egui::pos2(text_right, rect.bottom())).intersect(ui.clip_rect());
+            ui.painter().with_clip_rect(text_clip).text(rect.left_center() + Vec2::new(44.0, -7.0), egui::Align2::LEFT_CENTER, &e.label, egui::FontId::proportional(14.0), pal::TEXT());
             let who = if e.by_agent { " · by an agent" } else { "" };
-            ui.painter().text(rect.left_center() + Vec2::new(44.0, 9.0), egui::Align2::LEFT_CENTER, format!("{} · {}{who}", e.kind, e.target), egui::FontId::proportional(11.5), pal::MUTED());
-            ui.painter().text(rect.right_center() - Vec2::new(12.0, 0.0), egui::Align2::RIGHT_CENTER, &e.at, egui::FontId::proportional(12.0), pal::MUTED());
+            ui.painter().with_clip_rect(text_clip).text(rect.left_center() + Vec2::new(44.0, 9.0), egui::Align2::LEFT_CENTER, format!("{} · {}{who}", e.kind, e.target), egui::FontId::proportional(11.5), pal::MUTED());
+            ui.painter().text(rect.right_center() - Vec2::new(12.0, 0.0), egui::Align2::RIGHT_CENTER, &e.at, at_font, pal::MUTED());
             if resp.clicked() {
                 connect = app.vault.host_by_id(&e.host_id).cloned();
             }

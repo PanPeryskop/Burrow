@@ -364,11 +364,16 @@ impl App {
         }
 
         if self.side_panel {
+            let avail = ui.available_width();
+            let base_min: f32 = if self.side_tab == 3 { 340.0 } else { 220.0 };
+            let min_w = base_min.min((avail * 0.45).max(180.0));
+            let max_w = (avail * 0.55).max(min_w);
+            let def_w: f32 = if kit::compact(ui.ctx()) { 250.0 } else { 280.0 };
             egui::Panel::right(egui::Id::unique("term-side"))
                 .resizable(true)
-                .min_size(if self.side_tab == 3 { 340.0 } else { 220.0 })
-                .max_size((ui.available_width() * 0.55).max(360.0))
-                .default_size(if kit::compact(ui.ctx()) { 250.0 } else { 280.0 })
+                .min_size(min_w)
+                .max_size(max_w)
+                .default_size(def_w.clamp(min_w, max_w))
                 .frame(egui::Frame::new().fill(pal::SIDEBAR()).inner_margin(12.0))
                 .show(ui, |ui| crate::pages::terminal_side(self, ui, &s));
         }
@@ -492,7 +497,8 @@ impl App {
             .fixed_pos(rect.right_top() + Vec2::new(-14.0, 10.0))
             .show(ui.ctx(), |ui| {
                 egui::Frame::new().fill(pal::CARD()).stroke((1.0, pal::ACCENT())).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_max_width((rect.width() - 36.0).max(200.0));
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("{}  Something on this server listens on port {port}.", egui_phosphor::regular::PLUGS)).color(pal::TEXT()));
                         open = ui.add(kit::primary_button("Open on this computer")).on_hover_text("Forward it through SSH and open it in your browser").clicked();
                         dismiss = ui.button(egui_phosphor::regular::X).on_hover_text("Dismiss").clicked();

@@ -131,13 +131,14 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
         ui.set_width(ui.available_width());
         kit::heading(ui, if ed.is_new { "New app" } else { "Edit app" });
         ui.add_space(6.0);
+        let field_w = (ui.available_width() - 140.0).clamp(160.0, 320.0);
         egui::Grid::new("app-form").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
             ui.label("Name");
-            ui.add(kit::field(&mut ed.app.name).hint_text("my-api").desired_width(320.0));
+            ui.add(kit::field(&mut ed.app.name).hint_text("my-api").desired_width(field_w));
             ui.end_row();
             ui.label("Server");
             let cur = hosts.iter().find(|(id, _)| *id == ed.app.host_id).map(|(_, n)| n.clone()).unwrap_or_else(|| "Pick a server".into());
-            egui::ComboBox::from_id_salt("app-host").width(320.0).selected_text(cur).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("app-host").width(field_w).selected_text(cur).show_ui(ui, |ui| {
                 for (id, n) in &hosts {
                     ui.selectable_value(&mut ed.app.host_id, id.clone(), n);
                 }
@@ -145,7 +146,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
             ui.end_row();
             ui.label("Project folder");
             ui.horizontal(|ui| {
-                ui.add(kit::field(&mut ed.app.local_path).hint_text("C:\\code\\my-api").desired_width(240.0));
+                ui.add(kit::field(&mut ed.app.local_path).hint_text("C:\\code\\my-api").desired_width((field_w - 86.0).max(110.0)));
                 if ui.button("Browse...").clicked() {
                     let fut = rfd::AsyncFileDialog::new().pick_folder();
                     app.pages.apps.pick_folder.start(&app.shared.rt, ui.ctx(), async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
@@ -153,7 +154,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
             });
             ui.end_row();
             ui.label("Type");
-            egui::ComboBox::from_id_salt("app-kind").width(320.0).selected_text(ed.app.kind.label()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("app-kind").width(field_w).selected_text(ed.app.kind.label()).show_ui(ui, |ui| {
                 for k in [AppKind::Auto, AppKind::Node, AppKind::Python, AppKind::Static, AppKind::Compose] {
                     ui.selectable_value(&mut ed.app.kind, k, k.label());
                 }
@@ -167,12 +168,16 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
             }
             ui.end_row();
             ui.label("Domain");
-            ui.add(kit::field(&mut ed.app.domain).hint_text("optional: app.example.com").desired_width(320.0));
+            ui.add(kit::field(&mut ed.app.domain).hint_text("optional: app.example.com").desired_width(field_w));
             ui.end_row();
         });
         ui.add_space(6.0);
         ui.label(RichText::new("Environment variables, one KEY=value per line").size(12.5).color(pal::MUTED()));
         ui.add(egui::TextEdit::multiline(&mut ed.env_text).font(egui::TextStyle::Monospace).desired_rows(3).desired_width(f32::INFINITY).hint_text("DATABASE_URL=postgres://..."));
+        let bad_env = ed.env_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim().is_empty())).count();
+        if bad_env > 0 {
+            ui.label(RichText::new(format!("{bad_env} line{} without KEY=value will be skipped.", if bad_env == 1 { "" } else { "s" })).size(11.5).color(pal::WARN()));
+        }
         egui::CollapsingHeader::new(RichText::new("Advanced").color(pal::MUTED())).id_salt("app-adv").show(ui, |ui| {
             egui::Grid::new("app-adv-grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 for (label, field, hint) in [
@@ -498,15 +503,18 @@ fn confirm_remove(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle)
     };
     let mut close = false;
     let mut go = false;
-    egui::Window::new("Remove app").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+    crate::changes_page::modal(ui.ctx(), "remove-app", |ui| {
+        kit::heading(ui, "Remove app");
+        ui.add_space(4.0);
         ui.label(format!("Stop “{}” on the server and remove it from Burrow?", a.name));
         ui.checkbox(&mut delete_files, "Also delete its files on the server");
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                close = true;
-            }
-            if ui.add(egui::Button::new(RichText::new("Remove").color(pal::on(pal::DANGER()))).fill(pal::DANGER())).clicked() {
+            if ui.add(kit::danger_button("Remove")).clicked() {
                 go = true;
+            }
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
             }
         });
     });
@@ -608,10 +616,15 @@ fn bar(ui: &mut egui::Ui, label: &str, frac: f32, detail: String) {
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), egui::Sense::hover());
     ui.painter().text(row.left_center(), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(12.5), pal::MUTED());
     ui.painter().text(row.right_center(), egui::Align2::RIGHT_CENTER, detail, egui::FontId::proportional(12.0), pal::TEXT());
-    let rect = egui::Rect::from_min_max(egui::pos2(row.left() + 62.0, row.center().y - 3.5), egui::pos2(row.right() - 134.0, row.center().y + 3.5));
-    ui.painter().rect_filled(rect, 3.5, pal::TOP());
-    if frac > 0.0 {
-        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new((rect.width() * frac).max(7.0), rect.height())), 3.5, color);
+    let left = row.left() + 62.0;
+    let right = row.right() - 134.0;
+    if right - left > 8.0 {
+        let rect = egui::Rect::from_min_max(egui::pos2(left, row.center().y - 3.5), egui::pos2(right, row.center().y + 3.5));
+        ui.painter().rect_filled(rect, 3.5, pal::TOP());
+        if frac > 0.0 {
+            let w = (rect.width() * frac).max(7.0).min(rect.width());
+            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(w, rect.height())), 3.5, color);
+        }
     }
 }
 
@@ -741,6 +754,7 @@ fn certs_card(app: &mut App, ui: &mut egui::Ui) {
         let watched: Vec<String> = app.vault.settings.watched_domains.clone();
         for d in &domains {
             let r = results.iter().find(|r| &r.domain == d);
+            let dom_w = (ui.available_width() * 0.36).clamp(110.0, 260.0);
             ui.horizontal(|ui| {
                 let (text, color) = match r {
                     None => ("not checked yet".to_string(), pal::MUTED()),
@@ -755,14 +769,10 @@ fn certs_card(app: &mut App, ui: &mut egui::Ui) {
                     },
                 };
                 ui.label(RichText::new("\u{25CF}").color(color));
-                ui.allocate_ui_with_layout(Vec2::new(260.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.set_width(260.0);
+                ui.allocate_ui_with_layout(Vec2::new(dom_w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_width(dom_w);
                     ui.add(egui::Label::new(RichText::new(d).monospace().size(12.5).color(pal::TEXT())).truncate());
                 });
-                ui.label(RichText::new(text).size(12.5).color(color));
-                if let Some(e) = r.and_then(|r| r.expires) {
-                    ui.label(RichText::new(crate::clock::text_of(e, "until %Y-%m-%d")).size(11.5).color(pal::MUTED()));
-                }
                 let from_app = app.vault.apps.iter().any(|a| crate::certs::clean_domain(&a.domain).map(|(h, _)| h) == crate::certs::clean_domain(d).map(|(h, _)| h));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if from_app {
@@ -770,6 +780,14 @@ fn certs_card(app: &mut App, ui: &mut egui::Ui) {
                     } else if watched.iter().any(|w| crate::certs::clean_domain(w).map(|(h, p)| if p == 443 { h } else { format!("{h}:{p}") }).as_deref() == Some(d.as_str())) && kit::ghost(ui, egui::Button::new(RichText::new("\u{00D7}").size(14.0)).frame(false)).on_hover_text("Stop watching").clicked() {
                         remove = Some(d.clone());
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let status = if let Some(e) = r.and_then(|r| r.expires) {
+                            format!("{text}  {}", crate::clock::text_of(e, "until %Y-%m-%d"))
+                        } else {
+                            text
+                        };
+                        ui.add(egui::Label::new(RichText::new(status).size(12.5).color(color)).truncate());
+                    });
                 });
             });
         }

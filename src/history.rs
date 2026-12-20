@@ -281,12 +281,14 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             ui.vertical_centered(|ui| ui.label(RichText::new("Nothing noted in this time.").color(pal::MUTED())));
             return;
         }
-        let row = ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
-        let height = ((room.y.min(470.0) - ui.min_rect().height()) / 3.0 - row).clamp(48.0, 130.0);
-        for (what, title) in [(What::Cpu, "CPU load"), (What::Memory, "Memory"), (What::Disk, "Disk")] {
-            let points: Vec<(i64, f32)> = shown.iter().map(|s| (s.at, s.share(what))).collect();
-            chart(ui, title, &points, (from, now), v.days, height);
-        }
+        egui::ScrollArea::vertical().id_salt("history-charts").auto_shrink([false, false]).show(ui, |ui| {
+            let row = ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
+            let height = ((room.y.min(470.0) - ui.min_rect().height()) / 3.0 - row).clamp(56.0, 130.0);
+            for (what, title) in [(What::Cpu, "CPU load"), (What::Memory, "Memory"), (What::Disk, "Disk")] {
+                let points: Vec<(i64, f32)> = shown.iter().map(|s| (s.at, s.share(what))).collect();
+                chart(ui, title, &points, (from, now), v.days, height);
+            }
+        });
     });
     if save {
         let name = format!("{}-load.csv", v.host.display_name());
