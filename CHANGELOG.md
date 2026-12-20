@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased
+
+Anything that could get in your way is off until you turn it on in Settings.
+
+### Safer
+- Choose your own master password, and lock Burrow after a while without use or with Ctrl+Shift+L. On Windows you can unlock it with Windows Hello. You decide whether AI agents may keep working while it is locked.
+- Encrypted backups. Your recovery key opens them, also without Burrow, with the free `age` program.
+- Log in with an SSH certificate or a hardware key (FIDO2), and share your SSH agent with a server you trust.
+- Give an agent full access to one server for 30 minutes, 2 hours or longer, and choose per server when it has to ask.
+- **Only let them plan**: agents prepare changes, and nothing happens until you run them on the Changes page.
+- Firewall rules and user accounts can be changed on the Security page. Burrow logs in again after a change and puts the old setting back if it can't.
+
+### Terminal
+- Open your last tabs again after a start, or save a set of terminals, files and tunnels as a workspace.
+- Up to four terminals in one tab, also from different servers.
+- Commands you used before show up in gray after the cursor. The right arrow accepts them.
+- Mark where each command starts and ends: copy the output with one click, jump between commands, see how long each took and which failed.
+- A notification when a long command finishes in a tab you are not looking at.
+- Record a terminal and play it again. Passwords and tokens Burrow recognizes are hidden before anything is saved.
+- Change the keyboard shortcuts in Settings > Terminal.
+
+### Files
+- Open and save files that need root. Burrow asks for your sudo password and never saves it.
+- Compare two folders, also on two servers, and copy only the differences.
+- See pictures, the end of a log, CSV tables and JSON without downloading them.
+
+### Servers
+- **Logs**: many files, services, containers and pm2 apps from many servers in one live list.
+- Load, memory and disk over time, and how many days are left before a disk is full.
+- Compare the state of two servers.
+- Docker: a shell in a container, images, volumes, Compose projects and cleaning up.
+- Look into PostgreSQL and MySQL databases: tables, rows, questions in SQL and export to CSV. Burrow only reads there.
+- Tunnels the other way round, to show on a server something that runs on your computer.
+- **Dates**: when certificates and domains end and which keys are old, with export to your calendar.
+- A status page made of the servers and apps you pick, as one HTML file you can deploy.
+
+### Apps
+- See which files will change before you deploy.
+- Deploy a git branch as a separate preview, and have it removed after a few days.
+- Run a command before and after the new version starts, and make a backup first. When one of them fails before the start, the old version stays.
+
+### Automation
+- Scenarios: several commands one after another, with a check after each step and a question before the risky ones. Save one as a Markdown guide.
+- Run a snippet every few hours and hear about it only when its output changes.
+- `burrow list`, `burrow ssh web`, `burrow files web` and `burrow run web "uptime"` in any console, and `burrow://` links that open a server from your notes.
+
+### Moving in and sharing
+- Take servers from PuTTY, WinSCP, Termius, Ansible and Tailscale, and let the normal `ssh` command know the servers you keep in Burrow.
+- Sync through a folder kept by Syncthing, OneDrive or Dropbox, for computers that are not on the same network.
+- Share chosen servers with a team through a git repository or a shared folder. Everyone has their own key, and your passwords stay yours unless you share them.
+- The first start shows three steps: take your servers, add one and check its connection, connect an AI assistant.
+
+### For everyone
+- Everything works from the keyboard, and the place you are at is clearly marked. Ctrl+F6 takes the keyboard out of a terminal and back.
+- Screen readers get the names of buttons, fields and lists, the text of a terminal and messages as they appear.
+- A new theme, **High contrast**.
+
+### Fixed
+- Programs given with their full name, such as `cmd.exe`, are found.
+- A copy installed with Scoop no longer tries to update itself around Scoop.
+
 ## 1.0.0
 
 ### Your data is encrypted on every system
@@ -44,7 +105,7 @@
 
 ### Agents
 - Agents ask before risky actions on new installs. If you use the old default, **Never ask**, Burrow shows a question once after the update and you choose how it should work.
-- Agents can read and write- Agents can read and write files on your computer only in folders you allow, your downloads, temporary files and the folders of your apps. For other places Burrow asks, and folders with keys, passwords or startup programs are always off limits.
+- Agents can read and write files on your computer only in folders you allow, your downloads, temporary files and the folders of your apps. For other places Burrow asks, and folders with keys, passwords or startup programs are always off limits.
 - A server you blocked for agents stays blocked, also when an agent adds it again under another name.
 - The approval window shows the whole command and marks production servers.
 - Many more kinds of passwords and tokens are hidden from logs and from the AI helper.
