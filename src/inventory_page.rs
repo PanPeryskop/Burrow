@@ -13,6 +13,7 @@ pub struct InventoryState {
     pub compare: Option<usize>,
     pub filter: String,
     history: Option<(String, Vec<Snapshot>)>,
+    other: Option<(String, Option<Snapshot>)>,
     scan: Arc<Mutex<Scan>>,
 }
 
@@ -61,6 +62,56 @@ fn section(ui: &mut egui::Ui, id: &str, title: String, open: bool, add: impl FnO
         ui.add_space(2.0);
         add(ui);
         ui.add_space(4.0);
+    });
+}
+
+fn change_list(ui: &mut egui::Ui, changes: &[Change]) {
+    let mut area = "";
+    for c in changes {
+        if c.area != area {
+            area = c.area;
+            ui.add_space(4.0);
+            ui.label(RichText::new(area).size(12.0).strong().color(pal::MUTED()));
+        }
+        let (sym, color) = change_icon(c.kind);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(sym).monospace().strong().color(color));
+            ui.label(RichText::new(&c.text).monospace().size(12.0).color(pal::TEXT()));
+        });
+    }
+}
+
+fn versus_card(st: &mut InventoryState, ui: &mut egui::Ui, hosts: &[Host], host: &Host, cur: &Snapshot) {
+    kit::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let chosen = st.other.as_ref().and_then(|(id, _)| hosts.iter().find(|h| h.id == *id)).filter(|h| h.id != host.id).cloned();
+        ui.horizontal(|ui| {
+            kit::heading(ui, "Compare with another server");
+            egui::ComboBox::from_id_salt("inventory-other").selected_text(chosen.as_ref().map_or("Pick a server".into(), |h| h.display_name())).show_ui(ui, |ui| {
+                for h in hosts.iter().filter(|h| h.id != host.id) {
+                    if ui.selectable_label(chosen.as_ref().is_some_and(|c| c.id == h.id), h.display_name()).clicked() {
+                        st.other = Some((h.id.clone(), inventory::load(&h.id).pop()));
+                    }
+                }
+            });
+            if chosen.is_some() && ui.button("Clear").clicked() {
+                st.other = None;
+            }
+        });
+        let Some(h) = chosen else { return };
+        match st.other.as_ref().and_then(|o| o.1.as_ref()) {
+            None => {
+                ui.label(RichText::new(format!("{} was not scanned yet. Pick it above and click Scan now.", h.display_name())).size(12.5).color(pal::WARN()));
+            }
+            Some(other) => {
+                ui.label(RichText::new(format!("Scans from {} and {}. The sign + is only on {}, - is only on {}, ~ differs (first {}, then {}).", crate::changes_page::when(&cur.at), crate::changes_page::when(&other.at), h.display_name(), host.display_name(), host.display_name(), h.display_name())).size(12.0).color(pal::MUTED()));
+                let found = inventory::versus(cur, other);
+                if found.is_empty() {
+                    ui.label(RichText::new(format!("{}  No differences.", icon::CHECK)).color(pal::OK()));
+                }
+                egui::ScrollArea::vertical().id_salt("inventory-versus").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| change_list(ui, &found));
+            }
+        }
     });
 }
 
@@ -141,6 +192,7 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
     };
     if let Some((hid, r)) = done {
         app.pages.inventory.history = None;
+        app.pages.inventory.other = None;
         app.pages.inventory.compare = None;
         match r {
             Ok(()) => app.toast("Scan finished", true),
@@ -164,7 +216,7 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
             for h in &hosts {
                 ui.selectable_value(&mut pick, h.id.clone(), h.display_name());
             }
-        });
+        }).response.on_hover_text("Server");
         if ui.add_enabled(!busy, kit::primary_button(&format!("{}  Scan now", icon::MAGNIFYING_GLASS))).clicked() {
             scan = true;
         }
@@ -211,25 +263,34 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
     };
     ui.add_space(10.0);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-            let stat = |ui: &mut egui::Ui, label: &str, value: String| {
-                egui::Frame::new().fill(pal::CARD()).corner_radius(10.0).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_min_width(120.0);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new(label).size(11.5).color(pal::MUTED()));
-                        ui.label(RichText::new(value).strong().size(15.0).color(pal::TEXT()));
+        let before = ui.spacing().item_spacing;
+        let stats = [
+            ("System", if cur.os.is_empty() { "unknown".into() } else { cur.os.clone() }),
+            ("Kernel", cur.kernel.clone()),
+            ("Uptime", cur.uptime.trim_start_matches("up ").to_string()),
+            ("Open ports", cur.ports.len().to_string()),
+            ("Services", cur.services.len().to_string()),
+            ("Packages", cur.packages.len().to_string()),
+        ];
+        let room = ui.available_width();
+        let columns = if room > 900.0 { 6 } else { 3 };
+        let width = (room - 10.0 * (columns - 1) as f32) / columns as f32;
+        ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+        for row in stats.chunks(columns) {
+            ui.horizontal(|ui| {
+                for (label, value) in row {
+                    egui::Frame::new().fill(pal::CARD()).corner_radius(10.0).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(width - 28.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(*label).size(11.5).color(pal::MUTED()));
+                            ui.add(egui::Label::new(RichText::new(value).strong().size(15.0).color(pal::TEXT())).truncate());
+                        });
                     });
-                });
-            };
-            stat(ui, "System", if cur.os.is_empty() { "unknown".into() } else { cur.os.clone() });
-            stat(ui, "Kernel", cur.kernel.clone());
-            stat(ui, "Uptime", cur.uptime.trim_start_matches("up ").to_string());
-            stat(ui, "Open ports", cur.ports.len().to_string());
-            stat(ui, "Services", cur.services.len().to_string());
-            stat(ui, "Packages", cur.packages.len().to_string());
-        });
+                }
+            });
+        }
+        ui.spacing_mut().item_spacing = before;
         ui.add_space(12.0);
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -257,20 +318,12 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new(format!("{}  Nothing changed.", icon::CHECK)).color(pal::OK()));
                 return;
             }
-            let mut area = "";
-            for c in &changes {
-                if c.area != area {
-                    area = c.area;
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(area).size(12.0).strong().color(pal::MUTED()));
-                }
-                let (sym, color) = change_icon(c.kind);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(sym).monospace().strong().color(color));
-                    ui.label(RichText::new(&c.text).monospace().size(12.0).color(pal::TEXT()));
-                });
-            }
+            change_list(ui, &changes);
         });
+        if hosts.len() > 1 {
+            ui.add_space(12.0);
+            versus_card(&mut app.pages.inventory, ui, &hosts, &host, &cur);
+        }
         ui.add_space(12.0);
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());

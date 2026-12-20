@@ -2,7 +2,7 @@ use crate::app::App;
 use crate::bundle::{self, Contents, Part};
 use crate::job::Job;
 use crate::ui::{self as kit, pal};
-use egui::{Color32, RichText, Vec2};
+use egui::{RichText, Vec2};
 use egui_phosphor::regular as icon;
 use std::collections::HashSet;
 
@@ -270,7 +270,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let label = if replace { "Replace" } else { "Import" };
-                    let button = if replace { egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(pal::DANGER()) } else { kit::primary_button(label) };
+                    let button = if replace { egui::Button::new(RichText::new(label).strong().color(pal::on(pal::DANGER()))).fill(pal::DANGER()) } else { kit::primary_button(label) };
                     if ui.add_enabled(!parts.is_empty(), button.min_size(Vec2::new(110.0, 32.0))).clicked() {
                         if replace && !confirm {
                             confirm = true;

@@ -32,6 +32,41 @@ pub fn ready() -> bool {
     CTX.get().is_some()
 }
 
+static TOUCH: AtomicU64 = AtomicU64::new(0);
+
+pub struct Touch;
+
+pub fn touching() -> Touch {
+    TOUCH.fetch_add(1, Ordering::Relaxed);
+    if let Some(ctx) = CTX.get() {
+        ctx.request_repaint();
+    }
+    Touch
+}
+
+impl Drop for Touch {
+    fn drop(&mut self) {
+        TOUCH.fetch_sub(1, Ordering::Relaxed);
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn touch_hint(ctx: &egui::Context) {
+    if TOUCH.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    egui::Area::new(egui::Id::unique("touch-key")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).show(ctx, |ui| {
+        kit::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(format!("{}  Touch your security key to log in", egui_phosphor::regular::FINGERPRINT)).strong().color(pal::TEXT()));
+            });
+        });
+    });
+}
+
 struct Remove(u64);
 
 impl Drop for Remove {
@@ -91,6 +126,7 @@ pub struct Input {
 }
 
 pub fn window(ctx: &egui::Context, input: &mut Input) {
+    touch_hint(ctx);
     let Some((id, question)) = QUEUE.lock().first().map(|p| (p.id, p.question.clone())) else { return };
     let fresh = input.id != id;
     if fresh {

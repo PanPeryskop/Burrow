@@ -81,7 +81,8 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     }
     let mut open = true;
     let mut action: Option<(Found, bool)> = None;
-    egui::Window::new(format!("{}  Databases on {}", icon::DATABASE, v.host.display_name())).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).default_width(560.0).show(ctx, |ui| {
+    let mut browse: Option<Found> = None;
+    egui::Window::new(format!("{}  Databases on {}", icon::DATABASE, v.host.display_name())).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(600.0).show(ctx, |ui| {
         if v.found.running() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -115,7 +116,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         if ui.button(format!("{}  Use on this computer", icon::PLUGS_CONNECTED)).on_hover_text("Open a tunnel so database apps on this computer (DBeaver, TablePlus, pgAdmin) can connect").clicked() {
                             action = Some((f.clone(), false));
                         }
-                        if ui.button(format!("{}  Open in terminal", icon::TERMINAL_WINDOW)).clicked() {
+                        if ui.button(format!("{}  Browse", icon::TABLE)).on_hover_text("Look at the tables here. Reading only.").clicked() {
+                            browse = Some(f.clone());
+                        }
+                        if ui.button(format!("{}  Terminal", icon::TERMINAL_WINDOW)).on_hover_text("Open the database in a terminal").clicked() {
                             action = Some((f.clone(), true));
                         }
                     });
@@ -136,6 +140,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             ui.add_space(4.0);
         }
     });
+    if let Some(f) = browse {
+        crate::dbbrowse::open(app, &v.host, &f);
+        return;
+    }
     if let Some((f, term)) = action {
         let h = v.host.clone();
         if term {

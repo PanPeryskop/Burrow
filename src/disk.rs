@@ -207,9 +207,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     }
     egui::Window::new(format!("{}  Disk usage on {}", icon::HARD_DRIVES, v.host.display_name()))
         .open(&mut open)
-        .pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center())
-        .default_size([760.0_f32.min(ctx.screen_rect().width() * 0.85), 600.0_f32.min(ctx.screen_rect().height() * 0.78)])
-        .max_height(ctx.screen_rect().height() * 0.85)
+        .pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center())
+        .default_size([760.0_f32.min(ctx.content_rect().width() * 0.85), 600.0_f32.min(ctx.content_rect().height() * 0.78)])
+        .max_height(ctx.content_rect().height() * 0.85)
         .min_width(480.0)
         .collapsible(false)
         .show(ctx, |ui| {
@@ -287,21 +287,21 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     if resp.clicked() && it.dir {
                         go = Some(full.clone());
                     }
-                    resp.context_menu(|ui| {
+                    crate::ui::context_menu(&resp, |ui| {
                         if ui.button(format!("{}  Open in files", icon::FOLDER_OPEN)).clicked() {
                             files_at = Some(if it.dir { full.clone() } else { l.path.clone() });
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Copy path").clicked() {
                             ui.ctx().copy_text(full.clone());
-                            ui.close_menu();
+                            ui.close();
                         }
                         let blocked = protected(&full);
                         let del = ui.add_enabled(!blocked, egui::Button::new(RichText::new(format!("{}  Delete...", icon::TRASH)).color(pal::DANGER())));
                         let del = if blocked { del.on_disabled_hover_text("Burrow does not delete system folders from here") } else { del };
                         if del.clicked() {
                             v.confirm = Some((format!("Delete {full} ({})?", job::human(it.bytes)), format!("{SUDO}$S rm -rf -- {}", shell_quote(&full))));
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 }

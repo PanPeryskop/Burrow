@@ -6,7 +6,7 @@ use crate::ssh::{self, ActiveForward, AppEvent, SessState, TermSession};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 pub enum UiRequest {
     FocusSession(u64),
     OpenSftp(String),
+    Link(crate::links::Link, bool),
 }
 
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(180);
@@ -51,7 +52,13 @@ pub struct Shared {
     pub scrollback: AtomicUsize,
     pub bridge_port: Mutex<Option<u16>>,
     pub approvals: Mutex<Vec<Approval>>,
+    pub locked: AtomicU8,
 }
+
+pub const UNLOCKED: u8 = 0;
+pub const LOCKED: u8 = 1;
+pub const LOCKED_WITHOUT_AGENTS: u8 = 2;
+const LOCKED_TEXT: &str = "Burrow is locked. Ask the user to unlock it.";
 
 impl Shared {
     pub fn open_session(self: &Arc<Self>, host: Host, vault: Vault, by_agent: bool, initial: Option<String>, tmux: Option<String>) -> Arc<TermSession> {
@@ -98,6 +105,7 @@ impl Shared {
         let mut v = self.sessions.lock();
         if let Some(pos) = v.iter().position(|s| s.id == id) {
             let s = v.remove(pos);
+            crate::record::stop(&s);
             let _ = s.tx.send(ssh::TermCmd::Close);
         }
     }
@@ -272,9 +280,21 @@ pub fn wait_idle(s: &TermSession, before: u64, idle: Duration, timeout: Duration
 }
 
 fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
+    let closed = shared.locked.load(Ordering::Relaxed) == LOCKED_WITHOUT_AGENTS;
     match method {
+        "locked" => Ok(json!(closed)),
+        "open_link" => {
+            let link = crate::links::Link::parse(p["link"].as_str().unwrap_or(""))?;
+            shared.requests.lock().push(UiRequest::Link(link, p["trusted"].as_bool() == Some(true)));
+            shared.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            shared.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            shared.ctx.request_repaint();
+            Ok(json!({}))
+        }
+        _ if closed => Err(anyhow!(LOCKED_TEXT)),
         "vault_key" => Ok(json!(crate::vault_key::for_other_process()?)),
         "status" => Ok(json!({
+            "locked": shared.locked.load(Ordering::Relaxed) != UNLOCKED,
             "app": model::APP_NAME,
             "open_terminals": shared.sessions.lock().len(),
             "active_forwards": shared.forwards.lock().iter().filter(|f| f.running.load(Ordering::Relaxed)).count(),
@@ -421,6 +441,13 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
         }
         _ => Err(anyhow!("unknown method {method}")),
     }
+}
+
+pub fn refuse_when_locked() -> Result<()> {
+    if bridge_call("locked", json!({})).is_ok_and(|v| v.as_bool() == Some(true)) {
+        bail!(LOCKED_TEXT);
+    }
+    Ok(())
 }
 
 /// Client side, used by the MCP server process.

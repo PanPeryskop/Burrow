@@ -167,7 +167,7 @@ fn blob_dir(id: &str) -> PathBuf {
 }
 
 pub fn new_session_id() -> String {
-    format!("{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), &uuid::Uuid::new_v4().simple().to_string()[..6])
+    format!("{}-{}", crate::clock::text("%Y%m%d-%H%M%S"), &uuid::Uuid::new_v4().simple().to_string()[..6])
 }
 
 pub fn save_session(s: &Session) -> Result<()> {
@@ -276,9 +276,7 @@ pub fn forget_local(id: &str) {
 }
 
 pub fn expired(s: &Session) -> bool {
-    chrono::NaiveDateTime::parse_from_str(&s.started, "%Y-%m-%d %H:%M:%S")
-        .map(|t| (chrono::Local::now().naive_local() - t).num_days() >= KEEP_DAYS)
-        .unwrap_or(false)
+    crate::clock::seconds_since(&s.started).is_some_and(|t| t >= (KEEP_DAYS * crate::clock::DAY) as f32)
 }
 
 pub struct Recorder {

@@ -13,7 +13,7 @@ pub fn new_id() -> String {
 }
 
 pub fn now() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    crate::clock::text("%Y-%m-%d %H:%M:%S")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -27,6 +27,7 @@ pub struct Host {
     pub password: String,
     pub key_id: String,
     pub use_agent: bool,
+    pub forward_agent: bool,
     pub group: String,
     pub tags: Vec<String>,
     pub color: [u8; 3],
@@ -37,6 +38,8 @@ pub struct Host {
     /// Whether AI agents (MCP) may use this host.
     pub agent_access: bool,
     pub agent_read_only: bool,
+    pub agent_full_until: i64,
+    pub agent_confirm: Option<ConfirmLevel>,
     pub keepalive_secs: u32,
     /// Saved host to tunnel through (ProxyJump), by id. Empty: connect directly.
     pub jump_host: String,
@@ -57,6 +60,7 @@ impl Default for Host {
             password: String::new(),
             key_id: String::new(),
             use_agent: false,
+            forward_agent: false,
             group: String::new(),
             tags: vec![],
             color: [88, 140, 255],
@@ -65,6 +69,8 @@ impl Default for Host {
             favorite: false,
             agent_access: true,
             agent_read_only: false,
+            agent_full_until: 0,
+            agent_confirm: None,
             keepalive_secs: 30,
             jump_host: String::new(),
             last_connected: String::new(),
@@ -163,6 +169,7 @@ pub struct SshKey {
     pub public_key: String,
     pub fingerprint: String,
     pub created: String,
+    pub certificate: String,
 }
 
 impl Default for SshKey {
@@ -173,6 +180,7 @@ impl Default for SshKey {
             private_key: String::new(),
             passphrase: String::new(),
             public_key: String::new(),
+            certificate: String::new(),
             fingerprint: String::new(),
             created: now(),
         }
@@ -188,6 +196,7 @@ pub struct Snippet {
     pub description: String,
     pub tags: Vec<String>,
     pub stop_on_error: bool,
+    pub timer: crate::timed::Timer,
 }
 
 pub fn snippet_params(cmd: &str) -> Vec<(String, String)> {
@@ -257,6 +266,7 @@ impl Default for Snippet {
             description: String::new(),
             tags: vec![],
             stop_on_error: false,
+            timer: Default::default(),
         }
     }
 }
@@ -267,6 +277,7 @@ pub enum ForwardKind {
     Local,
     /// Local SOCKS5 proxy that tunnels everything through the server.
     Dynamic,
+    Remote,
 }
 
 impl ForwardKind {
@@ -274,6 +285,7 @@ impl ForwardKind {
         match self {
             ForwardKind::Local => "Local",
             ForwardKind::Dynamic => "Dynamic (SOCKS)",
+            ForwardKind::Remote => "Remote",
         }
     }
 }
@@ -316,6 +328,7 @@ impl PortForward {
                 self.bind_address, self.bind_port, self.dest_host, self.dest_port
             ),
             ForwardKind::Dynamic => format!("SOCKS5 on {}:{}", self.bind_address, self.bind_port),
+            ForwardKind::Remote => format!("server {}:{} → this computer {}:{}", self.bind_address, self.bind_port, self.dest_host, self.dest_port),
         }
     }
 }
@@ -341,7 +354,7 @@ pub struct HistoryEntry {
     pub by_agent: bool,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum ConfirmLevel {
     #[default]
     Off,
@@ -401,6 +414,8 @@ pub struct AgentSettings {
     pub allow_app_control: bool,
     pub allow_deploy: bool,
     pub folders: Vec<String>,
+    pub per_server: bool,
+    pub dry_run: bool,
 }
 
 impl Default for AgentSettings {
@@ -416,6 +431,8 @@ impl Default for AgentSettings {
             allow_app_control: true,
             allow_deploy: true,
             folders: vec![],
+            per_server: false,
+            dry_run: false,
         }
     }
 }
@@ -502,6 +519,111 @@ pub struct Settings {
     pub offer_forwards: bool,
     pub alerts: AlertSettings,
     pub backup_dir: String,
+    pub check_domain_dates: bool,
+    pub status_page: StatusPage,
+    pub log_sources: Vec<LogSource>,
+    pub lock: LockSettings,
+    pub shortcuts: std::collections::BTreeMap<String, String>,
+    pub start_tabs: StartTabs,
+    pub workspaces: Vec<crate::workspace::Workspace>,
+    pub tell_when_done: bool,
+    pub done_after_secs: u32,
+    pub suggest_commands: bool,
+    pub command_blocks: bool,
+    pub record_terminals: bool,
+    pub record_production: bool,
+    pub console: ConsoleSettings,
+    pub team: TeamSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct TeamMember {
+    pub id: String,
+    pub name: String,
+    pub to: String,
+    pub verify: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct TeamSettings {
+    pub on: bool,
+    pub folder: String,
+    pub name: String,
+    pub id: String,
+    pub open_key: String,
+    pub sign_key: String,
+    pub members: Vec<TeamMember>,
+    pub removed: Vec<String>,
+    pub groups: Vec<String>,
+    pub passwords: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ConsoleSettings {
+    pub run: bool,
+    pub links: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct LockSettings {
+    pub after_mins: u32,
+    pub hello: bool,
+    pub agents_continue: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum StartTabs {
+    #[default]
+    Offer,
+    Reopen,
+    Nothing,
+}
+
+impl StartTabs {
+    pub fn label(self) -> &'static str {
+        match self {
+            StartTabs::Offer => "Offer to reopen the last tabs",
+            StartTabs::Reopen => "Reopen the last tabs",
+            StartTabs::Nothing => "Start empty",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum LogKind {
+    #[default]
+    File,
+    Systemd,
+    Docker,
+    Pm2,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct LogSource {
+    pub id: String,
+    pub host_id: String,
+    pub kind: LogKind,
+    pub name: String,
+    pub on: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StatusPage {
+    pub title: String,
+    pub items: Vec<String>,
+    pub app_id: String,
+}
+
+impl Default for StatusPage {
+    fn default() -> Self {
+        StatusPage { title: "Status".into(), items: vec![], app_id: String::new() }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -570,6 +692,10 @@ pub struct SyncSettings {
     pub password: String,
     pub auto: bool,
     pub addresses: Vec<String>,
+    pub folder_on: bool,
+    pub folder: String,
+    pub folder_id: String,
+    pub folder_password: String,
 }
 
 impl Default for Settings {
@@ -600,9 +726,24 @@ impl Default for Settings {
             watched_domains: vec![],
             sync: SyncSettings::default(),
             remember_commands: true,
+            suggest_commands: true,
+            command_blocks: false,
+            record_terminals: false,
+            record_production: false,
+            console: ConsoleSettings::default(),
+            team: TeamSettings::default(),
             offer_forwards: true,
             alerts: AlertSettings::default(),
             backup_dir: String::new(),
+            check_domain_dates: false,
+            status_page: StatusPage::default(),
+            log_sources: vec![],
+            lock: LockSettings::default(),
+            shortcuts: Default::default(),
+            start_tabs: StartTabs::default(),
+            workspaces: vec![],
+            tell_when_done: true,
+            done_after_secs: 30,
         }
     }
 }
@@ -613,14 +754,44 @@ pub struct Vault {
     pub hosts: Vec<Host>,
     pub keys: Vec<SshKey>,
     pub snippets: Vec<Snippet>,
+    pub scenarios: Vec<crate::scenarios::Scenario>,
     pub forwards: Vec<PortForward>,
     pub known_hosts: Vec<KnownHost>,
     pub history: Vec<HistoryEntry>,
     pub apps: Vec<AppDef>,
     pub settings: Settings,
     pub backups: Vec<BackupJob>,
+    pub backup_lock: BackupLock,
     #[serde(skip)]
     pub broken: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BackupLock {
+    pub on: bool,
+    pub keys: Vec<String>,
+}
+
+impl BackupLock {
+    pub fn current(&self) -> Option<&str> {
+        self.keys.first().map(|k| k.as_str()).filter(|_| self.on)
+    }
+
+    pub fn add(&mut self, key: String) {
+        self.keys.retain(|k| *k != key);
+        self.keys.insert(0, key);
+    }
+
+    pub fn merged(base: &BackupLock, ours: BackupLock, theirs: BackupLock) -> BackupLock {
+        let (mut first, second) = if ours == *base { (theirs, ours) } else { (ours, theirs) };
+        for k in second.keys {
+            if !first.keys.contains(&k) {
+                first.keys.push(k);
+            }
+        }
+        first
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -722,6 +893,12 @@ pub struct AppDef {
     pub current_release: String,
     pub last_deploy: String,
     pub last_status: String,
+    pub before_command: String,
+    pub after_command: String,
+    pub backup_first: String,
+    pub branch: String,
+    pub preview_of: String,
+    pub remove_at: i64,
 }
 
 impl Default for AppDef {
@@ -745,6 +922,12 @@ impl Default for AppDef {
             current_release: String::new(),
             last_deploy: String::new(),
             last_status: String::new(),
+            before_command: String::new(),
+            after_command: String::new(),
+            backup_first: String::new(),
+            branch: String::new(),
+            preview_of: String::new(),
+            remove_at: 0,
         }
     }
 }
@@ -817,7 +1000,7 @@ pub fn keep_vault_copy(why: &str) -> Result<()> {
     let dir = data_dir().join("vault-copies");
     std::fs::create_dir_all(&dir)?;
     crate::secure::restrict_dir(&dir);
-    crate::secure::write_private(&dir.join(format!("vault-{why}-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"))), &data)?;
+    crate::secure::write_private(&dir.join(format!("vault-{why}-{}.json", crate::clock::text("%Y%m%d-%H%M%S"))), &data)?;
     let start = format!("vault-{why}-");
     let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)?.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&start))).collect();
     old.sort();
@@ -839,6 +1022,28 @@ pub fn limit_like(others: &[Host], h: &mut Host) {
         h.agent_read_only |= o.agent_read_only;
         h.production |= o.production;
     }
+}
+
+pub fn agent_view(v: &Vault, h: &Host) -> Host {
+    let now = crate::clock::unix();
+    let timed = |h: &Host| {
+        let mut h = h.clone();
+        if v.settings.agent.per_server && h.agent_full_until > now {
+            h.agent_read_only = false;
+        }
+        h
+    };
+    let mut out = timed(h);
+    limit_like(&v.hosts.iter().map(timed).collect::<Vec<_>>(), &mut out);
+    out
+}
+
+pub fn confirm_level(v: &Vault, h: &Host) -> ConfirmLevel {
+    let all = v.settings.agent.confirm;
+    if !v.settings.agent.per_server {
+        return all;
+    }
+    v.hosts.iter().filter(|o| o.id != h.id && same_address(o, h)).chain([h]).map(|o| o.agent_confirm.unwrap_or(all)).max().unwrap_or(all)
 }
 
 pub struct VaultLock(#[allow(dead_code)] Option<std::fs::File>);
@@ -867,7 +1072,7 @@ fn keep_damaged_copy(p: &std::path::Path) {
     let first = p.with_extension("damaged.json");
     let target = match std::fs::read(&first) {
         Ok(old) if old == data => return,
-        Ok(_) => p.with_extension(format!("damaged-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"))),
+        Ok(_) => p.with_extension(format!("damaged-{}.json", crate::clock::text("%Y%m%d-%H%M%S"))),
         Err(_) => first,
     };
     if !target.exists() {
@@ -1058,88 +1263,6 @@ impl Vault {
             h.connect_count += 1;
         }
     }
-
-    /// Parse an OpenSSH client config (~/.ssh/config) and add the hosts it lists.
-    pub fn import_ssh_config(&mut self, text: &str) -> usize {
-        let mut added = 0;
-        let mut cur: Option<Host> = None;
-        let flush = |h: Option<Host>, v: &mut Vault| {
-            if let Some(h) = h {
-                if !h.address.is_empty() && !h.label.contains('*') && v.find_host(&h.label).is_none() {
-                    v.hosts.push(h);
-                    return 1;
-                }
-            }
-            0
-        };
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (k, val) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
-                Some((k, v)) => (k.to_lowercase(), v.trim().trim_matches('"').to_string()),
-                None => continue,
-            };
-            match k.as_str() {
-                "host" => {
-                    added += flush(cur.take(), self);
-                    let name = val.split_whitespace().next().unwrap_or("").to_string();
-                    cur = Some(Host {
-                        label: name.clone(),
-                        address: name,
-                        group: "Imported".into(),
-                        ..Default::default()
-                    });
-                }
-                "hostname" => {
-                    if let Some(h) = cur.as_mut() {
-                        h.address = val;
-                    }
-                }
-                "user" => {
-                    if let Some(h) = cur.as_mut() {
-                        h.username = val;
-                    }
-                }
-                "port" => {
-                    if let Some(h) = cur.as_mut() {
-                        h.port = val.parse().unwrap_or(22);
-                    }
-                }
-                "identityfile" => {
-                    if let Some(h) = cur.as_mut() {
-                        let path = if let Some(rest) = val.strip_prefix("~/") {
-                            dirs::home_dir().unwrap_or_default().join(rest)
-                        } else {
-                            PathBuf::from(&val)
-                        };
-                        if let Ok(pem) = std::fs::read_to_string(&path) {
-                            let name = path
-                                .file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or(val.clone());
-                            let id = match self.keys.iter().find(|k| k.private_key == pem) {
-                                Some(k) => k.id.clone(),
-                                None => match crate::ssh::key_from_pem(&name, &pem, "") {
-                                    Ok(k) => {
-                                        let id = k.id.clone();
-                                        self.keys.push(k);
-                                        id
-                                    }
-                                    Err(_) => String::new(),
-                                },
-                            };
-                            h.key_id = id;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        added += flush(cur.take(), self);
-        added
-    }
 }
 
 // ---------- Encrypted backup (export / import) ----------
@@ -1224,6 +1347,12 @@ pub fn merge(into: &mut Vault, other: Vault) -> usize {
     for s in other.snippets {
         if !into.snippets.iter().any(|x| x.id == s.id || x.name == s.name) {
             into.snippets.push(s);
+            n += 1;
+        }
+    }
+    for s in other.scenarios {
+        if !into.scenarios.iter().any(|x| x.id == s.id || x.name == s.name) {
+            into.scenarios.push(s);
             n += 1;
         }
     }
@@ -1330,10 +1459,12 @@ pub fn merge3(base: &Vault, ours: Vault, theirs: Vault) -> Vault {
         hosts: merge_list(&base.hosts, ours.hosts, theirs.hosts, |x| x.id.clone()),
         keys: merge_list(&base.keys, ours.keys, theirs.keys, |x| x.id.clone()),
         snippets: merge_list(&base.snippets, ours.snippets, theirs.snippets, |x| x.id.clone()),
+        scenarios: merge_list(&base.scenarios, ours.scenarios, theirs.scenarios, |x| x.id.clone()),
         forwards: merge_list(&base.forwards, ours.forwards, theirs.forwards, |x| x.id.clone()),
         known_hosts: merge_list(&base.known_hosts, ours.known_hosts, theirs.known_hosts, |x| (x.host.to_lowercase(), x.port, x.fingerprint.clone())),
         apps: merge_list(&base.apps, ours.apps, theirs.apps, |x| x.id.clone()),
         backups: merge_list(&base.backups, ours.backups, theirs.backups, |x| x.id.clone()),
+        backup_lock: BackupLock::merged(&base.backup_lock, ours.backup_lock, theirs.backup_lock),
         settings: merge_settings(&base.settings, ours.settings, theirs.settings),
         history,
         broken: false,
@@ -1569,6 +1700,29 @@ mod tests {
         let other = Vault { apps: vec![AppDef { name: "api".into(), ..Default::default() }], ..Default::default() };
         assert_eq!(merge(&mut into, other), 1);
         assert_eq!(into.apps.len(), 1);
+    }
+
+    #[test]
+    fn agent_limits_per_server() {
+        let soon = crate::clock::unix() + 600;
+        let mut v = Vault { hosts: vec![host("a", "A"), host("b", "B")], ..Default::default() };
+        v.hosts[0].address = "10.0.0.1".into();
+        v.hosts[1].address = "10.0.0.2".into();
+        v.hosts[0].agent_read_only = true;
+        v.hosts[0].agent_full_until = soon;
+        v.hosts[0].agent_confirm = Some(ConfirmLevel::Off);
+        v.settings.agent.confirm = ConfirmLevel::Risky;
+        assert!(agent_view(&v, &v.hosts[0]).agent_read_only);
+        assert_eq!(confirm_level(&v, &v.hosts[0]), ConfirmLevel::Risky);
+        v.settings.agent.per_server = true;
+        assert!(!agent_view(&v, &v.hosts[0]).agent_read_only);
+        assert_eq!(confirm_level(&v, &v.hosts[0]), ConfirmLevel::Off);
+        assert_eq!(confirm_level(&v, &v.hosts[1]), ConfirmLevel::Risky);
+        v.hosts[1].address = "10.0.0.1".into();
+        assert_eq!(confirm_level(&v, &v.hosts[0]), ConfirmLevel::Risky);
+        assert!(!agent_view(&v, &v.hosts[1]).agent_read_only);
+        v.hosts[0].agent_full_until = soon - 1200;
+        assert!(agent_view(&v, &v.hosts[0]).agent_read_only && agent_view(&v, &v.hosts[1]).agent_read_only);
     }
 
     #[test]

@@ -4,7 +4,8 @@ use crate::model::{Host, Vault};
 use crate::ssh;
 use crate::ui::{self as kit, pal};
 use anyhow::{bail, Result};
-use chrono::{Datelike, Duration as Span, NaiveDateTime, Timelike};
+use jiff::civil::DateTime;
+use jiff::ToSpan;
 use egui::RichText;
 use egui_phosphor::regular as icon;
 use std::time::Duration;
@@ -153,12 +154,12 @@ pub fn parse_spec(when: &str) -> Option<Spec> {
 }
 
 impl Spec {
-    fn day_ok(&self, t: &NaiveDateTime) -> bool {
+    fn day_ok(&self, t: &DateTime) -> bool {
         if !self.mon[t.month() as usize] {
             return false;
         }
         let d = self.dom[t.day() as usize];
-        let w = self.dow[t.weekday().num_days_from_sunday() as usize];
+        let w = self.dow[t.weekday().to_sunday_zero_offset() as usize];
         match (self.dom_any, self.dow_any) {
             (true, true) => true,
             (false, true) => d,
@@ -168,26 +169,26 @@ impl Spec {
     }
 }
 
-pub fn next_run(when: &str, from: NaiveDateTime) -> Option<NaiveDateTime> {
+pub fn next_run(when: &str, from: DateTime) -> Option<DateTime> {
     if when == "@reboot" {
         return None;
     }
     let s = parse_spec(when)?;
-    let mut t = from.with_second(0)?.with_nanosecond(0)? + Span::minutes(1);
-    let end = from + Span::days(366 * 5);
+    let mut t = from.with().second(0).subsec_nanosecond(0).build().ok()?.checked_add(1.minute()).ok()?;
+    let end = from.checked_add(5.years()).ok()?;
     while t < end {
         if !s.day_ok(&t) {
-            t = (t.date() + Span::days(1)).and_hms_opt(0, 0, 0)?;
+            t = t.date().tomorrow().ok()?.at(0, 0, 0, 0);
             continue;
         }
         if !s.hour[t.hour() as usize] {
-            t = t.with_minute(0)? + Span::hours(1);
+            t = t.with().minute(0).build().ok()?.checked_add(1.hour()).ok()?;
             continue;
         }
         if s.min[t.minute() as usize] {
             return Some(t);
         }
-        t += Span::minutes(1);
+        t = t.checked_add(1.minute()).ok()?;
     }
     None
 }
@@ -262,8 +263,8 @@ pub fn describe(when: &str) -> String {
     format!("Custom: {when}")
 }
 
-pub fn until(from: NaiveDateTime, to: NaiveDateTime) -> String {
-    let m = (to - from).num_minutes().max(0);
+pub fn until(from: DateTime, to: DateTime) -> String {
+    let m = crate::clock::minutes_between(from, to).max(0);
     if m < 1 {
         "in under a minute".into()
     } else if m < 60 {
@@ -290,7 +291,7 @@ pub const PRESETS: [(&str, &str); 8] = [
 
 #[derive(Clone, Debug, Default)]
 pub struct Table {
-    pub now: Option<NaiveDateTime>,
+    pub now: Option<DateTime>,
     pub zone: String,
     pub raw: String,
     pub lines: Vec<Line>,
@@ -322,7 +323,7 @@ fn who(root: bool) -> &'static str {
 fn parse_table(out: &str) -> Table {
     let (head, body) = out.split_once("@@@\n").unwrap_or((out, ""));
     let head = head.trim();
-    let now = NaiveDateTime::parse_from_str(head.get(..16).unwrap_or(""), "%Y-%m-%d %H:%M").ok();
+    let now = DateTime::strptime("%Y-%m-%d %H:%M", head.get(..16).unwrap_or("")).ok();
     Table { now, zone: head.get(17..).unwrap_or("").trim().to_string(), raw: body.to_string(), lines: parse(body) }
 }
 
@@ -389,9 +390,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     egui::Window::new(format!("{}  Scheduled tasks on {}", icon::CALENDAR_DOTS, v.host.display_name()))
         .open(&mut open)
         .collapsible(false)
-        .pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center())
-        .default_size([640.0, 460.0_f32.min(ctx.screen_rect().height() * 0.75)])
-        .max_height(ctx.screen_rect().height() * 0.85)
+        .pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center())
+        .default_size([640.0, 460.0_f32.min(ctx.content_rect().height() * 0.75)])
+        .max_height(ctx.content_rect().height() * 0.85)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let before = v.root;
@@ -406,7 +407,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 }
                 if let Some((n, z)) = &now {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("Server time {} {z}", n.format("%H:%M"))).size(12.0).color(pal::MUTED()));
+                        ui.label(RichText::new(format!("Server time {} {z}", n.strftime("%H:%M"))).size(12.0).color(pal::MUTED()));
                     });
                 }
             });
@@ -423,7 +424,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             if jobs.is_empty() {
                 ui.label(RichText::new("Nothing is scheduled here yet.").color(pal::MUTED()));
             }
-            egui::ScrollArea::vertical().max_height(320.0_f32.min(ui.ctx().screen_rect().height() * 0.45)).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0_f32.min(ui.ctx().content_rect().height() * 0.45)).auto_shrink([false, true]).show(ui, |ui| {
                 for i in jobs {
                     let Line::Job { on, when, command } = v.lines[i].clone() else { continue };
                     kit::card_frame().inner_margin(8.0).show(ui, |ui| {
@@ -440,7 +441,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                                 let next = now.as_ref().and_then(|(n, _)| next_run(&when, *n).map(|t| (t, *n)));
                                 let sub = match (on, next) {
                                     (false, _) => "Paused".to_string(),
-                                    (true, Some((t, n))) => format!("Next run {} ({})", until(n, t), t.format("%a %d %b %H:%M")),
+                                    (true, Some((t, n))) => format!("Next run {} ({})", until(n, t), t.strftime("%a %d %b %H:%M")),
                                     (true, None) => when.clone(),
                                 };
                                 ui.label(RichText::new(sub).size(11.5).color(pal::MUTED()));
@@ -573,7 +574,7 @@ fn editor(app: &mut App, ctx: &egui::Context, v: &mut CronView) {
             for _ in 0..3 {
                 match next_run(&when, t) {
                     Some(x) => {
-                        next.push(x.format("%a %d %b %H:%M").to_string());
+                        next.push(x.strftime("%a %d %b %H:%M").to_string());
                         t = x;
                     }
                     None => break,
@@ -617,8 +618,8 @@ fn editor(app: &mut App, ctx: &egui::Context, v: &mut CronView) {
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> NaiveDateTime {
-        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    fn at(s: &str) -> DateTime {
+        DateTime::strptime("%Y-%m-%d %H:%M", s).unwrap()
     }
 
     #[test]

@@ -9,6 +9,9 @@ pub enum Act {
     DeleteKey(String),
     DeleteTunnel(String),
     DeleteSnippet(String),
+    DeleteScenario(String),
+    SaveSnippet(Box<crate::model::Snippet>),
+    OpenLink(crate::links::Link),
     ForgetKnown { host: String, port: u16, retry: Option<u64> },
     ClearHistory,
     ClearAgentLog,
@@ -18,6 +21,7 @@ pub enum Act {
     RunOnServers(String, Vec<Host>),
     PrepareServer(String),
     CloseTab(TabKey),
+    ClosePanes(Vec<u64>),
     Quit,
 }
 
@@ -77,7 +81,8 @@ pub fn delete_host(app: &App, id: &str) -> Option<Ask> {
     .flatten()
     .collect();
     let also = if parts.is_empty() { String::new() } else { format!(" This also removes {}.", parts.join(", ")) };
-    let text = format!("It is removed from Burrow only. Nothing changes on the server itself.{also}");
+    let team = if crate::team::is_shared(app, id) { " It also leaves your team, the others find it in the group \"Removed from team\"." } else { "" };
+    let text = format!("It is removed from Burrow only. Nothing changes on the server itself.{also}{team}");
     Some(Ask::new("Delete this server from Burrow?", text, "Delete", Act::DeleteHost(id.into())).items(with_prod(std::slice::from_ref(h))))
 }
 
@@ -183,12 +188,15 @@ fn run(app: &mut App, ctx: &egui::Context, act: Act) {
             }
             app.save();
         }
+        Act::DeleteScenario(id) => crate::scenarios::forget(app, &id),
+        Act::SaveSnippet(s) => crate::pages::save_snippet(app, *s),
+        Act::OpenLink(link) => crate::links::open(app, &link),
         Act::ForgetKnown { host, port, retry } => {
             let wanted = host.trim().to_lowercase();
             app.vault.known_hosts.retain(|k| !(k.host.to_lowercase() == wanted && k.port == port));
             app.save_now();
-            if let Some(i) = retry.and_then(|s| app.tab_index(TabKey::Term(s))) {
-                app.reconnect(i);
+            if let Some(s) = retry {
+                app.reconnect(s);
             }
         }
         Act::ClearHistory => {
@@ -209,6 +217,7 @@ fn run(app: &mut App, ctx: &egui::Context, act: Act) {
                 app.close_tab(i);
             }
         }
+        Act::ClosePanes(ids) => ids.into_iter().for_each(|id| app.close_pane(id)),
         Act::Quit => app.quit(ctx),
     }
 }

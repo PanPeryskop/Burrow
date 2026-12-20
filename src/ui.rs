@@ -1,5 +1,6 @@
 //! Shared look: colours, buttons, host cards, icons and the connecting card.
 
+use crate::a11y::Named;
 use crate::model::Host;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
@@ -54,6 +55,10 @@ pub mod pal {
         }
     }
 
+    pub fn on(fill: Color32) -> Color32 {
+        if STRONG() && egui::Rgba::from(fill).intensity() > 0.18 { Color32::BLACK } else { Color32::WHITE }
+    }
+
     pub fn TOP() -> Color32 { get(0) }
     pub fn BG() -> Color32 { get(1) }
     pub fn SIDEBAR() -> Color32 { get(2) }
@@ -73,6 +78,7 @@ pub mod pal {
     pub fn FOLDER() -> Color32 { get(16) }
     pub fn FILE() -> Color32 { get(17) }
     pub fn INSET() -> Color32 { get(20) }
+    pub fn STRONG() -> bool { get(0) == Color32::BLACK }
 }
 
 const fn hex(v: u32) -> Color32 {
@@ -118,11 +124,12 @@ const fn palette(top: u32, bg: u32, sidebar: u32, panel: u32, panel2: u32, card:
     }
 }
 
-pub const APP_THEMES: [(&str, pal::Palette); 4] = [
+pub const APP_THEMES: [(&str, pal::Palette); 5] = [
     ("Midnight", palette(0x141729, 0x1E2133, 0x1A1D2E, 0x25293D, 0x212538, 0x2A2E44, 0x333852, 0x2A2F47, 0x343B5C, 0x2E324A, 0xE8EAF2, 0x8C91AB, 0x3DD68C, 0xF5B942, 0xFF5C70, 0x5CB8FF, 0xC9CDDB, 0x363B57, 0x41476A, 0x1B1E2F, 0x454B6B, true)),
     ("Graphite", palette(0x151517, 0x1D1D20, 0x19191C, 0x252529, 0x212124, 0x2A2A2F, 0x34343A, 0x2D2D32, 0x3A3A43, 0x2F2F35, 0xEAEAEC, 0x94949C, 0x34C77B, 0xF0B03C, 0xF25767, 0x64B5F6, 0xCFCFD4, 0x3A3A41, 0x46464E, 0x17171A, 0x4A4A53, true)),
     ("Fjord", palette(0x22272F, 0x2B313C, 0x272C36, 0x333A47, 0x2F3541, 0x38404E, 0x414A5B, 0x3B4352, 0x4A5469, 0x3A4252, 0xECEFF4, 0x9BA4B5, 0xA3BE8C, 0xEBCB8B, 0xD8707A, 0x88C0D0, 0xD8DEE9, 0x465064, 0x515C73, 0x242931, 0x586379, true)),
     ("Daylight", palette(0xE6E9EF, 0xF4F5F8, 0xECEEF3, 0xFFFFFF, 0xF0F2F6, 0xFFFFFF, 0xEDF0F6, 0xE7EAF1, 0xD9E3F5, 0xD9DDE5, 0x1D2230, 0x687086, 0x1C9A58, 0xB06F12, 0xD5384D, 0x2F80ED, 0x5B6275, 0xF4F6FA, 0xE5E9F1, 0xFFFFFF, 0xC5CBD7, false)),
+    ("High contrast", palette(0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x0A0A0A, 0x2B2B2B, 0x242424, 0x303A5C, 0xB0B0B0, 0xFFFFFF, 0xDADADA, 0x4DF29B, 0xFFD84D, 0xFF8A96, 0x8CCBFF, 0xFFFFFF, 0x1C1C1C, 0x3A3A3A, 0x000000, 0xFFFFFF, true)),
 ];
 
 pub fn theme_palette(theme: usize, accent: [u8; 3]) -> pal::Palette {
@@ -165,6 +172,7 @@ pub fn app_icon() -> Option<egui::IconData> {
 
 pub fn apply_style(ctx: &egui::Context) {
     install_fonts(ctx);
+    ctx.add_plugin(crate::a11y::Helper::default());
     apply_theme(ctx, 0, ACCENTS[0].1, 1.0);
 }
 
@@ -176,7 +184,6 @@ pub fn apply_theme(ctx: &egui::Context, theme: usize, accent: [u8; 3], scale: f3
     v.window_fill = p.panel;
     v.extreme_bg_color = p.inset;
     v.faint_bg_color = p.panel2;
-    v.code_bg_color = p.top;
     v.window_stroke = Stroke::new(1.0_f32, p.line);
     v.selection.bg_fill = p.accent.gamma_multiply(if p.dark { 0.3 } else { 0.22 });
     v.selection.stroke = Stroke::new(1.0_f32, if p.dark { Color32::from_rgb(0xD6, 0xE8, 0xFF) } else { p.accent });
@@ -210,7 +217,7 @@ pub fn apply_theme(ctx: &egui::Context, theme: usize, accent: [u8; 3], scale: f3
     v.window_shadow = egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 40 }) };
     v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if p.dark { 90 } else { 30 }) };
     ctx.set_visuals(v);
-    ctx.style_mut(|s| {
+    ctx.all_styles_mut(|s| {
         s.spacing.button_padding = Vec2::new(12.0, 6.0);
         s.spacing.item_spacing = Vec2::new(8.0, 7.0);
         s.spacing.interact_size.y = 30.0;
@@ -226,6 +233,20 @@ pub fn apply_theme(ctx: &egui::Context, theme: usize, accent: [u8; 3], scale: f3
         s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
     });
     ctx.set_zoom_factor(scale.clamp(0.75, 1.6));
+}
+
+pub fn menu_button<'a, R>(ui: &mut egui::Ui, text: impl egui::IntoAtoms<'a>, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let (response, inner) = egui::containers::menu::MenuButton::new(text).config(config).ui(ui, add);
+    egui::InnerResponse::new(inner.map(|i| i.inner), response)
+}
+
+pub fn context_menu(r: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Popup::context_menu(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(add);
+}
+
+pub fn popup_below(id: egui::Id, r: &egui::Response, close: egui::PopupCloseBehavior, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Popup::from_response(r).id(id).open_memory(None).close_behavior(close).show(add);
 }
 
 pub fn field(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
@@ -252,6 +273,7 @@ pub fn ghost_enabled(ui: &mut egui::Ui, enabled: bool, button: egui::Button<'_>)
 
 pub fn icon_toggle(ui: &mut egui::Ui, icon: &str, selected: bool, size: Vec2) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.choice(egui::accesskit::Role::Button, icon, selected);
     let t = ui.ctx().animate_bool_with_time(resp.id, selected, 0.12);
     let hovered = resp.hovered();
     let painter = ui.painter();
@@ -268,11 +290,11 @@ pub fn icon_toggle(ui: &mut egui::Ui, icon: &str, selected: bool, size: Vec2) ->
 }
 
 pub fn danger_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).strong().color(Color32::WHITE)).fill(pal::DANGER())
+    egui::Button::new(RichText::new(text.to_string()).strong().color(pal::on(pal::DANGER()))).fill(pal::DANGER())
 }
 
 pub fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).strong().color(Color32::WHITE)).fill(pal::ACCENT())
+    egui::Button::new(RichText::new(text.to_string()).strong().color(pal::on(pal::ACCENT()))).fill(pal::ACCENT())
 }
 
 pub fn avatar(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) -> egui::Response {
@@ -316,13 +338,16 @@ fn card_details(h: &Host) -> String {
 
 fn card_body(ui: &egui::Ui, h: &Host, rect: Rect, over: bool, right: f32) {
     ui.painter().rect_filled(rect, 8.0, if over { pal::CARD_HOVER() } else { pal::CARD() });
+    if pal::STRONG() {
+        ui.painter().rect_stroke(rect, 8.0, (1.0, pal::LINE()), egui::StrokeKind::Inside);
+    }
     let icon = Rect::from_min_size(rect.min + Vec2::new(9.0, 9.0), Vec2::splat(36.0));
     ui.painter().rect_filled(icon, 8.0, host_color(h));
     ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, h.initials(), egui::FontId::proportional(14.5), Color32::WHITE);
     if h.production {
         let tag = Rect::from_center_size(Pos2::new(icon.center().x, icon.bottom() - 1.0), Vec2::new(32.0, 13.0));
         ui.painter().rect_filled(tag, 4.0, pal::DANGER());
-        ui.painter().text(tag.center(), egui::Align2::CENTER_CENTER, "PROD", egui::FontId::proportional(8.5), Color32::WHITE);
+        ui.painter().text(tag.center(), egui::Align2::CENTER_CENTER, "PROD", egui::FontId::proportional(8.5), pal::on(pal::DANGER()));
     }
     let x = icon.right() + 10.0;
     let clip = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(right, rect.bottom()));
@@ -332,22 +357,28 @@ fn card_body(ui: &egui::Ui, h: &Host, rect: Rect, over: bool, right: f32) {
     p.text(Pos2::new(x, rect.top() + 37.0), egui::Align2::LEFT_CENTER, card_details(h), egui::FontId::proportional(11.5), pal::MUTED());
 }
 
+pub fn spoken(h: &Host) -> String {
+    format!("{}, {}{}", h.display_name(), h.target(), if h.production { ", production" } else { "" })
+}
+
 pub fn host_pick(ui: &mut egui::Ui, h: &Host, width: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+    let resp = resp.button(&spoken(h));
     card_body(ui, h, rect, resp.hovered(), rect.right() - 10.0);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn host_card(ui: &mut egui::Ui, h: &Host, width: f32, picked: bool) -> HostCard {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+    let resp = resp.button(&spoken(h));
     let over = ui.rect_contains_pointer(rect);
     let button = |n: f32| Rect::from_center_size(Pos2::new(rect.right() - 20.0 - n * 28.0, rect.center().y), Vec2::splat(26.0));
     card_body(ui, h, rect, over, button(1.0).left() - 4.0);
     if picked {
         ui.painter().rect_stroke(rect, 8.0, (1.5, pal::ACCENT()), egui::StrokeKind::Inside);
     }
-    let files = ui.interact(button(1.0), resp.id.with("files"), Sense::click());
-    let more = ui.interact(button(0.0), resp.id.with("more"), Sense::click());
+    let files = ui.interact(button(1.0), resp.id.with("files"), Sense::click()).button(&format!("Files of {}", h.display_name()));
+    let more = ui.interact(button(0.0), resp.id.with("more"), Sense::click()).button(&format!("More actions for {}", h.display_name()));
     for (r, icon) in [(&files, egui_phosphor::regular::FOLDER), (&more, egui_phosphor::regular::DOTS_THREE_VERTICAL)] {
         if r.hovered() {
             ui.painter().rect_filled(r.rect, 6.0, pal::SELECTED());
@@ -364,11 +395,11 @@ pub fn host_card(ui: &mut egui::Ui, h: &Host, width: f32, picked: bool) -> HostC
 }
 
 pub fn compact(ctx: &egui::Context) -> bool {
-    ctx.screen_rect().width() < 1400.0
+    ctx.content_rect().width() < 1400.0
 }
 
 pub fn short(ctx: &egui::Context) -> bool {
-    ctx.screen_rect().height() < 760.0
+    ctx.content_rect().height() < 760.0
 }
 
 pub fn title_tab(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
@@ -376,6 +407,7 @@ pub fn title_tab(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Respons
     let color = if selected { pal::TEXT() } else { pal::MUTED() };
     let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(size), color);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(4.0, 10.0), Sense::click());
+    let resp = resp.choice(egui::accesskit::Role::Tab, text, selected);
     let color = if resp.hovered() { pal::TEXT() } else { color };
     ui.painter().galley_with_override_text_color(Pos2::new(rect.left() + 2.0, rect.center().y - galley.size().y / 2.0 - 1.0), galley, color);
     if selected {
@@ -482,7 +514,7 @@ pub fn connect_card(
 pub fn prod_badge(ui: &mut egui::Ui) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 16.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 4.0, pal::DANGER());
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "PROD", egui::FontId::proportional(10.0), Color32::WHITE);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "PROD", egui::FontId::proportional(10.0), pal::on(pal::DANGER()));
     resp.on_hover_text("Production server")
 }
 
@@ -492,7 +524,8 @@ pub fn heading(ui: &mut egui::Ui, text: &str) {
 
 /// Rounded card frame.
 pub fn card_frame() -> egui::Frame {
-    egui::Frame::new().fill(pal::CARD()).corner_radius(10.0).inner_margin(14.0)
+    let (edge, margin) = if pal::STRONG() { (Stroke::new(1.0_f32, pal::LINE()), 13.0) } else { (Stroke::NONE, 14.0) };
+    egui::Frame::new().fill(pal::CARD()).stroke(edge).corner_radius(10.0).inner_margin(margin)
 }
 
 fn plain_markdown(s: &str) -> String {
@@ -563,11 +596,15 @@ pub fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusiv
             }
         }
     }
-    if resp.hovered() {
+    if resp.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    }
+    if resp.hovered() || resp.has_focus() {
+        let hovered = resp.hovered();
         let delta = ui.input(|i| {
-            if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp) {
+            if i.key_pressed(egui::Key::ArrowRight) || (hovered && i.key_pressed(egui::Key::ArrowUp)) {
                 1.0
-            } else if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown) {
+            } else if i.key_pressed(egui::Key::ArrowLeft) || (hovered && i.key_pressed(egui::Key::ArrowDown)) {
                 -1.0
             } else {
                 0.0
@@ -579,6 +616,7 @@ pub fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusiv
             resp.mark_changed();
         }
     }
+    resp.widget_info(|| egui::WidgetInfo { value: Some(*value as f64), ..egui::WidgetInfo::new(egui::accesskit::Role::Slider) });
     let t = if hi > lo { ((*value - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
     let cy = rect.center().y;
     let cx = x0 + t * (x1 - x0);

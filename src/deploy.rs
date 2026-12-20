@@ -118,7 +118,7 @@ where
 // ---------- remote helpers ----------
 
 /// Run through a login shell so PATH includes nvm, ~/.local/bin, etc.
-async fn run(h: &SshHandle, cmd: &str, secs: u64) -> Result<ssh::ExecResult> {
+pub async fn run(h: &SshHandle, cmd: &str, secs: u64) -> Result<ssh::ExecResult> {
     ssh::exec(h, &format!("bash -lc {}", q(cmd)), Duration::from_secs(secs), None).await
 }
 
@@ -517,6 +517,25 @@ fn plan_for(app: &AppDef, files: &[(String, PathBuf)]) -> Result<Plan> {
     Ok(p)
 }
 
+fn env_script(app: &AppDef) -> String {
+    let mut s = format!("export PORT={}\n", app.port);
+    for (k, v) in app.env.iter().filter(|(k, _)| k != "PORT") {
+        s.push_str(&format!("export {k}={}\n", q(v)));
+    }
+    s
+}
+
+fn hook(kind: AppKind, base: &str, rel_dir: &str, cmd: &str) -> String {
+    let venv = if kind == AppKind::Python { format!("export PATH={}:\"$PATH\"; ", qp(base, "/shared/venv/bin")) } else { String::new() };
+    format!("{venv}cd {} && . {} && {{ {}\n}}", q(rel_dir), q(&format!("{rel_dir}/.burrow/env.sh")), cmd.trim())
+}
+
+async fn free_port(s: &Session, host: &Host, vault: &Vault) -> Result<u16> {
+    let listening = run(&s.h, "(ss -Hltn 2>/dev/null || netstat -ltn 2>/dev/null) | awk '{print $4}'", 20).await?.stdout;
+    let taken: Vec<u16> = vault.apps.iter().filter(|a| a.host_id == host.id).map(|a| a.port).collect();
+    crate::branches::free_port(&listening, &taken).ok_or_else(|| anyhow!("There is no free port between 4100 and 4399 on this server"))
+}
+
 fn env_file(app: &AppDef) -> String {
     let mut s = format!("PORT={}\n", app.port);
     for (k, v) in &app.env {
@@ -742,6 +761,16 @@ pub fn plan(app: &AppDef) -> Result<Value> {
         AppKind::Auto => {}
     }
     steps.push(format!("Check http://127.0.0.1:{}{} answers; roll back to the previous release if not", app.port, health_path(app)));
+    let check = steps.len() - 1;
+    if !app.before_command.trim().is_empty() {
+        steps.insert(check, format!("Run before the new version starts: {}. If it fails, the old version stays", app.before_command.trim()));
+    }
+    if !app.backup_first.is_empty() {
+        steps.insert(check, "Make the chosen backup first. If it fails, nothing is deployed".into());
+    }
+    if !app.after_command.trim().is_empty() {
+        steps.push(format!("Run when the new version answers: {}", app.after_command.trim()));
+    }
     if !app.domain.trim().is_empty() {
         steps.push(format!("Serve https://{} through Caddy (automatic certificate)", app.domain.trim()));
     }
@@ -814,24 +843,39 @@ fn strict(app: &AppDef, kind: AppKind) -> bool {
     kind == AppKind::Static || !app.health_path.trim().is_empty()
 }
 
-pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Result<Value> {
+pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) -> Result<Value> {
     check_domain(&app.domain)?;
     check_remote_dir(&app.remote_dir)?;
     check_health_path(&app.health_path)?;
     check_env(&app.env)?;
-    let files = collect_files(Path::new(&app.local_path))?;
+    let source = crate::branches::source(&app).await?;
+    let files = collect_files(source.path())?;
     let p = plan_for(&app, &files)?;
     job.log(format!("{} as {} on {}", app.name, p.kind.label(), host.display_name()));
-    let skipped = left_out(Path::new(&app.local_path));
+    let skipped = left_out(source.path());
     if !skipped.is_empty() {
         job.log(left_out_text(&skipped));
     }
     let count = files.len();
+    let listed = files.clone();
+    let sent = tokio::task::spawn_blocking(move || crate::release_diff::sums(&listed)).await??;
     let archive = pack(files).await?;
+    drop(source);
     job.log(format!("Packed {count} files into {}", human(archive.len() as u64)));
 
     let s = open(&host, &vault).await?;
     let base = base_dir(&app, &s.home);
+    if app.port == 0 {
+        app.port = free_port(&s, &host, &vault).await?;
+        let (id, port) = (app.id.clone(), app.port);
+        Vault::change(|v| {
+            if let Some(a) = v.apps.iter_mut().find(|a| a.id == id) {
+                a.port = port;
+            }
+            Ok(())
+        })?;
+        job.log(format!("Using the free port {port}"));
+    }
 
     // what the server needs for this kind of app
     let mut need: Vec<&str> = match p.kind {
@@ -850,12 +894,32 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
         bail!("Missing on the server: {}. Run prepare_server first (Apps page: Prepare server).", missing.join(", "));
     }
 
-    let release = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let release = crate::clock::text("%Y%m%d-%H%M%S");
     let rel_dir = format!("{base}/releases/{release}");
     let qrel = q(&rel_dir);
     let previous = run(&s.h, &format!("readlink {} 2>/dev/null || true", qp(&base, "/current")), 20).await?.stdout.trim().to_string();
 
-    let built = build_release(&job, &s, &app, &p, &base, &release, &archive).await;
+    let built: Result<()> = async {
+        build_release(&job, &s, &app, &p, &base, &release, &archive).await?;
+        write_remote(&s.sftp, &format!("{rel_dir}/.burrow/files"), crate::release_diff::to_text(&sent).as_bytes()).await?;
+        if !app.backup_first.is_empty() {
+            job.log("> Backup before the deploy");
+            let note = tokio::select! {
+                r = tokio::time::timeout(Duration::from_secs(2 * 3600), crate::backup::before_deploy(&app.backup_first, &vault)) => r.map_err(|_| anyhow!("The backup took longer than 2 hours"))?.map_err(|e| anyhow!("Nothing was deployed, because the backup failed: {e}"))?,
+                _ = job.stopped() => bail!("Stopped before anything changed on the running app"),
+            };
+            job.log(format!("  {note}"));
+        }
+        if !app.before_command.trim().is_empty() || !app.after_command.trim().is_empty() {
+            write_secret(&s.h, &s.sftp, &format!("{rel_dir}/.burrow/env.sh"), env_script(&app).as_bytes()).await?;
+        }
+        if !app.before_command.trim().is_empty() {
+            job.committed.store(true, Ordering::SeqCst);
+            step(&s.h, &job, "Command before start", &hook(p.kind, &base, &rel_dir, &app.before_command), 1800).await.map_err(|e| anyhow!("The old version keeps running. {e}"))?;
+        }
+        Ok(())
+    }
+    .await;
     if let Err(e) = built {
         let _ = run(&s.h, &format!("rm -rf -- {qrel} {}", q(&format!("{base}/.incoming-{release}.tgz"))), 120).await;
         if !previous.is_empty() {
@@ -909,6 +973,17 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
         bail!("{msg}\nLast log lines:\n{}", last[last.len().saturating_sub(25)..].join("\n"));
     }
 
+    let mut after = "";
+    if !app.after_command.trim().is_empty() {
+        after = match step(&s.h, &job, "Command after start", &hook(p.kind, &base, &rel_dir, &app.after_command), 1800).await {
+            Ok(_) => "ok",
+            Err(e) => {
+                job.log(format!("FAILED, but the new version keeps running: {e}"));
+                "failed, see the log"
+            }
+        };
+    }
+
     let keep = app.keep_releases.max(2);
     let _ = run(&s.h, &format!("cd {} && ls -1t | tail -n +{} | xargs -r rm -rf --", qp(&base, "/releases"), keep + 1), 60).await;
     save_status(&host, &app, p.kind, Some(&release), "ok", s.new_known.clone());
@@ -918,8 +993,12 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, app: AppDef) -> Res
         urls.insert(0, format!("https://{}", app.domain.trim()));
     }
     job.log(format!("Deployed release {release}"));
-    Ok(json!({"app": app.name, "kind": p.kind.label(), "release": release, "folder": base, "urls": urls, "health": code,
-        "note": "The port URL only works if the firewall allows it (expose_app with open_port), or use a domain."}))
+    let mut v = json!({"app": app.name, "kind": p.kind.label(), "release": release, "folder": base, "urls": urls, "health": code,
+        "note": "The port URL only works if the firewall allows it (expose_app with open_port), or use a domain."});
+    if !after.is_empty() {
+        v["after_command"] = json!(after);
+    }
+    Ok(v)
 }
 
 fn save_status(host: &Host, app: &AppDef, kind: AppKind, release: Option<&str>, status: &str, known: Option<model::KnownHost>) {
@@ -1244,7 +1323,7 @@ pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str,
         }
     }
     let mut deleted = vec![];
-    let trash = format!("{}/.burrow-trash/{}", s.home, chrono::Local::now().format("%Y%m%d-%H%M%S"));
+    let trash = format!("{}/.burrow-trash/{}", s.home, crate::clock::text("%Y%m%d-%H%M%S"));
     if delete {
         let local_set: std::collections::HashSet<&str> = files.iter().map(|(r, _)| r.as_str()).collect();
         let ig = Ignore::load(local);
@@ -1341,6 +1420,15 @@ mod tests {
         assert!(e.contains("\"name\": \"my-app\""));
         assert!(e.contains("a\\\"b"));
         assert!(e.contains("\"PORT\": \"4000\""));
+    }
+
+    #[test]
+    fn hooks_get_the_variables_of_the_app() {
+        let app = AppDef { name: "x".into(), port: 4000, env: vec![("TOKEN".into(), "a'$b".into()), ("PORT".into(), "1".into())], ..Default::default() };
+        let words = shell_words::split(&env_script(&app)).unwrap();
+        assert_eq!(words, ["export", "PORT=4000", "export", "TOKEN=a'$b"]);
+        let h = hook(AppKind::Python, "/b", "/b/releases/1", " python manage.py migrate ");
+        assert_eq!(h, "export PATH='/b/shared/venv/bin':\"$PATH\"; cd '/b/releases/1' && . '/b/releases/1/.burrow/env.sh' && { python manage.py migrate\n}");
     }
 
     #[test]

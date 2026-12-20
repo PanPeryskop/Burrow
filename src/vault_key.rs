@@ -50,6 +50,7 @@ struct Sealed {
 pub trait Store: Send + Sync {
     fn get(&self, id: &str) -> Result<Option<Key>>;
     fn set(&self, id: &str, key: &Key) -> Result<()>;
+    fn remove(&self, id: &str) -> Result<()>;
 }
 
 #[derive(Debug)]
@@ -250,11 +251,96 @@ pub fn change_password(dir: &Path, old: &str, new: &str) -> Result<()> {
     let key = unwrap(&f, old)?;
     let next = wrap(&f.id, &key, new)?;
     save_key_file(dir, &next)?;
+    rewrite_vault(dir, |text| seal_with(&key, &open_with(&key, &text)?, Some(&next)))
+}
+
+fn rewrite_vault(dir: &Path, text: impl FnOnce(String) -> Result<String>) -> Result<()> {
     let _lock = model::lock_vault_in(dir);
     let path = vault_file(dir);
     if path.exists() {
-        let text = open_with(&key, &std::fs::read_to_string(&path)?)?;
-        replace(&path, seal_with(&key, &text, Some(&next))?.as_bytes())?;
+        let sealed = text(std::fs::read_to_string(&path)?)?;
+        replace(&path, sealed.as_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn needs_password(dir: &Path) -> Result<Step> {
+    let _guard = setup_lock(dir)?;
+    Ok(match find_key_file(dir) {
+        Ok(None) => Step::Open(vec![]),
+        Ok(Some(KeyFile { guard: Guard::Password { .. }, .. })) => Step::AskPassword,
+        Ok(Some(_)) => Step::Lost("This data was encrypted by Burrow on macOS or Linux. Use a .burrow export to move it here.".into()),
+        Err(e) => Step::Lost(format!("{e:#}")),
+    })
+}
+
+pub fn check_password(dir: &Path, password: &str) -> Result<()> {
+    let f = read_key_file(dir)?.ok_or_else(|| anyhow!("key.json is missing"))?;
+    unwrap(&f, password).map(|_| ())
+}
+
+pub fn add_password(dir: &Path, store: &dyn Store, password: &str) -> Result<()> {
+    let _guard = setup_lock(dir)?;
+    let old = find_key_file(dir)?;
+    let key = match &old {
+        Some(KeyFile { guard: Guard::Password { .. }, .. }) => bail!("A master password is already set"),
+        Some(f) => from_store(store, f)?,
+        None => random(),
+    };
+    let f = wrap(&old.as_ref().map_or_else(model::new_id, |f| f.id.clone()), &key, password)?;
+    if unwrap(&f, password)? != key {
+        bail!("the new key file could not be checked");
+    }
+    save_key_file(dir, &f)?;
+    remember(&f, key);
+    forget_mode();
+    match &old {
+        Some(_) => {
+            rewrite_vault(dir, |text| seal_with(&key, &open_with(&key, &text)?, Some(&f)))?;
+            store.remove(&f.id).map_err(|e| anyhow!("The password is set, but the old key could not be removed from {STORE_NAME}: {e}"))?;
+        }
+        None => {
+            if let Err(e) = encrypt_vault(dir, &f, &key) {
+                std::fs::remove_file(key_path(dir))?;
+                *CURRENT.lock() = None;
+                forget_mode();
+                return Err(e);
+            }
+            let _ = std::fs::remove_file(dir.join(PLAIN_COPY));
+            for p in other_files(dir) {
+                let _ = encrypt_file(&p, &key);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn remove_password(dir: &Path, store: Option<&dyn Store>, password: &str) -> Result<()> {
+    let _guard = setup_lock(dir)?;
+    let f = find_key_file(dir)?.ok_or_else(|| anyhow!("key.json is missing"))?;
+    let key = unwrap(&f, password)?;
+    if let Some(store) = store {
+        let next = KeyFile { guard: Guard::Keychain, ..f };
+        store.set(&next.id, &key).and_then(|_| from_store(store, &next))?;
+        save_key_file(dir, &next)?;
+        forget_mode();
+        return rewrite_vault(dir, |text| seal_with(&key, &open_with(&key, &text)?, Some(&next)));
+    }
+    let plain_again = |p: &Path| -> Result<()> {
+        let text = std::fs::read_to_string(p)?;
+        if is_sealed(&text) {
+            replace(p, secure::by_system(&open_with(&key, &text)?)?.as_bytes())?;
+        }
+        Ok(())
+    };
+    for p in other_files(dir) {
+        plain_again(&p)?;
+    }
+    rewrite_vault(dir, |text| if is_sealed(&text) { secure::by_system(&open_with(&key, &text)?) } else { Ok(text) })?;
+    std::fs::remove_file(key_path(dir))?;
+    forget_mode();
+    for p in other_files(dir) {
+        plain_again(&p)?;
     }
     Ok(())
 }
@@ -262,7 +348,7 @@ pub fn change_password(dir: &Path, old: &str, new: &str) -> Result<()> {
 pub fn set_aside(dir: &Path) -> Result<()> {
     let _guard = setup_lock(dir)?;
     let _lock = model::lock_vault_in(dir);
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stamp = crate::clock::text("%Y%m%d-%H%M%S");
     for name in ["vault", "key"] {
         let from = dir.join(format!("{name}.json"));
         if from.exists() {
@@ -270,6 +356,7 @@ pub fn set_aside(dir: &Path) -> Result<()> {
         }
     }
     *CURRENT.lock() = None;
+    forget_mode();
     Ok(())
 }
 
@@ -310,15 +397,17 @@ fn encrypt_vault(dir: &Path, file: &KeyFile, key: &Key) -> Result<bool> {
     if is_sealed(&text) {
         return Ok(false);
     }
+    let raw = text;
+    let text = secure::open(&raw)?;
     serde_json::from_str::<Vault>(&text).context("vault.json is damaged")?;
     let sealed = seal_with(key, &text, Some(file))?;
     if open_with(key, &sealed)? != text {
         bail!("the encrypted copy does not match");
     }
-    replace(&dir.join(PLAIN_COPY), text.as_bytes())?;
+    replace(&dir.join(PLAIN_COPY), raw.as_bytes())?;
     replace(&path, sealed.as_bytes())?;
     if std::fs::read_to_string(&path).ok().and_then(|t| open_with(key, &t).ok()).as_deref() != Some(text.as_str()) {
-        replace(&path, text.as_bytes())?;
+        replace(&path, raw.as_bytes())?;
         bail!("the encrypted file could not be read back");
     }
     Ok(true)
@@ -327,7 +416,7 @@ fn encrypt_vault(dir: &Path, file: &KeyFile, key: &Key) -> Result<bool> {
 fn other_files(dir: &Path) -> Vec<PathBuf> {
     let files = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut out: Vec<PathBuf> = files(dir.to_path_buf()).filter(|p| name(p) == "commands.dat" || name(p).starts_with("vault.damaged")).collect();
+    let mut out: Vec<PathBuf> = files(dir.to_path_buf()).filter(|p| name(p) == "commands.dat" || name(p) == "tabs.dat" || name(p).starts_with("vault.damaged")).collect();
     out.extend(files(dir.join("vault-copies")));
     out.extend(files(dir.join("inventory")));
     for p in files(dir.join("changes")) {
@@ -349,7 +438,7 @@ fn encrypt_file(path: &Path, key: &Key) -> Result<()> {
         return Ok(());
     }
     let before = std::fs::metadata(path)?.modified()?;
-    let text = std::fs::read_to_string(path)?;
+    let text = secure::open(&std::fs::read_to_string(path)?)?;
     let sealed = seal_with(key, &text, None)?;
     if std::fs::metadata(path)?.modified()? != before {
         return Ok(());
@@ -381,23 +470,35 @@ pub fn for_other_process() -> Result<String> {
     CURRENT.lock().as_ref().map(|(_, k)| B64.encode(k)).ok_or_else(|| anyhow!("Burrow is locked"))
 }
 
-pub fn has_master_password() -> bool {
-    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| matches!(read_key_file(&model::data_dir()), Ok(Some(KeyFile { guard: Guard::Password { .. }, .. }))))
+static MODE: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+
+fn forget_mode() {
+    *MODE.lock() = None;
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+pub fn has_master_password() -> bool {
+    let mut mode = MODE.lock();
+    if let Some((_, yes)) = mode.filter(|(at, _)| at.elapsed().as_secs() < 2) {
+        return yes;
+    }
+    let yes = matches!(read_key_file(&model::data_dir()), Ok(Some(KeyFile { guard: Guard::Password { .. }, .. })));
+    *mode = Some((std::time::Instant::now(), yes));
+    yes
+}
+
+pub fn in_use() -> bool {
+    !cfg!(windows) || key_path(&model::data_dir()).exists()
+}
+
 pub fn seal(text: &str, vault: bool) -> Result<String> {
     match current(&model::data_dir())? {
         Some((file, key)) => seal_with(&key, text, vault.then_some(&file)),
+        None if cfg!(windows) => secure::by_system(text),
         None => Ok(text.to_string()),
     }
 }
 
 pub fn open(text: &str) -> Result<String> {
-    if cfg!(windows) {
-        bail!("This vault was encrypted by Burrow on macOS or Linux. Use a .burrow export to move your data here.");
-    }
     match current(&model::data_dir())? {
         Some((_, key)) => open_with(&key, text),
         None => Err(Locked("The file with the key to your saved data (key.json) is missing. Open the Burrow window to repair it.".into()).into()),
@@ -440,6 +541,11 @@ impl Store for System {
         let (id, key) = (id.to_string(), *key);
         std::thread::spawn(move || -> Result<()> { Ok(entry(&id)?.set_secret(&key)?) }).join().map_err(|_| anyhow!("it stopped working"))?
     }
+
+    fn remove(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        std::thread::spawn(move || -> Result<()> { Ok(entry(&id)?.delete_credential()?) }).join().map_err(|_| anyhow!("it stopped working"))?
+    }
 }
 
 #[cfg(windows)]
@@ -449,6 +555,10 @@ impl Store for System {
     }
 
     fn set(&self, _: &str, _: &Key) -> Result<()> {
+        bail!("not used on Windows")
+    }
+
+    fn remove(&self, _: &str) -> Result<()> {
         bail!("not used on Windows")
     }
 }
@@ -481,6 +591,11 @@ mod tests {
                 bail!("no such service");
             }
             self.keys.lock().insert(id.into(), *key);
+            Ok(())
+        }
+
+        fn remove(&self, id: &str) -> Result<()> {
+            self.keys.lock().remove(id);
             Ok(())
         }
     }
@@ -547,6 +662,60 @@ mod tests {
         assert!(matches!(unlock(&d, "battery staple").unwrap(), Step::Open(_)));
         let key = unwrap(&read_key_file(&d).unwrap().unwrap(), "battery staple").unwrap();
         assert_eq!(open_with(&key, &text(&d, "vault.json")).unwrap(), OLD);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_master_password_can_be_added_and_taken_off() {
+        let d = old_folder("optional");
+        let store = Fake::default();
+        prepare(&d, &store).unwrap();
+        assert!(add_password(&d, &store, "short").is_err());
+        assert_eq!(store.keys.lock().len(), 1);
+        add_password(&d, &store, "correct horse").unwrap();
+        assert!(store.keys.lock().is_empty());
+        assert!(add_password(&d, &store, "correct horse").is_err());
+        assert_eq!(prepare(&d, &store).unwrap(), Step::AskPassword);
+        assert!(check_password(&d, "wrong horse").is_err());
+        check_password(&d, "correct horse").unwrap();
+        assert!(remove_password(&d, Some(&store), "wrong horse").is_err());
+        remove_password(&d, Some(&store), "correct horse").unwrap();
+        let key = *store.keys.lock().values().next().unwrap();
+        assert_eq!(prepare(&d, &store).unwrap(), Step::Open(vec![]));
+        assert_eq!(open_with(&key, &text(&d, "vault.json")).unwrap(), OLD);
+        assert_eq!(open_with(&key, &text(&d, "changes/s1/blob")).unwrap(), "aGk=");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_moves_between_its_own_encryption_and_a_master_password() {
+        let d = old_folder("windows");
+        let files = ["vault.json", "commands.dat", "inventory/h1.json", "changes/s1.json", "changes/s1/blob"];
+        let plain: Vec<String> = files.iter().map(|f| text(&d, f)).collect();
+        for (f, t) in files.iter().zip(&plain) {
+            std::fs::write(d.join(f), secure::by_system(t).unwrap()).unwrap();
+        }
+        assert_eq!(needs_password(&d).unwrap(), Step::Open(vec![]));
+        add_password(&d, system_store().as_ref(), "correct horse").unwrap();
+        assert_eq!(needs_password(&d).unwrap(), Step::AskPassword);
+        assert!(files.iter().all(|f| is_sealed(&text(&d, f))));
+        assert!(!d.join(PLAIN_COPY).exists());
+        let key = unwrap(&read_key_file(&d).unwrap().unwrap(), "correct horse").unwrap();
+        assert_eq!(open_with(&key, &text(&d, "vault.json")).unwrap(), OLD);
+        assert!(remove_password(&d, None, "wrong horse").is_err());
+        assert_eq!(needs_password(&d).unwrap(), Step::AskPassword);
+
+        std::fs::write(d.join("vault.json"), secure::by_system(OLD).unwrap()).unwrap();
+        assert!(matches!(unlock(&d, "correct horse").unwrap(), Step::Open(n) if n.len() == 1));
+        assert_eq!(open_with(&key, &text(&d, "vault.json")).unwrap(), OLD);
+
+        remove_password(&d, None, "correct horse").unwrap();
+        assert_eq!(needs_password(&d).unwrap(), Step::Open(vec![]));
+        for (f, t) in files.iter().zip(&plain) {
+            assert!(!is_sealed(&text(&d, f)) && text(&d, f) != *t, "{f}");
+            assert_eq!(secure::open(&text(&d, f)).unwrap(), *t);
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 

@@ -1,3 +1,4 @@
+use crate::history;
 use crate::model::{AlertSettings, Host, Vault};
 use serde::{Deserialize, Serialize};
 use parking_lot::Mutex;
@@ -71,10 +72,20 @@ pub fn parse_status(host: &Host, out: &str, a: &AlertSettings) -> Vec<Problem> {
     v
 }
 
+fn read_stats(out: &str) -> Option<(history::Sample, u64)> {
+    history::parse(&out.lines().find_map(|l| l.strip_prefix("stats|"))?.replace('|', "\n"))
+}
+
 async fn check_host(host: Host, vault: Vault, a: AlertSettings) -> Vec<Problem> {
-    let r = tokio::time::timeout(Duration::from_secs(45), crate::ssh::quietly(crate::job::sh(&host, &vault, STATUS_CMD, 30))).await;
+    let cmd = format!("echo \"stats|$( {{ {}; }} 2>/dev/null | tr '\\n' '|')\"; {STATUS_CMD}", history::STATS_CMD);
+    let r = tokio::time::timeout(Duration::from_secs(45), crate::ssh::quietly(crate::job::sh(&host, &vault, &cmd, 30))).await;
     match r {
-        Ok(Ok(out)) => parse_status(&host, &out.stdout, &a),
+        Ok(Ok(out)) => {
+            if let Some((s, _)) = read_stats(&out.stdout) {
+                history::record(&host.id, &s);
+            }
+            parse_status(&host, &out.stdout, &a)
+        }
         Ok(Err(e)) if a.down => vec![Problem { key: format!("down:{}", host.id), text: format!("{} does not answer: {}", host.display_name(), first_line(&e.to_string())) }],
         Err(_) if a.down => vec![Problem { key: format!("down:{}", host.id), text: format!("{} does not answer", host.display_name()) }],
         _ => vec![],
@@ -85,7 +96,7 @@ fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").chars().take(120).collect()
 }
 
-fn check_site(domain: String) -> Option<Problem> {
+pub fn check_site(domain: String) -> Option<Problem> {
     let url = format!("https://{domain}/");
     match ureq::get(&url).timeout(Duration::from_secs(12)).call() {
         Ok(_) => None,
@@ -97,7 +108,7 @@ fn check_site(domain: String) -> Option<Problem> {
 
 fn check_cert(domain: String) -> Option<Problem> {
     let (expires, problem) = crate::certs::check(&domain).ok()?;
-    let days = (expires - chrono::Utc::now()).num_days();
+    let days = crate::clock::days_until(expires);
     if let Some(p) = problem {
         return Some(Problem { key: format!("cert:{domain}"), text: format!("Certificate of {domain}: {p}") });
     }
@@ -208,7 +219,7 @@ pub fn start(rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Watcher {
                 let mut s = w2.status.lock();
                 s.checking = false;
                 s.problems = now;
-                s.last = Some(chrono::Local::now().format("%H:%M").to_string());
+                s.last = Some(crate::clock::text("%H:%M"));
             }
             ctx.request_repaint();
         }
@@ -352,6 +363,13 @@ pub fn card(app: &mut crate::app::App, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_load_is_read_from_a_check() {
+        let (s, up) = super::read_stats("stats|0.42|4|80 20|500 100|123|\ndisk|/|20\n").unwrap();
+        assert!(s.cpus == 4 && s.mem == (80, 20) && s.disk == (500, 100) && up == 123);
+        assert!(super::read_stats("disk|/|20").is_none());
+    }
 
     #[test]
     fn turns_status_into_problems() {

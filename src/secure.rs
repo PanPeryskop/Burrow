@@ -3,7 +3,7 @@ use base64::Engine;
 
 const FORMAT: &str = "burrow-dpapi-v1";
 
-pub fn seal(json: &str) -> Result<String> {
+pub fn by_system(json: &str) -> Result<String> {
     #[cfg(windows)]
     {
         let data = dpapi(json.as_bytes(), true)?;
@@ -12,16 +12,25 @@ pub fn seal(json: &str) -> Result<String> {
     }
     #[cfg(not(windows))]
     {
-        crate::vault_key::seal(json, false)
+        let _ = json;
+        bail!("not used on this system")
     }
 }
 
-pub fn seal_vault(json: &str) -> Result<String> {
-    if cfg!(windows) {
-        seal(json)
+fn seal_as(json: &str, vault: bool) -> Result<String> {
+    if crate::vault_key::in_use() {
+        crate::vault_key::seal(json, vault)
     } else {
-        crate::vault_key::seal(json, true)
+        by_system(json)
     }
+}
+
+pub fn seal(json: &str) -> Result<String> {
+    seal_as(json, false)
+}
+
+pub fn seal_vault(json: &str) -> Result<String> {
+    seal_as(json, true)
 }
 
 pub fn open(text: &str) -> Result<String> {

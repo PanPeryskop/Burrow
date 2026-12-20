@@ -50,11 +50,14 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
     if candidate.components().count() > 1 {
         return candidate.is_file().then(|| candidate.to_path_buf());
     }
-    let exts: Vec<String> = if cfg!(windows) {
+    let mut exts: Vec<String> = if cfg!(windows) {
         std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()).split(';').filter(|e| !e.is_empty()).map(|e| e.to_lowercase()).collect()
     } else {
         vec![String::new()]
     };
+    if exts.iter().any(|e| !e.is_empty() && name.to_lowercase().ends_with(e.as_str())) {
+        exts.insert(0, String::new());
+    }
     for dir in search_dirs() {
         for ext in &exts {
             let p = dir.join(format!("{name}{ext}"));
@@ -195,6 +198,7 @@ pub fn spawn(spec: LocalSpec, exe: String, scrollback: usize, carry: Option<crat
         local: Some(spec.clone()),
         tmux: None,
         observer: Default::default(),
+        recorder: Default::default(),
     });
     let s = sess.clone();
     let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(repaint);

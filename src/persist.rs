@@ -48,8 +48,7 @@ pub fn parse_list(text: &str) -> Vec<Kept> {
             let created = p
                 .next()
                 .and_then(|t| t.trim().parse::<i64>().ok())
-                .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-                .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                .map(crate::clock::minute_of)
                 .unwrap_or_default();
             let command = p.next().unwrap_or("").trim().to_string();
             Some(Kept { name, attached, windows, created, command })

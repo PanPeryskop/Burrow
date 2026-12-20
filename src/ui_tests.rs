@@ -20,6 +20,8 @@ pub struct Screen<A> {
     size: Vec2,
     time: f64,
     pub seen: Vec<Seen>,
+    pub nodes: Vec<egui::accesskit::Node>,
+    ids: Vec<egui::accesskit::NodeId>,
     _rt: tokio::runtime::Runtime,
     _one: MutexGuard<'static, ()>,
 }
@@ -43,8 +45,9 @@ impl<A: eframe::App> Screen<A> {
         vault.save().unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let app = make(&ctx, rt.handle().clone());
-        let mut s = Screen { app, ctx, frame: eframe::Frame::_new_kittest(), size: size.into(), time: 0.0, seen: vec![], _rt: rt, _one: one };
+        let mut s = Screen { app, ctx, frame: eframe::Frame::_new_kittest(), size: size.into(), time: 0.0, seen: vec![], nodes: vec![], ids: vec![], _rt: rt, _one: one };
         s.settle();
         s
     }
@@ -53,7 +56,12 @@ impl<A: eframe::App> Screen<A> {
         self.time += 0.25;
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, focused: true, ..Default::default() };
         let (app, frame) = (&mut self.app, &mut self.frame);
-        let out = self.ctx.run(input, |ctx| app.update(ctx, frame));
+        let mut out = self.ctx.run_ui(input, |ui| {
+            app.logic(&ui.ctx().clone(), frame);
+            app.ui(ui, frame);
+        });
+        out.textures_delta.clear();
+        (self.ids, self.nodes) = out.platform_output.accesskit_update.take().map(|u| u.nodes.into_iter().unzip()).unwrap_or_default();
         self.seen.clear();
         let screen = Rect::from_min_size(Pos2::ZERO, self.size);
         for s in &out.shapes {
@@ -82,10 +90,23 @@ impl<A: eframe::App> Screen<A> {
     }
 
     pub fn key(&mut self, key: egui::Key) {
+        self.keys(egui::Modifiers::NONE, key);
+    }
+
+    pub fn keys(&mut self, modifiers: egui::Modifiers, key: egui::Key) {
         for pressed in [true, false] {
-            self.pass(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }]);
+            self.pass(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
         }
         self.settle();
+    }
+
+    pub fn ring(&self) -> Option<Rect> {
+        self.ctx.plugin::<crate::a11y::Helper>().lock().ring
+    }
+
+    pub fn focused_name(&self) -> String {
+        let id = self.ctx.memory(|m| m.focused()).map(|i| i.accesskit_id());
+        self.ids.iter().zip(&self.nodes).find(|(i, _)| Some(**i) == id).and_then(|(_, n)| n.label()).unwrap_or_default().to_string()
     }
 
     pub fn find(&self, text: &str) -> Option<&Seen> {
@@ -100,7 +121,7 @@ impl<A: eframe::App> Screen<A> {
     }
 }
 
-fn vault() -> Vault {
+pub fn vault() -> Vault {
     let mut v = Vault::starter();
     for i in 0..12 {
         v.hosts.push(Host { id: format!("h{i}"), label: format!("server-{i}"), address: format!("10.0.0.{i}"), username: "root".into(), group: if i % 2 == 0 { "Shop".into() } else { String::new() }, production: i == 0, ..Default::default() });

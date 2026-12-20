@@ -125,7 +125,7 @@ fn defs() -> Vec<ToolDef> {
         ToolDef { name: "app_stop_tunnel", desc: "Stop a running tunnel.", props: json!({"forward": s("Rule name or id")}), required: &["forward"], need: App },
         ToolDef { name: "app_open_file_browser", desc: "Open the SFTP file browser tab for a host so the user can see the files.", props: json!({"host": s(HOST)}), required: &["host"], need: App },
         // ---- deploy ----
-        ToolDef { name: "deploy_app", desc: "Deploy a project folder from this computer to a server and keep it running. Detects Node.js (pm2), Python (pm2 + venv), static sites (Caddy) and Docker/Compose. Each deploy is a new release; if the app doesn't answer on its port it is rolled back automatically. Creates or updates the app by name, so later deploys only need the name. Use plan=true first to see what will happen. Long deploys continue in the background: follow them with job_status.", props: json!({"name": s("App name, e.g. my-api"), "host": s("Saved host to deploy to (needed the first time)"), "local_path": s("Project folder on this computer (needed the first time)"), "port": n("Port the app listens on; it gets $PORT (default 3000)"), "kind": s("auto (default), node, python, static or compose"), "install_command": s("Override, e.g. npm ci"), "build_command": s("Override, e.g. npm run build"), "start_command": s("Override, e.g. node dist/server.js (gets $PORT)"), "domain": s("Optional domain served over HTTPS by Caddy, e.g. api.example.com"), "remote_dir": s("Folder on the server (default ~/apps/<name>)"), "health_path": s("Path checked after deploy, default / (e.g. /healthz)"), "env": obj("Environment variables to set, e.g. {\"DATABASE_URL\": \"...\"}"), "plan": b("Only show the plan, change nothing"), "wait_secs": n("How long to wait for the result before returning a job_id (default 120)")}), required: &["name"], need: Deploy },
+        ToolDef { name: "deploy_app", desc: "Deploy a project folder from this computer to a server and keep it running. Detects Node.js (pm2), Python (pm2 + venv), static sites (Caddy) and Docker/Compose. Each deploy is a new release; if the app doesn't answer on its port it is rolled back automatically. Creates or updates the app by name, so later deploys only need the name. Use plan=true first to see what will happen. Long deploys continue in the background: follow them with job_status.", props: json!({"name": s("App name, e.g. my-api"), "host": s("Saved host to deploy to (needed the first time)"), "local_path": s("Project folder on this computer (needed the first time)"), "port": n("Port the app listens on; it gets $PORT (default 3000)"), "kind": s("auto (default), node, python, static or compose"), "install_command": s("Override, e.g. npm ci"), "build_command": s("Override, e.g. npm run build"), "start_command": s("Override, e.g. node dist/server.js (gets $PORT)"), "before_command": s("Runs on the server in the new release, after the build and before it starts, with the app's variables, e.g. a database migration. If it fails, the old version stays. Empty removes it"), "after_command": s("Runs when the new version answers, e.g. to warm up a cache. Empty removes it"), "domain": s("Optional domain served over HTTPS by Caddy, e.g. api.example.com"), "remote_dir": s("Folder on the server (default ~/apps/<name>)"), "health_path": s("Path checked after deploy, default / (e.g. /healthz)"), "env": obj("Environment variables to set, e.g. {\"DATABASE_URL\": \"...\"}"), "plan": b("Only show the plan and which files would change, change nothing"), "wait_secs": n("How long to wait for the result before returning a job_id (default 120)")}), required: &["name"], need: Deploy },
         ToolDef { name: "job_status", desc: "Progress and log of a background job (deploy, rollback, prepare_server, expose_app).", props: json!({"job_id": s("From the tool that started it"), "lines": n("Log lines to show (default 60)")}), required: &["job_id"], need: Read },
         ToolDef { name: "list_apps", desc: "Apps deployed with Burrow: host, kind, port, domain, current release and last deploy result.", props: json!({}), required: &[], need: Read },
         ToolDef { name: "app_status", desc: "Live status of a deployed app: process state, memory, restarts, whether it answers on its port, releases on the server.", props: json!({"app": s(APP)}), required: &["app"], need: Read },
@@ -163,10 +163,63 @@ fn tools_json() -> Value {
     )
 }
 
+fn waits_for_the_user(name: &str, need: Need, a: &Value) -> bool {
+    match name {
+        "app_send_input" | "app_run_in_terminal" => true,
+        "app_open_terminal" => a["command"].as_str().is_some_and(|c| !c.trim().is_empty()),
+        "run_command" if a["stdin"].as_str().is_none_or(str::is_empty) && a["command"].as_str().is_some_and(crate::danger::only_looks) => false,
+        _ => tracked(name, need, a),
+    }
+}
+
+pub struct Runner(Mcp);
+
+impl Runner {
+    pub fn new() -> Runner {
+        Runner(Mcp::new())
+    }
+
+    pub async fn run(&mut self, client: &str, name: &str, a: &Value) -> Result<()> {
+        let def = defs().into_iter().find(|d| d.name == name).ok_or_else(|| anyhow!("Unknown tool {name}"))?;
+        let v = Vault::try_load()?;
+        self.0.check(&v, def.need)?;
+        self.0.need = def.need;
+        self.0.rec.session.client = client.to_string();
+        self.0.failed = false;
+        let r = self.0.perform(def, name, a, v).await;
+        let r = match r {
+            Ok(v) => self.finished(v).await,
+            e => e,
+        };
+        model::agent_log(name, &format!("{} (planned, run by the user){}", summarize(name, a), r.as_ref().err().map(|e| format!(" \u{2192} {e}")).unwrap_or_default()), r.is_ok());
+        r.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub async fn as_agent(&mut self, name: &str, a: Value) -> Result<Value> {
+        self.0.call(name, &a).await
+    }
+
+    async fn finished(&mut self, v: Value) -> Result<Value> {
+        if let Some(job) = v["job_id"].as_str().and_then(|id| self.0.jobs.get(id).cloned()) {
+            while !job.is_done() {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if let Some(Err(e)) = job.result() {
+                bail!("{e}");
+            }
+        }
+        match &v {
+            Value::String(text) if self.0.failed => bail!("{}", clip(text.trim(), 600)),
+            _ => Ok(v),
+        }
+    }
+}
+
 pub fn serve() {
     crate::ssh::quiet_everywhere();
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let mut m = Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need: Need::Read, rec: crate::undo::Recorder::new(), repeat: HashMap::new() };
+    let mut m = Mcp::new();
     let helper = std::env::var_os("BURROW_AI_HELPER").is_some();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -332,6 +385,7 @@ fn exec_text(r: &ssh::ExecResult) -> String {
 }
 
 struct Mcp {
+    failed: bool,
     conns: HashMap<String, Arc<SshHandle>>,
     sftps: HashMap<String, Arc<SftpConn>>,
     jobs: HashMap<String, Arc<Job>>,
@@ -473,9 +527,7 @@ fn ask_user(name: &str, a: &Value, ask: &Asking) -> Result<bool> {
 }
 
 fn limited(v: &Vault, h: &Host) -> Host {
-    let mut l = h.clone();
-    model::limit_like(&v.hosts, &mut l);
-    l
+    model::agent_view(v, h)
 }
 
 fn twins(v: &Vault, h: &Host, fingerprint: Option<&str>) -> Vec<Host> {
@@ -483,10 +535,25 @@ fn twins(v: &Vault, h: &Host, fingerprint: Option<&str>) -> Vec<Host> {
     let mut prints: Vec<&str> = v.known_hosts.iter().filter(own).map(|k| k.fingerprint.as_str()).collect();
     prints.extend(fingerprint);
     let same: Vec<&model::KnownHost> = v.known_hosts.iter().filter(|k| !k.fingerprint.is_empty() && prints.contains(&k.fingerprint.as_str())).collect();
-    v.hosts.iter().filter(|x| x.id != h.id && same.iter().any(|k| k.port == x.port && k.host.eq_ignore_ascii_case(x.address.trim()))).cloned().collect()
+    v.hosts.iter().filter(|x| x.id != h.id && same.iter().any(|k| k.port == x.port && k.host.eq_ignore_ascii_case(x.address.trim()))).map(|x| limited(v, x)).collect()
+}
+
+fn keeps_limits(v: &Vault, h: &Host) -> Result<()> {
+    if v.settings.agent.per_server && (h.agent_read_only || h.agent_confirm.is_some()) {
+        bail!("The user set special limits for agents on “{}”, so only the user can change or delete this entry.", h.display_name());
+    }
+    Ok(())
+}
+
+fn level_for(v: &Vault, hosts: &[Host]) -> ConfirmLevel {
+    hosts.iter().map(|h| model::confirm_level(v, h)).max().unwrap_or(v.settings.agent.confirm)
 }
 
 impl Mcp {
+    fn new() -> Mcp {
+        Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need: Need::Read, rec: crate::undo::Recorder::new(), repeat: HashMap::new(), failed: false }
+    }
+
     fn check(&self, v: &Vault, need: Need) -> Result<()> {
         let a = &v.settings.agent;
         if !a.enabled {
@@ -587,7 +654,7 @@ impl Mcp {
         let key = format!("{name}|{}", hosts.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(","));
         let repeat = reasons.is_empty() && outside.is_none() && !never_repeats(name) && !hosts.is_empty();
         self.repeat.retain(|_, until| *until > std::time::Instant::now());
-        let wanted = needs_confirm(v.settings.agent.confirm, need, name, &seen) || production || outside.is_some();
+        let wanted = needs_confirm(level_for(v, &hosts), need, name, &seen) || production || outside.is_some();
         if !wanted || (repeat && self.repeat.contains_key(&key)) {
             return Ok(false);
         }
@@ -663,13 +730,64 @@ impl Mcp {
 
     async fn call(&mut self, name: &str, a: &Value) -> Result<Value> {
         let def = defs().into_iter().find(|d| d.name == name).ok_or_else(|| anyhow!("Unknown tool {name}"))?;
+        if crate::vault_key::has_master_password() {
+            tokio::task::block_in_place(crate::shared::refuse_when_locked)?;
+        }
         let mut v = Vault::try_load()?;
         self.check(&v, def.need)?;
         self.need = def.need;
+        if v.settings.agent.dry_run && waits_for_the_user(name, def.need, a) {
+            return self.plan(&v, name, a);
+        }
         if self.confirm(&v, def.need, name, a)? {
             v = Vault::try_load()?;
             self.check(&v, def.need)?;
         }
+        self.perform(def, name, a, v).await
+    }
+
+    fn plan(&mut self, v: &Vault, name: &str, a: &Value) -> Result<Value> {
+        let mut refs = str_list(a, "hosts");
+        refs.extend(opt(a, "host").filter(|h| !h.is_empty()));
+        for r in &refs {
+            self.host(v, r)?;
+        }
+        if let Some(r) = a["app"].as_str() {
+            v.find_app(r).ok_or_else(|| anyhow!("No saved app matches \"{r}\""))?;
+        }
+        let hosts = self.targets(v, name, a);
+        let mut reasons: Vec<String> = danger_reasons(name, a).into_iter().map(String::from).collect();
+        reasons.extend(self.local_warning(v, name, a)?);
+        let waiting = crate::planned::list();
+        if waiting.len() >= crate::planned::MOST {
+            bail!("{} planned changes are waiting for the user already. Ask them to open Agents > Changes in Burrow first.", waiting.len());
+        }
+        let item = crate::planned::Item {
+            id: crate::planned::new_id(),
+            at: model::now(),
+            client: self.rec.session.client.clone(),
+            tool: name.into(),
+            args: a.clone(),
+            summary: visible(&summarize(name, a)),
+            details: approval_details(a),
+            hosts: hosts.iter().map(|h| h.display_name()).collect::<Vec<_>>().join(", "),
+            warning: reasons.join(" · "),
+            production: hosts.iter().any(|h| h.production),
+            error: String::new(),
+        };
+        crate::planned::save(&item)?;
+        if waiting.is_empty() {
+            let _ = tokio::task::block_in_place(|| bridge_call("notify", json!({"message": format!("{} planned a change. It waits under Agents > Changes.", item.client)})));
+        }
+        Ok(json!({
+            "planned": true,
+            "done": false,
+            "would": item.summary,
+            "note": "Planning mode: NOTHING was changed or run. This step is on the user's list in Burrow (Agents > Changes) and only the user can run it. Go on planning the next steps as if it worked, then tell the user the list is ready."
+        }))
+    }
+
+    async fn perform(&mut self, def: ToolDef, name: &str, a: &Value, v: Vault) -> Result<Value> {
         if !tracked(name, def.need, a) {
             return self.dispatch(name, a, v).await;
         }
@@ -731,6 +849,9 @@ impl Mcp {
             }
             "add_host" | "update_host" => {
                 let mut h = if name == "add_host" { Host::default() } else { self.host(&v, arg(a, "host")?)? };
+                if name == "update_host" {
+                    keeps_limits(&v, &h)?;
+                }
                 let old_target = (h.address.clone(), h.port, h.username.clone());
                 if let Some(x) = opt(a, "address") {
                     match Host::parse_quick(&x) {
@@ -791,7 +912,8 @@ impl Mcp {
                 if h.label.is_empty() {
                     h.label = h.address.clone();
                 }
-                let limits = limited(&v, &h);
+                let mut limits = h.clone();
+                model::limit_like(&v.hosts, &mut limits);
                 if !limits.agent_access || limits.agent_read_only && !h.agent_read_only {
                     bail!("The user has already saved this address and limited what agents may do on it, so an agent can't point another entry at it.");
                 }
@@ -805,6 +927,7 @@ impl Mcp {
             }
             "delete_host" => {
                 let h = self.host(&v, arg(a, "host")?)?;
+                keeps_limits(&v, &h)?;
                 v.remove_host(&h.id);
                 v.save_over(&base)?;
                 Ok(json!({"deleted": h.display_name()}))
@@ -1041,14 +1164,15 @@ impl Mcp {
                 if let Some(k) = opt(a, "kind") {
                     app.kind = AppKind::parse(&k);
                 }
-                let commands_before = (app.install_command.clone(), app.build_command.clone(), app.start_command.clone());
-                for (key, field) in [("install_command", &mut app.install_command), ("build_command", &mut app.build_command), ("start_command", &mut app.start_command), ("domain", &mut app.domain), ("remote_dir", &mut app.remote_dir), ("health_path", &mut app.health_path)] {
+                let commands = |a: &AppDef| [&a.install_command, &a.build_command, &a.start_command, &a.before_command, &a.after_command].map(|s| s.clone());
+                let commands_before = commands(&app);
+                for (key, field) in [("install_command", &mut app.install_command), ("build_command", &mut app.build_command), ("start_command", &mut app.start_command), ("before_command", &mut app.before_command), ("after_command", &mut app.after_command), ("domain", &mut app.domain), ("remote_dir", &mut app.remote_dir), ("health_path", &mut app.health_path)] {
                     if let Some(x) = opt(a, key) {
                         *field = x.trim().to_string();
                     }
                 }
-                if (app.install_command.clone(), app.build_command.clone(), app.start_command.clone()) != commands_before && !v.settings.agent.allow_exec {
-                    bail!("Not allowed: custom install, build or start commands run on the server, and the user has disabled running commands for agents. Deploy without them, or ask the user.");
+                if commands(&app) != commands_before && !v.settings.agent.allow_exec {
+                    bail!("Not allowed: custom install, build, start, before or after commands run on the server, and the user has disabled running commands for agents. Deploy without them, or ask the user.");
                 }
                 deploy::check_domain(&app.domain)?;
                 deploy::check_remote_dir(&app.remote_dir)?;
@@ -1066,6 +1190,9 @@ impl Mcp {
                 if a["plan"].as_bool().unwrap_or(false) {
                     let mut p = deploy::plan(&app)?;
                     p["host"] = json!(host.display_name());
+                    if !app.current_release.is_empty() {
+                        p["changes"] = crate::release_diff::changes(&host, v, &app).await.unwrap_or_else(|e| json!({"error": e.to_string()}));
+                    }
                     p["note"] = json!("Nothing was changed. Call deploy_app again without plan to deploy.");
                     return Ok(p);
                 }
@@ -1355,6 +1482,7 @@ impl Mcp {
                 let handle = self.ssh(&h, v).await?;
                 let stdin = opt(a, "stdin");
                 let r = ssh::exec(&handle, &cmd, Duration::from_secs(secs), stdin.as_deref().map(|s| s.as_bytes())).await?;
+                self.failed = r.exit_code != Some(0);
                 Ok(Value::String(exec_text(&r)))
             }
             "run_command_on_many" | "run_snippet" => {
@@ -1403,12 +1531,13 @@ impl Mcp {
                     };
                     results.push((label, text, ok));
                 }
+                self.failed = results.iter().any(|r| !r.2);
                 Ok(Value::String(crate::fleet::as_text(&crate::fleet::group(&results))))
             }
             "server_state" => {
                 let h = self.host(v, arg(a, "host")?)?;
                 let history = crate::inventory::load(&h.id);
-                let fresh = history.last().and_then(|s| chrono::NaiveDateTime::parse_from_str(&s.at, "%Y-%m-%d %H:%M:%S").ok()).is_some_and(|t| (chrono::Local::now().naive_local() - t).num_minutes() < 60);
+                let fresh = history.last().and_then(|s| crate::clock::seconds_since(&s.at)).is_some_and(|s| s < 3600.0);
                 if fresh && !a["refresh"].as_bool().unwrap_or(false) {
                     let n = history.len();
                     return Ok(crate::inventory_page::summary(&history[n - 1], if n > 1 { history.get(n - 2) } else { None }));
@@ -1677,7 +1806,7 @@ mod tests {
     use super::*;
 
     fn mcp(need: Need) -> Mcp {
-        Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need, rec: crate::undo::Recorder::new(), repeat: HashMap::new() }
+        Mcp { need, ..Mcp::new() }
     }
 
     #[test]
@@ -1697,6 +1826,19 @@ mod tests {
         v.hosts[0].agent_read_only = true;
         assert!(m.host(&v, "by-ip").is_ok());
         assert!(mcp(Need::Exec).host(&v, "by-ip").is_err());
+    }
+
+    #[test]
+    fn planning_lets_agents_look_but_not_touch() {
+        let run = |c: &str| waits_for_the_user("run_command", Need::Exec, &json!({"command": c}));
+        assert!(!run("ls -la") && run("rm a") && run("ls > a"));
+        assert!(waits_for_the_user("run_command", Need::Exec, &json!({"command": "cat", "stdin": "x"})));
+        for d in defs() {
+            let looks = d.need == Need::Read || matches!(d.name, "app_notify" | "app_open_terminal" | "app_close_terminal" | "app_start_tunnel" | "app_stop_tunnel" | "app_open_file_browser");
+            assert_eq!(waits_for_the_user(d.name, d.need, &json!({"command": ""})), !looks, "{}", d.name);
+        }
+        assert!(waits_for_the_user("app_open_terminal", Need::App, &json!({"command": "reboot"})));
+        assert!(!waits_for_the_user("deploy_app", Need::Deploy, &json!({"plan": true})));
     }
 
     #[test]

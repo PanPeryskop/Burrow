@@ -122,8 +122,7 @@ pub fn parse(text: &str) -> Snapshot {
 }
 
 pub fn cert_days(expiry: &str) -> Option<i64> {
-    let t = chrono::NaiveDateTime::parse_from_str(expiry.trim_end_matches(" GMT"), "%b %d %H:%M:%S %Y").ok()?;
-    Some((t - chrono::Utc::now().naive_utc()).num_days())
+    Some(crate::clock::days_until(crate::clock::utc(crate::clock::read_openssl(expiry)?)?))
 }
 
 fn set_diff(area: &'static str, old: &[String], new: &[String], out: &mut Vec<Change>) {
@@ -194,6 +193,11 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Vec<Change> {
     out
 }
 
+pub fn versus(a: &Snapshot, b: &Snapshot) -> Vec<Change> {
+    let plain = |s: &Snapshot| Snapshot { disks: vec![], certs: vec![], ..s.clone() };
+    diff(&plain(a), &plain(b))
+}
+
 fn dir() -> PathBuf {
     let d = model::data_dir().join("inventory");
     let _ = std::fs::create_dir_all(&d);
@@ -256,6 +260,14 @@ pub async fn scan(host: &Host, vault: &Vault) -> Result<(Snapshot, Option<Snapsh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_servers_are_compared_without_their_disks() {
+        let a = Snapshot { os: "Ubuntu 24.04".into(), disks: vec![("/".into(), 10, "40 GB".into())], packages: vec![("nginx".into(), "1.24".into()), ("redis".into(), "7".into())], ..Default::default() };
+        let b = Snapshot { os: "Debian 12".into(), disks: vec![("/".into(), 90, "80 GB".into())], packages: vec![("nginx".into(), "1.22".into())], certs: vec![("x".into(), "y".into())], ..Default::default() };
+        let found: Vec<String> = versus(&a, &b).into_iter().map(|c| c.text).collect();
+        assert_eq!(found, ["Ubuntu 24.04 → Debian 12", "nginx 1.24 → 1.22", "redis 7"]);
+    }
 
     const SAMPLE: &str = "@@os\nUbuntu 24.04.1 LTS\n@@kernel\n6.8.0-45-generic\n@@uptime\nup 3 days\n@@services\nnginx\ncron\nssh\n@@ports\ntcp 0.0.0.0:22 sshd\ntcp 0.0.0.0:80 nginx\n@@cron\n0 3 * * * /root/backup.sh\ncron.d: certbot\n@@users\nroot\ndeploy\n@@packages\nnginx 1.24.0-2\nopenssl 3.0.13\n@@certs\nexample.com|Mar  1 12:00:00 2027 GMT\n@@disks\n/ 42% 41152736\n@@containers\nweb nginx:1\n@@pm2\n[{\"name\":\"api\",\"pm_id\":0,\"monit\":{},\"pm2_env\":{\"status\":\"online\"}}]\n";
 

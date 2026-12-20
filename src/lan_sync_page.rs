@@ -13,13 +13,13 @@ pub struct SyncUi {
     pub address_error: Option<String>,
 }
 
-fn ago(t: chrono::DateTime<chrono::Local>) -> String {
-    let s = (chrono::Local::now() - t).num_seconds().max(0);
+fn ago(t: i64) -> String {
+    let s = (crate::clock::unix() - t).max(0);
     match s {
         s if s < 10 => "just now".into(),
         s if s < 60 => format!("{s}s ago"),
         s if s < 3600 => format!("{}m ago", s / 60),
-        _ => t.format("%H:%M").to_string(),
+        _ => crate::clock::text_of(t, "%H:%M"),
     }
 }
 

@@ -382,6 +382,24 @@ fn inside_quotes(line: &str) -> Vec<String> {
     out
 }
 
+pub fn only_looks(line: &str) -> bool {
+    const PLAIN: [&str; 15] = ["ls", "cat", "head", "tail", "grep", "df", "du", "free", "uptime", "whoami", "id", "uname", "ps", "pwd", "stat"];
+    if line.trim().is_empty() || line.chars().any(|c| matches!(c, '\n' | '\r' | ';' | '&' | '>' | '<' | '`' | '$' | '(' | ')' | '{' | '}')) {
+        return false;
+    }
+    line.split('|').all(|part| {
+        let Ok(w) = shell_words::split(part) else { return false };
+        let Some((cmd, args)) = w.split_first() else { return false };
+        let sub = args.first().map(String::as_str).unwrap_or("");
+        match cmd.as_str() {
+            "docker" => matches!(sub, "ps" | "images" | "logs" | "inspect" | "version"),
+            "systemctl" => matches!(sub, "status" | "list-units" | "list-timers" | "is-active" | "is-enabled" | "show" | "cat"),
+            "journalctl" => args.iter().filter(|a| a.starts_with("--")).all(|a| matches!(a.split('=').next(), Some("--no-pager" | "--since" | "--until" | "--unit" | "--lines" | "--priority" | "--boot" | "--output"))),
+            c => PLAIN.contains(&c),
+        }
+    })
+}
+
 fn check_into(line: &str, depth: usize, out: &mut Vec<&'static str>) {
     if depth > MAX_DEPTH {
         return;
@@ -410,13 +428,17 @@ pub fn check(line: &str) -> Vec<&'static str> {
     out
 }
 
+fn names_a_machine(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic()) && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+}
+
 pub fn strip_prompt(line: &str) -> String {
     let t = line.trim();
     for marker in ["$ ", "# ", "% ", "> ", "❯ ", "➜ ", "λ "] {
         if let Some(p) = t.find(marker) {
             if p < 120 {
                 let before = &t[..p];
-                if before.contains('@') || before.contains(':') || before.contains('~') || before.contains('/') || before.contains(']') || before.is_empty() || before.chars().count() <= 2 {
+                if before.contains('@') || before.contains(':') || before.contains('~') || before.contains('/') || before.contains(']') || before.is_empty() || (before.chars().count() <= 2 && !before.contains(|c: char| c.is_ascii_digit())) || (marker.is_ascii() && marker != "> " && names_a_machine(before)) {
                     return t[p + marker.len()..].trim().to_string();
                 }
             }
@@ -550,5 +572,15 @@ mod tests {
         assert_eq!(strip_prompt("[user@host ~]$ ls -la"), "ls -la");
         assert_eq!(strip_prompt("$ echo hi"), "echo hi");
         assert_eq!(strip_prompt("ls -la"), "ls -la");
+    }
+
+    #[test]
+    fn only_plain_looking_commands_run_while_planning() {
+        for ok in ["ls -la /var/www", "ps aux | grep node | head -5", "docker logs --tail 50 web", "systemctl status nginx", "journalctl -u nginx --since=today --no-pager", "cat /etc/os-release"] {
+            assert!(only_looks(ok), "{ok}");
+        }
+        for bad in ["", "ls; rm -rf /", "ls && reboot", "cat a > b", "ls | xargs rm", "ls $(reboot)", "echo `id`", "grep x f | tee y", "docker rm web", "docker", "systemctl restart nginx", "journalctl --vacuum-time=1s", "journalctl --rotate", "sudo ls", "A=1 ls", "find / -delete", "ls\nreboot", "sed -i s/a/b/ f", "/tmp/ls", "env ls"] {
+            assert!(!only_looks(bad), "{bad}");
+        }
     }
 }

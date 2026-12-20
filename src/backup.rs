@@ -1,6 +1,7 @@
 use crate::app::App;
 use crate::job::{self, Job, SUDO};
-use crate::model::{BackupJob, BackupKind, Host, Vault};
+use crate::model::{BackupJob, BackupKind, BackupLock, Host, Vault};
+use crate::sealed::{self, Sink};
 use crate::ssh::{shell_quote, SshHandle};
 use crate::ui::{self as kit, pal};
 use anyhow::{anyhow, bail, Result};
@@ -30,6 +31,7 @@ pub struct Finished {
 
 #[derive(Default)]
 pub struct BackupState {
+    pub lock_window: Option<LockWindow>,
     pub running: Arc<Mutex<std::collections::HashSet<String>>>,
     pub stop: Arc<tokio::sync::watch::Sender<String>>,
     pub done: Arc<Mutex<Vec<Finished>>>,
@@ -172,8 +174,8 @@ fn tail(err: &[u8]) -> String {
     lines[lines.len().saturating_sub(3)..].join("\n")
 }
 
-fn verify(path: &Path, kind: BackupKind) -> Result<()> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+fn verify(path: &Path, kind: BackupKind, keys: &[String]) -> Result<()> {
+    let mut file = sealed::reader(path, keys)?;
     let bad = |e: std::io::Error| anyhow!("The copy is damaged and was not kept: {e}");
     match kind {
         BackupKind::Postgres => {
@@ -182,6 +184,7 @@ fn verify(path: &Path, kind: BackupKind) -> Result<()> {
             if &magic != b"PGDMP" {
                 bail!("The server sent something that is not a PostgreSQL copy");
             }
+            std::io::copy(&mut file, &mut std::io::sink()).map_err(bad)?;
         }
         BackupKind::Mysql => {
             std::io::copy(&mut flate2::read::GzDecoder::new(file), &mut std::io::sink()).map_err(bad)?;
@@ -197,13 +200,14 @@ fn verify(path: &Path, kind: BackupKind) -> Result<()> {
     Ok(())
 }
 
-async fn dump_to(h: &SshHandle, cmd: &str, out: &Path, kind: BackupKind) -> Result<u64> {
+async fn dump_to(h: &SshHandle, cmd: &str, out: &Path, kind: BackupKind, lock: &BackupLock) -> Result<u64> {
     let mut ch = h.channel_open_session().await?;
     ch.exec(true, cmd).await?;
     let file = crate::secure::private_options().write(true).create(true).truncate(true).open(out).map_err(|e| anyhow!("Cannot write {}: {e}", out.display()))?;
+    let sink = Sink::new(file, lock.current())?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
     let writer = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut file = file;
+        let mut file = sink;
         if kind == BackupKind::Mysql {
             let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
             while let Some(chunk) = rx.blocking_recv() {
@@ -215,7 +219,7 @@ async fn dump_to(h: &SshHandle, cmd: &str, out: &Path, kind: BackupKind) -> Resu
                 file.write_all(&chunk)?;
             }
         }
-        file.sync_all()?;
+        file.finish()?.sync_all()?;
         Ok(())
     });
     let (mut n, mut err, mut code) = (0u64, Vec::new(), None);
@@ -256,20 +260,20 @@ async fn dump_to(h: &SshHandle, cmd: &str, out: &Path, kind: BackupKind) -> Resu
     if n == 0 {
         return fail("The server sent nothing".into());
     }
-    let path = out.to_path_buf();
-    if let Err(e) = tokio::task::spawn_blocking(move || verify(&path, kind)).await? {
+    let (path, keys) = (out.to_path_buf(), lock.keys.clone());
+    if let Err(e) = tokio::task::spawn_blocking(move || verify(&path, kind, &keys)).await? {
         return fail(e.to_string());
     }
     Ok(n)
 }
 
-async fn feed_from(h: &SshHandle, cmd: &str, src: &Path, gunzip: bool) -> Result<()> {
+async fn feed_from(h: &SshHandle, cmd: &str, src: &Path, gunzip: bool, keys: &[String]) -> Result<()> {
+    let file = sealed::reader(src, keys)?;
     let mut ch = h.channel_open_session().await?;
     ch.exec(true, cmd).await?;
-    let file = std::fs::File::open(src)?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(32);
     let reader = tokio::task::spawn_blocking(move || {
-        let mut reader: Box<dyn Read + Send> = if gunzip { Box::new(flate2::read::GzDecoder::new(file)) } else { Box::new(file) };
+        let mut reader: Box<dyn Read + Send> = if gunzip { Box::new(flate2::read::GzDecoder::new(file)) } else { file };
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match reader.read(&mut buf) {
@@ -340,9 +344,33 @@ pub fn prune(dir: &Path, keep: u32) {
 
 const SAFETY: &str = "_before-restore";
 
-fn remove_unfinished(dir: &Path) {
+static COPYING: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+struct Copying(String);
+
+impl Copying {
+    fn start(id: &str) -> Result<Copying> {
+        let mut all = COPYING.lock();
+        if all.iter().any(|x| x == id) {
+            bail!("This backup is running already. Try again when it ends.");
+        }
+        all.push(id.into());
+        Ok(Copying(id.into()))
+    }
+}
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        COPYING.lock().retain(|x| *x != self.0);
+    }
+}
+
+const ABANDONED: Duration = Duration::from_secs(15 * 60);
+
+fn remove_unfinished(dir: &Path, idle: Duration) {
+    let still = |e: &std::fs::DirEntry| e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default() >= idle;
     if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")) {
+        for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part") && still(e)) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -353,12 +381,17 @@ async fn copy_now(job: &BackupJob, host: &Host, vault: &Vault, mark: &str) -> Re
     std::fs::create_dir_all(&dir).map_err(|e| anyhow!("Cannot create {}: {e}", dir.display()))?;
     crate::secure::restrict_dir(&dir);
     let cmd = dump_cmd(job)?;
-    let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
-    remove_unfinished(&dir);
-    let fin = dir.join(format!("{stamp}{mark}.{}", ext(job.kind)));
-    let part = dir.join(format!("{stamp}{mark}.{}.part", ext(job.kind)));
+    let _copying = Copying::start(&job.id)?;
+    let stamp = crate::clock::text("%Y-%m-%d_%H%M%S");
+    remove_unfinished(&dir, ABANDONED);
+    if vault.backup_lock.on && vault.backup_lock.keys.is_empty() {
+        bail!("Encryption is on but there is no recovery key. Open Backups and make one.");
+    }
+    let name = format!("{stamp}{mark}.{}{}", ext(job.kind), if vault.backup_lock.on { sealed::EXT } else { "" });
+    let fin = dir.join(&name);
+    let part = dir.join(format!("{name}.part"));
     let c = job::connect(host, vault).await?;
-    let n = dump_to(&c.handle, &cmd, &part, job.kind).await?;
+    let n = dump_to(&c.handle, &cmd, &part, job.kind, &vault.backup_lock).await?;
     std::fs::rename(&part, &fin)?;
     prune(&dir, job.keep);
     Ok(std::fs::metadata(&fin).map(|m| m.len()).unwrap_or(n))
@@ -366,32 +399,66 @@ async fn copy_now(job: &BackupJob, host: &Host, vault: &Vault, mark: &str) -> Re
 
 pub async fn run(job: BackupJob, host: Host, vault: Vault) -> Result<String> {
     let size = copy_now(&job, &host, &vault, "").await?;
-    Ok(format!("Saved and checked, {}", job::human(size)))
+    Ok(format!("Saved{} and checked, {}", if vault.backup_lock.on { ", encrypted" } else { "" }, job::human(size)))
+}
+
+pub async fn before_deploy(id: &str, vault: &Vault) -> Result<String> {
+    let job = vault.backups.iter().find(|b| b.id == id).cloned().ok_or_else(|| anyhow!("The backup chosen for this app no longer exists. Edit the app and pick another one."))?;
+    let host = vault.host_by_id(&job.host_id).cloned().ok_or_else(|| anyhow!("The server of the backup {} no longer exists", job.name))?;
+    let r = run(job.clone(), host, vault.clone()).await;
+    let (ok, note) = match &r {
+        Ok(n) => (true, n.clone()),
+        Err(e) => (false, e.to_string()),
+    };
+    let _ = Vault::change(|v| {
+        if let Some(j) = v.backups.iter_mut().find(|j| j.id == job.id) {
+            j.last_at = crate::model::now();
+            j.last_ok = ok;
+            j.last_note = note.clone();
+        }
+        Ok(())
+    });
+    r.map(|n| format!("{}: {n}", job.name))
 }
 
 pub async fn restore(job: BackupJob, host: Host, vault: Vault, file: PathBuf, safety: bool) -> Result<String> {
     let cmd = restore_cmd(&job)?;
-    let (path, kind) = (file.clone(), job.kind);
-    tokio::task::spawn_blocking(move || verify(&path, kind)).await??;
+    let (path, kind, keys) = (file.clone(), job.kind, vault.backup_lock.keys.clone());
+    tokio::task::spawn_blocking(move || verify(&path, kind, &keys)).await??;
     if safety {
         copy_now(&job, &host, &vault, SAFETY).await.map_err(|e| anyhow!("Nothing was restored, because the safety copy failed: {e}. Untick it to restore anyway."))?;
     }
     let c = job::connect(&host, &vault).await?;
-    feed_from(&c.handle, &cmd, &file, job.kind == BackupKind::Mysql).await?;
+    feed_from(&c.handle, &cmd, &file, job.kind == BackupKind::Mysql, &vault.backup_lock.keys).await?;
     Ok(format!("Restored {} from {}", job.target, file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()))
 }
 
-pub fn due(j: &BackupJob, now: chrono::NaiveDateTime) -> bool {
+pub fn save_readable(from: &Path, to: &Path, keys: &[String]) -> Result<u64> {
+    let mut data = sealed::reader(from, keys)?;
+    let part = PathBuf::from(format!("{}.part", to.display()));
+    let mut out = crate::secure::private_options().write(true).create(true).truncate(true).open(&part).map_err(|e| anyhow!("Cannot write {}: {e}", part.display()))?;
+    let done = std::io::copy(&mut data, &mut out).and_then(|n| out.sync_all().map(|_| n));
+    drop(out);
+    match done.and_then(|n| std::fs::rename(&part, to).map(|_| n)) {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            bail!("The readable copy was not saved: {e}")
+        }
+    }
+}
+
+pub fn due(j: &BackupJob, now: jiff::civil::DateTime) -> bool {
     if j.every_hours == 0 {
         return false;
     }
-    match chrono::NaiveDateTime::parse_from_str(&j.last_at, "%Y-%m-%d %H:%M:%S") {
-        Ok(t) => {
-            let passed = (now - t).num_minutes();
+    match crate::clock::read(&j.last_at) {
+        Some(t) => {
+            let passed = crate::clock::minutes_between(t, now);
             let wait = if j.last_ok { j.every_hours as i64 * 60 - 5 } else { 60 };
             passed < 0 || passed >= wait
         }
-        Err(_) => true,
+        None => true,
     }
 }
 
@@ -418,7 +485,7 @@ pub fn start(app: &mut App, job: &BackupJob, scheduled: bool) {
         let (ok, note) = match r {
             Ok(n) => (true, n),
             Err(e) => {
-                remove_unfinished(&dir);
+                remove_unfinished(&dir, Duration::ZERO);
                 (false, e.to_string())
             }
         };
@@ -456,7 +523,7 @@ pub fn tick(app: &mut App) {
         return;
     }
     app.pages.backups.checked_at = Some(Instant::now());
-    let now = chrono::Local::now().naive_local();
+    let now = crate::clock::now();
     let jobs: Vec<BackupJob> = app.vault.backups.iter().filter(|j| due(j, now)).cloned().collect();
     for j in jobs {
         start(app, &j, true);
@@ -494,11 +561,29 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             crate::files::open_with_system(&dir.to_string_lossy());
         }
     });
-    if let Some(cloud) = cloud_folder(&dir) {
-        ui.label(RichText::new(format!("{}  These files are not encrypted and this folder is copied to {cloud}. Pick a folder outside it if the data is private.", icon::WARNING)).size(12.0).color(pal::WARN()));
-    } else {
-        ui.label(RichText::new("The files are not encrypted: anyone who can open this folder can read them.").size(12.0).color(pal::MUTED()));
-    }
+    ui.horizontal(|ui| {
+        let mut on = app.vault.backup_lock.on;
+        if ui.checkbox(&mut on, "Encrypt new copies").changed() {
+            if on {
+                app.pages.backups.lock_window = Some(LockWindow { key: app.vault.backup_lock.keys.first().cloned().unwrap_or_else(sealed::new_key), turn_on: true, ..Default::default() });
+            } else {
+                app.vault.backup_lock.on = false;
+                app.save();
+            }
+        }
+        if app.vault.backup_lock.keys.is_empty() {
+            if ui.small_button("I have a recovery key").clicked() {
+                app.pages.backups.lock_window = Some(LockWindow { turn_on: false, ..Default::default() });
+            }
+        } else if ui.small_button(format!("{}  Recovery key", icon::KEY)).clicked() {
+            app.pages.backups.lock_window = Some(LockWindow { key: app.vault.backup_lock.keys[0].clone(), ..Default::default() });
+        }
+    });
+    match (app.vault.backup_lock.on, cloud_folder(&dir)) {
+        (true, _) => ui.label(RichText::new("New copies can be opened only with your recovery key. Older copies in the folder stay as they are.").size(12.0).color(pal::MUTED())),
+        (false, Some(cloud)) => ui.label(RichText::new(format!("{}  These files are not encrypted and this folder is copied to {cloud}. Encrypt them or pick a folder outside it if the data is private.", icon::WARNING)).size(12.0).color(pal::WARN())),
+        (false, None) => ui.label(RichText::new("The files are not encrypted: anyone who can open this folder can read them.").size(12.0).color(pal::MUTED())),
+    };
     ui.add_space(10.0);
     editor(app, ui);
     let running = app.pages.backups.running.lock().clone();
@@ -587,6 +672,98 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     restore_window(app, ui.ctx());
+    lock_window(app, ui.ctx());
+}
+
+#[derive(Default)]
+pub struct LockWindow {
+    pub key: String,
+    pub turn_on: bool,
+    pub shown: bool,
+    pub kept: bool,
+    pub typed: String,
+    pub error: String,
+}
+
+fn save_key_file(path: &Path, key: &str) -> Result<()> {
+    let text = format!("# Burrow backup recovery key\n# Open a copy without Burrow (needs age 1.3 or newer, age-encryption.org):\n#   age -d -i this-file.txt -o copy copy.age\n{key}\n");
+    crate::secure::write_private(path, text.as_bytes())?;
+    Ok(())
+}
+
+fn lock_window(app: &mut App, ctx: &egui::Context) {
+    let Some(mut w) = app.pages.backups.lock_window.take() else { return };
+    let (mut open, mut done) = (true, false);
+    egui::Window::new("Recovery key").open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(500.0).show(ctx, |ui| {
+        ui.set_width(500.0_f32.min(ctx.content_rect().width() - 60.0));
+        if !w.key.is_empty() {
+            ui.label(RichText::new("This key opens your encrypted copies. Burrow keeps it in your vault. If this computer is lost and you have no other record of the key, the copies can never be opened.").color(pal::TEXT()));
+            ui.add_space(6.0);
+            egui::Frame::new().fill(pal::BG()).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let text = if w.shown { w.key.clone() } else { "\u{2022}".repeat(40) };
+                ui.add(egui::Label::new(RichText::new(text).monospace().color(pal::TEXT())).wrap());
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button(if w.shown { "Hide" } else { "Show" }).clicked() {
+                    w.shown = !w.shown;
+                }
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(w.key.clone());
+                    app.toast("Recovery key copied. Paste it into your password manager.", true);
+                }
+                if ui.button("Save to a file...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().set_file_name("burrow-recovery-key.txt").save_file() {
+                        match save_key_file(&p, &w.key) {
+                            Ok(()) => app.toast("Recovery key saved. Keep the file away from this computer.", true),
+                            Err(e) => app.toast(e.to_string(), false),
+                        }
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
+        if w.turn_on {
+            ui.checkbox(&mut w.kept, "I keep this key somewhere outside this computer");
+            ui.add_space(4.0);
+            if ui.add_enabled(w.kept, kit::primary_button("Encrypt new copies")).clicked() {
+                app.vault.backup_lock.add(w.key.clone());
+                app.vault.backup_lock.on = true;
+                app.save();
+                app.toast("New copies will be encrypted", true);
+                done = true;
+            }
+            ui.add_space(6.0);
+        }
+        ui.separator();
+        ui.label(RichText::new("Use a key you already have, for example from another computer:").size(12.5).color(pal::MUTED()));
+        ui.horizontal(|ui| {
+            ui.add(kit::field(&mut w.typed).password(true).hint_text("AGE-SECRET-KEY-...").desired_width((ui.available_width() - 70.0).max(160.0)));
+            if ui.add_enabled(!w.typed.trim().is_empty(), egui::Button::new("Use")).clicked() {
+                match sealed::read_key(&w.typed) {
+                    Ok(k) if w.turn_on => {
+                        w.key = k;
+                        w.typed.clear();
+                        w.error.clear();
+                    }
+                    Ok(k) => {
+                        app.vault.backup_lock.add(k);
+                        app.save();
+                        app.toast("Recovery key added. Copies made with your earlier keys still open too.", true);
+                        done = true;
+                    }
+                    Err(e) => w.error = e.to_string(),
+                }
+            }
+        });
+        if !w.error.is_empty() {
+            ui.label(RichText::new(&w.error).size(12.0).color(pal::DANGER()));
+        }
+    });
+    if open && !done {
+        app.pages.backups.lock_window = Some(w);
+    }
 }
 
 fn editor(app: &mut App, ui: &mut egui::Ui) {
@@ -728,7 +905,7 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
     let busy = app.pages.backups.restoring.running();
     let host = app.vault.host_by_id(&j.host_id).map(|h| h.display_name()).unwrap_or_default();
     let production = app.vault.host_by_id(&j.host_id).is_some_and(|h| h.production);
-    egui::Window::new(format!("Restore {}", j.name)).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).default_width(480.0).show(ctx, |ui| {
+    egui::Window::new(format!("Restore {}", j.name)).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(480.0).show(ctx, |ui| {
         if production {
             ui.label(RichText::new(format!("{host} is a production server. Its users see the change right away.")).strong().color(pal::DANGER()));
         }
@@ -757,7 +934,7 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
             None if busy => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Restoring...");
+                    ui.label("Working...");
                 });
             }
             None => {}
@@ -773,6 +950,18 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
             if ui.button(format!("{}  Other file...", icon::FILE)).clicked() {
                 if let Some(p) = rfd::FileDialog::new().pick_file() {
                     pick = Some(p);
+                }
+            }
+            let name = pick.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if let (Some(plain), Some(from)) = (name.strip_suffix(sealed::EXT), pick.clone()) {
+                if ui.add_enabled(!busy, egui::Button::new("Save a readable copy...")).on_hover_text("Decrypt this copy into a file you choose, without touching the server").clicked() {
+                    if let Some(to) = rfd::FileDialog::new().set_file_name(plain).save_file() {
+                        let keys = app.vault.backup_lock.keys.clone();
+                        app.pages.backups.restoring.start(&app.shared.rt, &app.shared.ctx, async move {
+                            let n = tokio::task::spawn_blocking(move || save_readable(&from, &to, &keys)).await??;
+                            Ok(format!("Saved a readable copy, {}", job::human(n)))
+                        });
+                    }
                 }
             }
         });
@@ -821,7 +1010,7 @@ mod tests {
 
     #[test]
     fn knows_when_a_backup_is_due() {
-        let now = chrono::NaiveDateTime::parse_from_str("2026-12-02 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let now = crate::clock::read("2026-12-02 12:00:00").unwrap();
         let mut j = BackupJob::default();
         assert!(due(&j, now));
         j.every_hours = 168;

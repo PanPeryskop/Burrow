@@ -101,7 +101,7 @@ pub fn human_age(ms: i64) -> String {
 pub fn parse_pm2(json: &str) -> Result<Vec<Service>> {
     let start = json.find('[').ok_or_else(|| anyhow!("pm2 gave no list"))?;
     let v: Value = serde_json::from_str(json[start..].trim())?;
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::clock::millis();
     Ok(v.as_array()
         .into_iter()
         .flatten()

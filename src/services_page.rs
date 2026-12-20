@@ -1,9 +1,10 @@
+use crate::a11y::Named;
 use crate::app::{App, Page};
 use crate::model::{ForwardKind, Host, PortForward};
 use crate::services::{human_bytes, Hub, Kind, Listen, Service};
 use crate::shared::Shared;
 use crate::ui::{self as kit, pal};
-use egui::{Color32, RichText, Sense, Vec2};
+use egui::{RichText, Sense, Vec2};
 use egui_phosphor::regular as icon;
 use std::time::{Duration, Instant};
 
@@ -252,7 +253,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
             for h in &hosts {
                 ui.selectable_value(&mut pick, h.id.clone(), h.display_name());
             }
-        });
+        }).response.on_hover_text("Server");
         if ui.add_enabled(!loading, egui::Button::new(format!("{}  Refresh", icon::ARROW_CLOCKWISE))).clicked() {
             refresh = true;
         }
@@ -301,6 +302,12 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.add_space(6.0);
     let kind = app.pages.services.kind;
+    if kind == Kind::Docker && listing.as_ref().and_then(|l| l.docker.as_ref()).is_some_and(Result::is_ok) {
+        if ui.button(format!("{}  Images, volumes and Compose", icon::CUBE)).clicked() {
+            crate::docker::open(app, &host);
+        }
+        ui.add_space(4.0);
+    }
     if kind == Kind::Systemd {
         ui.horizontal(|ui| {
             ui.add(kit::field(&mut app.pages.services.filter).hint_text(format!("{}  Filter services", icon::MAGNIFYING_GLASS)).desired_width(240.0));
@@ -310,6 +317,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     }
     let mut act: Option<(Kind, String, &'static str)> = None;
     let mut show_logs: Option<(Kind, String)> = None;
+    let mut shell: Option<String> = None;
     let mut fwd_click: Option<FwdClick> = None;
     let forwards = app.vault.forwards.clone();
     let shared = app.shared.clone();
@@ -318,13 +326,13 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     let mut close_logs = false;
     if let Some((k, n, text)) = &logs {
         let max_h = (ui.available_height() - 140.0).max(180.0);
-        egui::TopBottomPanel::bottom(egui::Id::new("services-logs"))
+        egui::Panel::bottom(egui::Id::unique("services-logs"))
             .resizable(true)
-            .min_height(140.0)
-            .max_height(max_h)
-            .default_height((ui.available_height() * 0.42).max(200.0))
+            .min_size(140.0)
+            .max_size(max_h)
+            .default_size((ui.available_height() * 0.42).max(200.0))
             .frame(egui::Frame::new().fill(pal::BG()).inner_margin(egui::Margin { left: 0, right: 0, top: 12, bottom: 0 }))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.set_min_height(ui.max_rect().height());
                 let top = ui.max_rect().top() - 6.0;
                 let grip = egui::Rect::from_center_size(egui::pos2(ui.max_rect().center().x, top), Vec2::new(44.0, 4.0));
@@ -466,6 +474,9 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                             if ui.button(label(icon::SCROLL, "Logs")).on_hover_text("Logs").clicked() {
                                 show_logs = Some((kind, s.name.clone()));
                             }
+                            if kind == Kind::Docker && s.running && ui.button(icon::TERMINAL_WINDOW).on_hover_text("Open a shell in this container").clicked() {
+                                shell = Some(s.name.clone());
+                            }
                             if let Some(c) = forward_button(ui, &shared, &forwards, pending_id.as_deref(), &host, kind, s) {
                                 fwd_click = Some(c);
                             }
@@ -475,6 +486,9 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
             });
         }
     });
+    if let Some(c) = shell {
+        app.open_terminal(&host, Some(crate::docker::shell_cmd(&c)), None);
+    }
     if close_logs {
         app.pages.services.hub.hosts.lock().entry(host.id.clone()).or_default().logs = None;
     }
@@ -561,6 +575,7 @@ pub fn running_tab(app: &mut App, ui: &mut egui::Ui, s: &crate::ssh::TermSession
             for s in items {
                 let open = app.pages.services.side_open.as_ref().is_some_and(|(ok, on)| *ok == k && on == &s.name);
                 let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                let resp = resp.choice(egui::accesskit::Role::Button, &format!("{}, {}", s.name, s.status), open);
                 ui.painter().rect_filled(row, 7.0, if open || resp.hovered() { pal::CARD_HOVER() } else { pal::CARD() });
                 let c = if s.failed { pal::DANGER() } else if s.running { pal::OK() } else { pal::MUTED() };
                 ui.painter().circle_filled(row.left_center() + Vec2::new(12.0, 0.0), 4.5, c);
@@ -801,7 +816,7 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let label = if what == "stop" { "Stop it" } else { "Restart it" };
-            if ui.add(egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(pal::DANGER()).min_size(Vec2::new(110.0, 32.0))).clicked() {
+            if ui.add(egui::Button::new(RichText::new(label).strong().color(pal::on(pal::DANGER()))).fill(pal::DANGER()).min_size(Vec2::new(110.0, 32.0))).clicked() {
                 answer = Some(true);
             }
             if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(100.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {

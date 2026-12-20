@@ -36,10 +36,10 @@ impl Part {
         match self {
             Part::Hosts => "Servers and their passwords",
             Part::Keys => "SSH keys",
-            Part::Snippets => "Snippets",
+            Part::Snippets => "Snippets and scenarios",
             Part::Forwards => "Tunnels",
             Part::Apps => "Apps and their environment variables",
-            Part::Backups => "Backup plans",
+            Part::Backups => "Backup plans and their recovery keys",
             Part::KnownHosts => "Known server identities",
             Part::Settings => "Settings, look and agent permissions",
             Part::History => "Connection history",
@@ -50,7 +50,7 @@ impl Part {
     }
 
     pub fn secret(self) -> bool {
-        matches!(self, Part::Hosts | Part::Keys | Part::Apps)
+        matches!(self, Part::Hosts | Part::Keys | Part::Apps | Part::Backups)
     }
 }
 
@@ -71,9 +71,11 @@ pub struct Contents {
     pub hosts: Option<Vec<Host>>,
     pub keys: Option<Vec<SshKey>>,
     pub snippets: Option<Vec<Snippet>>,
+    pub scenarios: Option<Vec<crate::scenarios::Scenario>>,
     pub forwards: Option<Vec<PortForward>>,
     pub apps: Option<Vec<AppDef>>,
     pub backups: Option<Vec<BackupJob>>,
+    pub backup_keys: Vec<String>,
     pub known_hosts: Option<Vec<KnownHost>>,
     pub settings: Option<Settings>,
     pub history: Option<Vec<HistoryEntry>>,
@@ -87,7 +89,7 @@ impl Contents {
         match p {
             Part::Hosts => self.hosts.as_ref().map(|v| v.len()),
             Part::Keys => self.keys.as_ref().map(|v| v.len()),
-            Part::Snippets => self.snippets.as_ref().map(|v| v.len()),
+            Part::Snippets => self.snippets.as_ref().map(|v| v.len() + self.scenarios.as_ref().map_or(0, Vec::len)),
             Part::Forwards => self.forwards.as_ref().map(|v| v.len()),
             Part::Apps => self.apps.as_ref().map(|v| v.len()),
             Part::Backups => self.backups.as_ref().map(|v| v.len()),
@@ -131,6 +133,7 @@ pub fn collect(v: &Vault, parts: &HashSet<Part>) -> Contents {
     }
     if has(Part::Snippets) {
         c.snippets = Some(v.snippets.clone());
+        c.scenarios = Some(v.scenarios.clone());
     }
     if has(Part::Forwards) {
         c.forwards = Some(v.forwards.clone());
@@ -140,6 +143,7 @@ pub fn collect(v: &Vault, parts: &HashSet<Part>) -> Contents {
     }
     if has(Part::Backups) {
         c.backups = Some(v.backups.clone());
+        c.backup_keys = v.backup_lock.keys.clone();
     }
     if has(Part::KnownHosts) {
         c.known_hosts = Some(v.known_hosts.clone());
@@ -227,8 +231,12 @@ pub fn strip_secrets(c: &mut Contents) {
     if let Some(s) = c.settings.as_mut() {
         s.sync.enabled = false;
         s.sync.password.clear();
+        s.sync.folder_on = false;
+        s.sync.folder_password.clear();
+        s.team = Default::default();
     }
     c.keys = None;
+    c.backup_keys.clear();
     c.changes = None;
     c.agent_log = None;
 }
@@ -298,9 +306,11 @@ fn from_vault(v: Vault, parts: &HashSet<Part>) -> Contents {
         hosts: has(Part::Hosts).then_some(v.hosts),
         keys: has(Part::Keys).then_some(v.keys),
         snippets: has(Part::Snippets).then_some(v.snippets),
+        scenarios: has(Part::Snippets).then_some(v.scenarios),
         forwards: has(Part::Forwards).then_some(v.forwards),
         apps: has(Part::Apps).then_some(v.apps),
         backups: has(Part::Backups).then_some(v.backups),
+        backup_keys: if has(Part::Backups) { v.backup_lock.keys } else { vec![] },
         known_hosts: has(Part::KnownHosts).then_some(v.known_hosts),
         settings: has(Part::Settings).then_some(v.settings),
         history: has(Part::History).then_some(v.history),
@@ -344,6 +354,11 @@ pub fn apply(v: &mut Vault, mut c: Contents, parts: &HashSet<Part>, replace: boo
             }
         };
     }
+    for h in c.hosts.iter_mut().flatten() {
+        h.agent_full_until = 0;
+        h.agent_confirm = h.agent_confirm.filter(|l| *l != model::ConfirmLevel::Off);
+    }
+    c.snippets.iter_mut().flatten().for_each(|s| s.timer = Default::default());
     if !replace {
         for h in c.hosts.iter_mut().flatten() {
             model::limit_like(&v.hosts, h);
@@ -352,13 +367,24 @@ pub fn apply(v: &mut Vault, mut c: Contents, parts: &HashSet<Part>, replace: boo
     part!(Part::Hosts, hosts, |a: &Host, b: &Host| a.id == b.id);
     part!(Part::Keys, keys, |a: &SshKey, b: &SshKey| a.id == b.id || (!a.fingerprint.is_empty() && a.fingerprint == b.fingerprint));
     part!(Part::Snippets, snippets, |a: &Snippet, b: &Snippet| a.id == b.id || a.name == b.name);
+    part!(Part::Snippets, scenarios, |a: &crate::scenarios::Scenario, b: &crate::scenarios::Scenario| a.id == b.id || a.name == b.name);
     part!(Part::Forwards, forwards, |a: &PortForward, b: &PortForward| a.id == b.id);
     part!(Part::Apps, apps, |a: &AppDef, b: &AppDef| a.id == b.id);
     part!(Part::Backups, backups, |a: &BackupJob, b: &BackupJob| a.id == b.id);
+    if has(Part::Backups) {
+        add_missing(&mut v.backup_lock.keys, c.backup_keys.iter().filter_map(|k| crate::sealed::read_key(k).ok()).collect(), |a, b| a == b);
+    }
     part!(Part::KnownHosts, known_hosts, |a: &KnownHost, b: &KnownHost| a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port && a.fingerprint == b.fingerprint);
     if has(Part::Settings) {
         if let Some(mut s) = c.settings {
             s.last_seen_version = v.settings.last_seen_version.clone();
+            s.lock = v.settings.lock.clone();
+            s.console = v.settings.console.clone();
+            s.team = v.settings.team.clone();
+            s.sync.folder_on = v.settings.sync.folder_on;
+            s.sync.folder = v.settings.sync.folder.clone();
+            s.sync.folder_id = v.settings.sync.folder_id.clone();
+            s.sync.folder_password = v.settings.sync.folder_password.clone();
             v.settings = s;
             out.notes.push("Settings and look were replaced".into());
         }
@@ -461,6 +487,9 @@ pub fn settings_warnings(cur: &Settings, new: &Settings) -> Vec<String> {
     if confirm_rank(b.confirm) < confirm_rank(a.confirm) {
         out.push("asks you before fewer agent actions".to_string());
     }
+    if a.dry_run && !b.dry_run {
+        out.push("lets agents change things right away instead of only planning them".to_string());
+    }
     if new.warn_commands == model::WarnLevel::Off && cur.warn_commands != model::WarnLevel::Off {
         out.push("turns off risky command warnings".to_string());
     }
@@ -478,7 +507,7 @@ pub fn settings_warnings(cur: &Settings, new: &Settings) -> Vec<String> {
 }
 
 pub fn default_name() -> String {
-    format!("burrow-{}.{EXT}", chrono::Local::now().format("%Y-%m-%d"))
+    format!("burrow-{}.{EXT}", crate::clock::text("%Y-%m-%d"))
 }
 
 #[cfg(test)]
@@ -525,6 +554,9 @@ mod tests {
         v.keys = vec![SshKey { private_key: "hunter2".into(), ..Default::default() }];
         v.apps = vec![AppDef { env: vec![("TOKEN".into(), "hunter2".into())], ..Default::default() }];
         v.settings.sync.password = "hunter2".into();
+        v.settings.sync.folder_password = "hunter2".into();
+        v.settings.team.sign_key = "hunter2".into();
+        v.settings.team.open_key = "hunter2".into();
         v.backups = vec![BackupJob { id: "b1".into(), host_id: "h1".into(), ..Default::default() }];
         let parts: HashSet<Part> = [Part::Hosts, Part::Keys, Part::Apps, Part::Settings, Part::Backups].into_iter().collect();
         let mut c = collect(&v, &parts);

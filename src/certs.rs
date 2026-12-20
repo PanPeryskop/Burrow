@@ -14,14 +14,14 @@ pub const WARN_DAYS: i64 = 14;
 #[derive(Clone, Debug, PartialEq)]
 pub struct CertInfo {
     pub domain: String,
-    pub expires: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires: Option<i64>,
     pub problem: Option<String>,
     pub error: Option<String>,
 }
 
 impl CertInfo {
     pub fn days_left(&self) -> Option<i64> {
-        self.expires.map(|e| (e - chrono::Utc::now()).num_days())
+        self.expires.map(crate::clock::days_until)
     }
 
     pub fn needs_attention(&self) -> bool {
@@ -70,7 +70,7 @@ fn tlv(d: &[u8], i: usize) -> Option<(u8, usize, usize)> {
     (end <= d.len()).then_some((tag, start, end))
 }
 
-fn parse_time(tag: u8, s: &[u8]) -> Option<chrono::DateTime<chrono::Utc>> {
+fn parse_time(tag: u8, s: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(s).ok()?.trim_end_matches('Z');
     let full = match tag {
         0x17 => {
@@ -80,11 +80,10 @@ fn parse_time(tag: u8, s: &[u8]) -> Option<chrono::DateTime<chrono::Utc>> {
         0x18 => s.to_string(),
         _ => return None,
     };
-    let t = chrono::NaiveDateTime::parse_from_str(full.get(0..14)?, "%Y%m%d%H%M%S").ok()?;
-    Some(t.and_utc())
+    crate::clock::utc(jiff::civil::DateTime::strptime("%Y%m%d%H%M%S", full.get(0..14)?).ok()?)
 }
 
-pub fn not_after(der: &[u8]) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn not_after(der: &[u8]) -> Option<i64> {
     let (t, s, _) = tlv(der, 0)?;
     if t != 0x30 {
         return None;
@@ -156,7 +155,7 @@ pub fn explain(err: &str) -> String {
     }
 }
 
-pub fn check(domain: &str) -> Result<(chrono::DateTime<chrono::Utc>, Option<String>)> {
+pub fn check(domain: &str) -> Result<(i64, Option<String>)> {
     let (host, port) = clean_domain(domain).ok_or_else(|| anyhow!("not a domain name"))?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let inspect = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -262,7 +261,7 @@ mod tests {
         der.extend_from_slice(&[0x30, tbs.len() as u8]);
         der.extend_from_slice(&tbs);
         let t = not_after(&der).unwrap();
-        assert_eq!(t.format("%Y-%m-%d").to_string(), "2027-03-01");
+        assert_eq!(jiff::Timestamp::from_second(t).unwrap().strftime("%Y-%m-%d").to_string(), "2027-03-01");
         assert!(parse_time(0x18, b"20301231235959Z").is_some());
     }
 }

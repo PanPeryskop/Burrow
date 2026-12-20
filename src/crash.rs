@@ -30,7 +30,7 @@ fn write(text: &str) {
         let _ = std::fs::rename(&path, path.with_extension("old.log"));
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{} Burrow {} ({} {})\n{text}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+        let _ = writeln!(f, "{} Burrow {} ({} {})\n{text}\n", crate::clock::text("%Y-%m-%d %H:%M:%S"), env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
     }
 }
 

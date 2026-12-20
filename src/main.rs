@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod a11y;
+mod access;
 mod agent_page;
 mod alerts;
 mod ai;
@@ -7,44 +9,75 @@ mod app;
 mod apps_page;
 mod ask;
 mod backup;
+mod branches;
+mod blocks;
 mod bundle;
 mod bundle_page;
+mod calendar;
 mod certs;
 mod changes_page;
+mod cli;
+mod clock;
 mod crash;
 mod cron;
 mod cmd_history;
+mod compare;
 mod confirm;
 mod danger;
 mod dbopen;
 mod diagnose;
+mod dbbrowse;
 mod deploy;
 mod disk;
+mod docker;
+mod done;
 mod files;
+mod first_run;
 mod fleet;
+mod folder_sync;
+mod hello;
+mod history;
+mod imports;
 mod integrations;
 mod job;
+mod keys;
 mod inventory;
 mod inventory_page;
 mod lan_sync;
 mod lan_sync_page;
+mod links;
+#[cfg(test)]
+mod live_deploy_tests;
 #[cfg(test)]
 mod live_ssh_tests;
 mod local;
 mod lock;
+mod logs;
 mod mcp;
 mod model;
 mod notes;
 mod pages;
+mod panes;
 mod remote_edit;
 mod persist;
+mod planned;
+mod preview;
+mod record;
+mod release_diff;
+mod scenarios;
+mod ssh_cert;
+mod sealed;
 mod secure;
 mod security;
 mod services;
 mod services_page;
 mod shared;
 mod ssh;
+mod status_page;
+mod sudo;
+mod team;
 mod term;
+mod timed;
 mod transfer;
 mod ui;
 #[cfg(test)]
@@ -55,6 +88,7 @@ mod update;
 mod upgrade_tests;
 mod vault_key;
 mod wol;
+mod workspace;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -85,9 +119,8 @@ fn main() {
         }
         return;
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Burrow - SSH terminal, files and tunnels\n\n  burrow        open the app\n  burrow --mcp  run the MCP server for AI agents (stdio)");
-        return;
+    if let Some(code) = cli::start(&args[1..]) {
+        std::process::exit(code);
     }
 
     if let Some(f) = args.iter().skip(1).find(|a| a.to_lowercase().ends_with(".burrow")) {

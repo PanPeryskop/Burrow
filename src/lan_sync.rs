@@ -20,20 +20,23 @@ const MAX_TRIES: u32 = 30;
 const TRIES_WINDOW: Duration = Duration::from_secs(600);
 const SALT: &[u8] = b"burrow-lan-sync-v1";
 const MAX_FRAME: u32 = 32 * 1024 * 1024;
-const LOCAL_SETTINGS: [&str; 7] = ["sync", "last_seen_version", "external_editor", "agent", "agent_chat", "alerts", "backup_dir"];
-const REFERENCES: [(&str, &str, &str); 6] = [
+const LOCAL_SETTINGS: [&str; 10] = ["sync", "last_seen_version", "external_editor", "agent", "agent_chat", "alerts", "backup_dir", "lock", "console", "team"];
+const REFERENCES: [(&str, &str, &str); 8] = [
     ("hosts", "key_id", "keys"),
     ("hosts", "jump_host", "hosts"),
     ("hosts", "startup_snippet", "snippets"),
     ("forwards", "host_id", "hosts"),
     ("apps", "host_id", "hosts"),
+    ("apps", "backup_first", "backups"),
+    ("apps", "preview_of", "apps"),
     ("backups", "host_id", "hosts"),
 ];
 
 fn local_fields(c: &str) -> &'static [&'static str] {
     match c {
-        "hosts" => &["agent_access", "agent_read_only", "last_connected", "connect_count"],
+        "hosts" => &["agent_access", "agent_read_only", "agent_full_until", "agent_confirm", "last_connected", "connect_count"],
         "apps" => &["local_path"],
+        "snippets" => &["timer"],
         "backups" => &["every_hours", "last_at", "last_ok", "last_note"],
         _ => &[],
     }
@@ -62,7 +65,7 @@ const COMMON_NETS: [[u8; 3]; 19] = [
     [10, 10, 10],
     [172, 16, 0],
 ];
-pub const COLLECTIONS: [&str; 8] = ["keys", "hosts", "snippets", "forwards", "apps", "backups", "known_hosts", "settings"];
+pub const COLLECTIONS: [&str; 9] = ["keys", "hosts", "snippets", "scenarios", "forwards", "apps", "backups", "known_hosts", "settings"];
 
 pub type Items = BTreeMap<String, BTreeMap<String, Value>>;
 pub type Hashes = BTreeMap<String, BTreeMap<String, String>>;
@@ -102,6 +105,7 @@ pub fn items_of(v: &Vault) -> Items {
     out.insert("hosts".into(), list(&v.hosts, |x| x.id.clone()));
     out.insert("keys".into(), list(&v.keys, |x| x.id.clone()));
     out.insert("snippets".into(), list(&v.snippets, |x| x.id.clone()));
+    out.insert("scenarios".into(), list(&v.scenarios, |x| x.id.clone()));
     out.insert("forwards".into(), list(&v.forwards, |x| x.id.clone()));
     out.insert("apps".into(), list(&v.apps, |x| x.id.clone()));
     out.insert("backups".into(), list(&v.backups, |x| x.id.clone()));
@@ -152,7 +156,12 @@ pub fn apply_items(v: &mut Vault, items: &Items) {
         model::limit_like(&before, h);
     }
     v.keys = rebuild("keys", &v.keys, |x| x.id.clone(), items);
+    let known: HashSet<String> = v.snippets.iter().map(|s| s.id.clone()).collect();
     v.snippets = rebuild("snippets", &v.snippets, |x| x.id.clone(), items);
+    for s in v.snippets.iter_mut().filter(|s| !known.contains(&s.id)) {
+        s.timer = Default::default();
+    }
+    v.scenarios = rebuild("scenarios", &v.scenarios, |x| x.id.clone(), items);
     v.forwards = rebuild("forwards", &v.forwards, |x| x.id.clone(), items);
     v.apps = rebuild("apps", &v.apps, |x| x.id.clone(), items);
     let known: HashSet<String> = v.backups.iter().map(|b| b.id.clone()).collect();
@@ -177,7 +186,7 @@ pub fn apply_items(v: &mut Vault, items: &Items) {
     }
 }
 
-fn hash_value(c: &str, v: &Value) -> String {
+pub fn hash_value(c: &str, v: &Value) -> String {
     let bytes = match v {
         Value::Object(m) if !local_fields(c).is_empty() => {
             let mut m = m.clone();
@@ -230,6 +239,7 @@ fn identity(c: &str, v: &Value) -> Option<String> {
     let f = |k: &str| v.get(k).map(|x| x.to_string().to_lowercase()).unwrap_or_default();
     let key = match c {
         "snippets" => format!("{}|{}", f("name"), f("command")),
+        "scenarios" => format!("{}|{}", f("name"), f("steps")),
         "hosts" => format!("{}|{}|{}", f("address"), f("port"), f("username")),
         "keys" if v.get("fingerprint").and_then(|x| x.as_str()).is_some_and(|x| !x.is_empty()) => f("fingerprint"),
         "forwards" => format!("{}|{}|{}|{}|{}", f("host_id"), f("kind"), f("bind_port"), f("dest_host"), f("dest_port")),
@@ -270,22 +280,25 @@ fn likeness(a: &Value, b: &Value) -> usize {
     }
 }
 
+fn pairs(c: &str, l: &BTreeMap<String, Value>, r: &BTreeMap<String, Value>, known: impl Fn(&String) -> bool) -> Vec<(String, String)> {
+    let mut free: Vec<(&String, &Value)> = l.iter().filter(|(id, _)| !r.contains_key(*id) && !known(id)).collect();
+    let mut out = vec![];
+    for (rid, rv) in r.iter().filter(|(id, _)| !l.contains_key(*id) && !known(id)) {
+        let Some(key) = identity(c, rv) else { continue };
+        let best = free.iter().enumerate().filter(|(_, (_, lv))| identity(c, lv).as_ref() == Some(&key)).max_by_key(|(_, (_, lv))| likeness(lv, rv)).map(|(i, _)| i);
+        if let Some(i) = best {
+            out.push((free.remove(i).0.clone(), rid.clone()));
+        }
+    }
+    out
+}
+
 pub fn line_up(local: &mut Items, remote: &mut Items, base: Option<&Hashes>) -> Renames {
     let mut out = vec![];
     for c in COLLECTIONS {
         let empty = BTreeMap::new();
-        let l = local.get(c).unwrap_or(&empty);
-        let r = remote.get(c).unwrap_or(&empty);
         let known = |id: &String| base.and_then(|b| b.get(c)).is_some_and(|b| b.contains_key(id));
-        let mut free: Vec<(&String, &Value)> = l.iter().filter(|(id, _)| !r.contains_key(*id) && !known(id)).collect();
-        let mut pairs = vec![];
-        for (rid, rv) in r.iter().filter(|(id, _)| !l.contains_key(*id) && !known(id)) {
-            let Some(key) = identity(c, rv) else { continue };
-            let best = free.iter().enumerate().filter(|(_, (_, lv))| identity(c, lv).as_ref() == Some(&key)).max_by_key(|(_, (_, lv))| likeness(lv, rv)).map(|(i, _)| i);
-            if let Some(i) = best {
-                pairs.push((free.remove(i).0.clone(), rid.clone()));
-            }
-        }
+        let pairs = pairs(c, local.get(c).unwrap_or(&empty), remote.get(c).unwrap_or(&empty), known);
         for (lid, rid) in pairs {
             if lid < rid {
                 rename(remote, c, &rid, &lid);
@@ -293,6 +306,18 @@ pub fn line_up(local: &mut Items, remote: &mut Items, base: Option<&Hashes>) -> 
                 rename(local, c, &lid, &rid);
                 out.push((c, lid, rid));
             }
+        }
+    }
+    out
+}
+
+pub fn adopt(local: &mut Items, remote: &Items) -> Renames {
+    let mut out = vec![];
+    for c in COLLECTIONS {
+        let empty = BTreeMap::new();
+        for (lid, rid) in pairs(c, local.get(c).unwrap_or(&empty), remote.get(c).unwrap_or(&empty), |_| false) {
+            rename(local, c, &lid, &rid);
+            out.push((c, lid, rid));
         }
     }
     out
@@ -316,6 +341,7 @@ pub fn rename_in_vault(v: &mut Vault, renames: &Renames) {
                 v.backups.iter_mut().for_each(|b| swap(&mut b.host_id, from, to));
                 v.history.iter_mut().for_each(|h| swap(&mut h.host_id, from, to));
                 v.settings.alerts.skip_hosts.iter_mut().for_each(|h| swap(h, from, to));
+                v.snippets.iter_mut().flat_map(|s| s.timer.hosts.iter_mut()).for_each(|h| swap(h, from, to));
             }
             "keys" => {
                 v.keys.iter_mut().for_each(|k| swap(&mut k.id, from, to));
@@ -325,15 +351,22 @@ pub fn rename_in_vault(v: &mut Vault, renames: &Renames) {
                 v.snippets.iter_mut().for_each(|s| swap(&mut s.id, from, to));
                 v.hosts.iter_mut().for_each(|h| swap(&mut h.startup_snippet, from, to));
             }
+            "scenarios" => v.scenarios.iter_mut().for_each(|s| swap(&mut s.id, from, to)),
             "forwards" => v.forwards.iter_mut().for_each(|x| swap(&mut x.id, from, to)),
-            "apps" => v.apps.iter_mut().for_each(|x| swap(&mut x.id, from, to)),
-            "backups" => v.backups.iter_mut().for_each(|x| swap(&mut x.id, from, to)),
+            "apps" => v.apps.iter_mut().for_each(|x| {
+                swap(&mut x.id, from, to);
+                swap(&mut x.preview_of, from, to);
+            }),
+            "backups" => {
+                v.backups.iter_mut().for_each(|x| swap(&mut x.id, from, to));
+                v.apps.iter_mut().for_each(|a| swap(&mut a.backup_first, from, to));
+            }
             _ => {}
         }
     }
 }
 
-fn fill_blanks(winner: &Value, other: &Value) -> Value {
+pub fn fill_blanks(winner: &Value, other: &Value) -> Value {
     let mut out = winner.clone();
     if let (Some(o), Some(from)) = (out.as_object_mut(), other.as_object()) {
         for (k, v) in from {
@@ -357,6 +390,10 @@ pub fn merge(local: &Items, remote: &Items, base: Option<&Hashes>, remote_newer:
     let empty = BTreeMap::new();
     for c in COLLECTIONS {
         let l = local.get(c).unwrap_or(&empty);
+        if !remote.contains_key(c) {
+            out.insert(c.to_string(), l.clone());
+            continue;
+        }
         let r = remote.get(c).unwrap_or(&empty);
         let b = base.and_then(|b| b.get(c));
         let mut merged = BTreeMap::new();
@@ -402,13 +439,17 @@ pub fn merge(local: &Items, remote: &Items, base: Option<&Hashes>, remote_newer:
 }
 
 pub fn derive(password: &str) -> Result<[u8; 32]> {
+    derive_with(password, SALT)
+}
+
+pub fn derive_with(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     let params = argon2::Params::new(64 * 1024, 3, 1, Some(32)).map_err(|e| anyhow!("{e}"))?;
     let mut key = [0u8; 32];
-    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params).hash_password_into(password.as_bytes(), SALT, &mut key).map_err(|e| anyhow!("{e}"))?;
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params).hash_password_into(password.as_bytes(), salt, &mut key).map_err(|e| anyhow!("{e}"))?;
     Ok(key)
 }
 
-fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+pub fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     use chacha20poly1305::{aead::Aead, aead::Payload, KeyInit, XChaCha20Poly1305, XNonce};
     use rand::RngCore;
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -420,7 +461,7 @@ fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     Ok([&nonce[..], &ct].concat())
 }
 
-fn unseal(key: &[u8; 32], aad: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+pub fn unseal(key: &[u8; 32], aad: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     use chacha20poly1305::{aead::Aead, aead::Payload, KeyInit, XChaCha20Poly1305, XNonce};
     if data.len() < 24 {
         bail!("the other computer sent a broken message");
@@ -778,7 +819,7 @@ pub struct Inner {
     pub deriving: bool,
     pub config: Option<(String, SyncMode)>,
     pub auto_done: HashSet<String>,
-    pub last: HashMap<String, (String, bool, chrono::DateTime<chrono::Local>)>,
+    pub last: HashMap<String, (String, bool, i64)>,
     pub scanning: bool,
     pub scanned_at: Option<Instant>,
     pub swept: bool,
@@ -1207,7 +1248,7 @@ pub fn sync_all(app: &mut crate::app::App) -> usize {
 }
 
 fn note(hub: &Hub, peer: &str, text: String, ok: bool) {
-    hub.inner.lock().last.insert(peer.to_string(), (text, ok, chrono::Local::now()));
+    hub.inner.lock().last.insert(peer.to_string(), (text, ok, crate::clock::unix()));
 }
 
 pub fn wipes_out(local: &Items, remote: &Items, merged: &Items, sum: &Summary) -> bool {
@@ -1350,7 +1391,7 @@ pub fn tick(app: &mut crate::app::App) {
             }
             Event::Pushed(id, name, Ok(h)) => {
                 save_base(&id, h);
-                let prev = hub.inner.lock().last.get(&id).filter(|l| l.1 && l.2 > chrono::Local::now() - chrono::Duration::seconds(30)).map(|l| l.0.clone());
+                let prev = hub.inner.lock().last.get(&id).filter(|l| l.1 && l.2 > crate::clock::unix() - 30).map(|l| l.0.clone());
                 note(&hub, &id, match prev {
                     Some(p) => format!("{p}; sent my data"),
                     None => "sent my data".into(),
@@ -1546,6 +1587,23 @@ mod tests {
         assert_eq!(s, Summary { added: 1, updated: 1, removed: 1, conflicts: 0 });
         let (_, again) = merge(&items_of(&v), &items_of(&remote), Some(&hashes(&items_of(&remote))), false);
         assert_eq!(again.total(), 0);
+    }
+
+    #[test]
+    fn an_older_burrow_does_not_remove_what_it_does_not_know() {
+        let mut here = vault_with(&[("1", "a")]);
+        here.scenarios.push(crate::scenarios::Scenario { id: "s".into(), name: "Deploy".into(), ..Default::default() });
+        let base = hashes(&items_of(&here));
+        let mut old = items_of(&here);
+        old.remove("scenarios");
+        let (m, sum) = merge(&items_of(&here), &old, Some(&base), true);
+        apply_items(&mut here, &m);
+        assert_eq!((here.scenarios.len(), sum.total()), (1, 0));
+        let mut gone = here.clone();
+        gone.scenarios.clear();
+        let (m, sum) = merge(&items_of(&here), &items_of(&gone), Some(&base), true);
+        apply_items(&mut here, &m);
+        assert_eq!((here.scenarios.len(), sum.removed), (0, 1));
     }
 
     #[test]

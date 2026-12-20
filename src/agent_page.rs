@@ -1,3 +1,4 @@
+use crate::a11y::Named;
 use crate::app::{App, Page};
 use crate::local::{self, LocalSpec};
 use crate::model::{self, AgentKind, Host};
@@ -94,6 +95,7 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                 for kind in KINDS {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
                     let selected = chat.kind == kind;
+                    let resp = resp.choice(egui::accesskit::Role::RadioButton, kind.label(), selected);
                     ui.painter().rect_filled(rect, 8.0, if selected { pal::CARD_HOVER() } else if resp.hovered() { pal::CARD() } else { pal::PANEL2() });
                     if selected {
                         ui.painter().rect_stroke(rect, 8.0, (1.5, pal::ACCENT()), egui::StrokeKind::Inside);
@@ -134,15 +136,15 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                     if !chat.recent_folders.is_empty() {
-                        ui.menu_button("\u{E136}", |ui| {
+                        crate::ui::menu_button(ui, "\u{E136}", |ui| {
                             for f in chat.recent_folders.clone() {
                                 if ui.button(&f).clicked() {
                                     chat.folder = f;
                                     changed = true;
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             }
-                        });
+                        }).response.on_hover_text("Recent folders");
                     }
                 });
                 ui.end_row();
@@ -214,7 +216,7 @@ pub fn agent_page(app: &mut App, ui: &mut egui::Ui) {
         let _ = s.tx.send(TermCmd::Close);
     }
     if let Some(id) = show {
-        if let Some(i) = app.tabs.iter().position(|t| matches!(t, crate::app::Tab::Term { sess, .. } if *sess == id)) {
+        if let Some(i) = app.tabs.iter().position(|t| matches!(t, crate::app::Tab::Term(p) if p.has(id))) {
             app.active = i;
         }
     }
@@ -286,7 +288,7 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         refresh(&mut app.pages.agent_chat);
     }
     let agent = app.side_agents.get(&s.id).and_then(|id| app.shared.session(*id));
-    let host = app.vault.host_by_id(&s.host.id).cloned();
+    let host = app.vault.host_by_id(&s.host.id).map(|h| crate::model::agent_view(&app.vault, h));
     let Some(agent) = agent else {
         ui.label(RichText::new(format!("Agent for {}", s.host.display_name())).strong().size(15.0).color(pal::TEXT()));
         ui.label(RichText::new("Claude Code or Codex beside this terminal. It sees what your terminal shows and can run commands in it, so you can just say \"fix this error\".").size(12.0).color(pal::MUTED()));

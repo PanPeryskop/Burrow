@@ -55,6 +55,11 @@ fn asset_suffix() -> &'static str {
     }
 }
 
+fn from_scoop(exe: &std::path::Path) -> bool {
+    let parts: Vec<String> = exe.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+    parts.windows(2).any(|w| w == ["apps", "burrow"]) && cfg!(windows)
+}
+
 fn matches_arch(url: &str) -> bool {
     let name = url.rsplit('/').next().unwrap_or(url).to_lowercase();
     let arm = name.contains("arm64") || name.contains("aarch64");
@@ -179,6 +184,10 @@ impl Updater {
     /// Download and start the installer (Windows), or open the release page.
     pub fn install(&self, ctx: &egui::Context) {
         let State::Available { version, page, asset, checksum, signature } = self.get() else { return };
+        if std::env::current_exe().is_ok_and(|p| from_scoop(&p)) {
+            self.set(State::Error("Scoop installed this copy. Close Burrow and run: scoop update burrow".into()), ctx);
+            return;
+        }
         let (Some(url), Some(sum_url), Some(sig_url)) = (asset.filter(|_| cfg!(windows)), checksum, signature) else {
             crate::files::open_with_system(&page);
             return;
@@ -333,6 +342,14 @@ mod tests {
         assert!(!super::newer("v0.1.0", "0.1.0"));
         assert!(!super::newer("0.0.9", "0.1.0"));
         assert!(super::newer("1.0", "0.9.9"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn knows_a_copy_from_scoop() {
+        let from = |p: &str| super::from_scoop(std::path::Path::new(p));
+        assert!(from(r"C:\Users\a\scoop\apps\burrow\current\burrow.exe"));
+        assert!(!from(r"C:\Users\a\AppData\Local\Burrow\burrow.exe"));
     }
 
     #[test]

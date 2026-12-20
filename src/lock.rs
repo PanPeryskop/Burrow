@@ -1,10 +1,12 @@
 use crate::app::App;
 use crate::job::Job;
+use crate::shared::{LOCKED, LOCKED_WITHOUT_AGENTS, UNLOCKED};
 use crate::ui::{self as kit, pal};
 use crate::vault_key::{self, Step, MIN_PASSWORD, STORE_NAME};
 use crate::{changes_page, model};
 use anyhow::Result;
 use egui::{RichText, Vec2};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 type Work = Box<dyn FnOnce() -> Result<Step> + Send>;
@@ -33,23 +35,127 @@ pub struct Gate {
     form: Form,
     job: Job<Step>,
     started: Instant,
+    locked: bool,
+    last_used: Instant,
+    unlock: Job<()>,
+    hello: Job<bool>,
 }
 
 fn prepare() -> Result<Step> {
+    if cfg!(windows) {
+        return vault_key::needs_password(&model::data_dir());
+    }
     vault_key::prepare(&model::data_dir(), vault_key::system_store().as_ref())
 }
 
 impl Gate {
     pub fn new(ctx: &egui::Context, rt: tokio::runtime::Handle) -> Gate {
-        let stage = if cfg!(windows) { Stage::Open(Box::new(App::new(ctx, rt.clone()))) } else { Stage::Waiting };
-        let mut gate = Gate { rt, stage, form: Form::default(), job: Job::default(), started: Instant::now() };
-        if matches!(gate.stage, Stage::Waiting) {
+        let mut gate = Gate::at(rt, Stage::Waiting);
+        if cfg!(windows) {
+            gate.stage = match prepare() {
+                Ok(Step::AskPassword) => Stage::AskPassword,
+                Ok(Step::Lost(why)) => Stage::Lost(why),
+                Ok(_) => Stage::Open(Box::new(App::new(ctx, gate.rt.clone()))),
+                Err(e) => Stage::Lost(format!("{e:#}")),
+            };
+        }
+        if !matches!(gate.stage, Stage::Open(_)) {
             kit::apply_style(ctx);
             let st = model::Settings::default();
             kit::apply_theme(ctx, st.app_theme, st.accent, st.ui_scale);
+        }
+        if matches!(gate.stage, Stage::Waiting) {
             gate.run(ctx, Box::new(prepare));
         }
         gate
+    }
+
+    fn at(rt: tokio::runtime::Handle, stage: Stage) -> Gate {
+        Gate { rt, stage, form: Form::default(), job: Job::default(), started: Instant::now(), locked: false, last_used: Instant::now(), unlock: Job::default(), hello: Job::default() }
+    }
+
+    fn mark_used(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.events.iter().any(|e| !matches!(e, egui::Event::WindowFocused(_) | egui::Event::PointerGone))) {
+            self.last_used = Instant::now();
+        }
+    }
+
+    fn lock_if_due(&mut self, ctx: &egui::Context) {
+        let Stage::Open(app) = &mut self.stage else { return };
+        let mins = app.vault.settings.lock.after_mins;
+        let idle = mins > 0 && self.last_used.elapsed() >= Duration::from_secs(mins as u64 * 60);
+        if !(std::mem::take(&mut app.lock_now) || idle) {
+            return;
+        }
+        self.last_used = Instant::now();
+        if !vault_key::has_master_password() {
+            return;
+        }
+        let state = if app.vault.settings.lock.agents_continue { LOCKED } else { LOCKED_WITHOUT_AGENTS };
+        app.shared.locked.store(state, Ordering::Relaxed);
+        app.close_warned = false;
+        crate::sudo::forget();
+        self.locked = true;
+        self.form = Form::default();
+        egui::Popup::close_all(ctx);
+        ctx.request_repaint();
+    }
+
+    fn open_again(&mut self) {
+        if let Stage::Open(app) = &mut self.stage {
+            app.shared.locked.store(UNLOCKED, Ordering::Relaxed);
+        }
+        self.locked = false;
+        self.form = Form::default();
+        self.last_used = Instant::now();
+    }
+
+    fn locked_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame: &eframe::Frame) {
+        match self.unlock.take() {
+            Some(Ok(())) => return self.open_again(),
+            Some(Err(e)) => {
+                self.form.error = e;
+                self.form.asked_focus = false;
+            }
+            None => {}
+        }
+        match self.hello.take() {
+            Some(Ok(true)) => return self.open_again(),
+            Some(Err(e)) => self.form.error = format!("Windows Hello did not work: {e}"),
+            _ => {}
+        }
+        let Stage::Open(app) = &mut self.stage else { return };
+        let (with_hello, warned) = (app.vault.settings.lock.hello && crate::hello::available(), app.close_warned);
+        let (checking, asking) = (self.unlock.running(), self.hello.running());
+        let form = &mut self.form;
+        let (mut go, mut hello) = (false, false);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::BG())).show(ui, |_| {});
+        changes_page::modal(ctx, "locked", |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let focus = !std::mem::replace(&mut form.asked_focus, true);
+            title(ui, "Burrow is locked");
+            muted(ui, "Terminals, transfers and tunnels keep running.");
+            let enter = secret(ui, &mut form.password, "Master password", focus);
+            problem(ui, &form.error);
+            if warned {
+                ui.label(RichText::new("Something is still open or running. Close the window again to quit anyway.").size(12.5).color(pal::WARN()));
+            }
+            let ready = !checking && !form.password.is_empty();
+            go = button(ui, "Unlock", checking, ready) || (enter && ready);
+            if with_hello {
+                hello = ui.add_enabled(!asking, egui::Button::new("Use Windows Hello").min_size(Vec2::new(150.0, 30.0))).clicked();
+            }
+        });
+        if go {
+            self.form.error.clear();
+            let password = std::mem::take(&mut self.form.password);
+            self.unlock.start(&self.rt, ctx, async move { tokio::task::spawn_blocking(move || vault_key::check_password(&model::data_dir(), &password)).await? });
+        }
+        if let Some(window) = crate::hello::window_of(frame).filter(|_| hello) {
+            self.form.error.clear();
+            self.hello.start(&self.rt, ctx, async move { tokio::task::spawn_blocking(move || crate::hello::ask(window)).await? });
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     fn run(&mut self, ctx: &egui::Context, work: Work) {
@@ -146,14 +252,31 @@ impl Gate {
 }
 
 impl eframe::App for Gate {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.settle(ctx);
+        let locked = self.locked;
         if let Stage::Open(app) = &mut self.stage {
-            return app.update(ctx, frame);
+            if locked {
+                app.while_locked(ctx);
+            } else {
+                app.logic(ctx, frame);
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
+        self.mark_used(ctx);
+        if self.locked {
+            return self.locked_screen(ui, ctx, frame);
+        }
+        if let Stage::Open(app) = &mut self.stage {
+            app.ui(ui, frame);
+            return self.lock_if_due(ctx);
         }
         let busy = self.job.running();
         let mut next = None;
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::BG())).show(ctx, |_| {});
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::BG())).show(ui, |_| {});
         changes_page::modal(ctx, "lock", |ui| next = self.screen(ui, busy));
         if let Some(work) = next {
             self.run(ctx, work);
@@ -222,29 +345,48 @@ fn fresh_start(ui: &mut egui::Ui, busy: bool, next: &mut Option<Work>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Task {
+    Set,
+    Change,
+    Remove,
+}
+
 #[derive(Default)]
 pub struct Change {
-    open: bool,
+    task: Option<Task>,
     form: Form,
     job: Job<()>,
 }
 
 impl Change {
-    pub fn start(&mut self) {
-        *self = Change { open: true, ..Default::default() };
+    pub fn start(&mut self, task: Task) {
+        *self = Change { task: Some(task), ..Default::default() };
+    }
+}
+
+fn run_task(task: Task, old: &str, new: &str) -> Result<()> {
+    let (dir, store) = (model::data_dir(), vault_key::system_store());
+    match task {
+        Task::Set => vault_key::add_password(&dir, store.as_ref(), new),
+        Task::Change => vault_key::change_password(&dir, old, new),
+        Task::Remove => vault_key::remove_password(&dir, (!cfg!(windows)).then_some(store.as_ref()), old),
     }
 }
 
 pub fn change_window(app: &mut App, ctx: &egui::Context) {
     let rt = app.shared.rt.clone();
     let st = &mut app.pages.master;
-    if !st.open {
-        return;
-    }
+    let Some(task) = st.task else { return };
+    let (heading, yes, done) = match task {
+        Task::Set => ("Set a master password", "Set password", "Master password set. Burrow asks for it at every start."),
+        Task::Change => ("Change the master password", "Change", "Master password changed"),
+        Task::Remove => ("Turn the master password off", "Turn off", "Master password turned off"),
+    };
     match st.job.take() {
         Some(Ok(())) => {
             *st = Change::default();
-            return app.toast("Master password changed", true);
+            return app.toast(done, true);
         }
         Some(Err(e)) => st.form.error = e,
         None => {}
@@ -253,25 +395,82 @@ pub fn change_window(app: &mut App, ctx: &egui::Context) {
     let (mut go, mut cancel) = (false, false);
     changes_page::modal(ctx, "master-password", |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        title(ui, "Change the master password");
-        let focus = !std::mem::replace(&mut st.form.asked_focus, true);
-        secret(ui, &mut st.form.old, "Current password", focus);
-        secret(ui, &mut st.form.password, "New password", false);
-        secret(ui, &mut st.form.again, "Type the new one again", false);
-        let ready = new_password_hint(ui, &st.form.password, &st.form.again) && !st.form.old.is_empty() && !busy;
+        title(ui, heading);
+        let mut focus = !std::mem::replace(&mut st.form.asked_focus, true);
+        if task == Task::Set {
+            muted(ui, "Burrow will ask for it at every start, and when it is locked. It encrypts your servers, passwords and keys, so even another program running as you can't read the file while Burrow is closed.");
+        }
+        if task == Task::Remove {
+            muted(ui, &format!("{} will protect your data again, and Burrow will open without asking.", if cfg!(windows) { "Your Windows account" } else { vault_key::STORE_NAME }));
+        }
+        let mut enter = false;
+        if task != Task::Set {
+            enter = secret(ui, &mut st.form.old, "Current password", std::mem::take(&mut focus));
+        }
+        let mut ready = !busy && (task == Task::Set || !st.form.old.is_empty());
+        if task != Task::Remove {
+            secret(ui, &mut st.form.password, "New password", focus);
+            enter = secret(ui, &mut st.form.again, "Type the new one again", false);
+            ready &= new_password_hint(ui, &st.form.password, &st.form.again);
+            ui.label(RichText::new(format!("{}  Write it down somewhere safe. Without it nobody can open your saved data.", egui_phosphor::regular::WARNING)).size(12.0).color(pal::WARN()));
+        }
         problem(ui, &st.form.error);
         ui.horizontal(|ui| {
-            go = button(ui, "Change", busy, ready);
+            go = button(ui, yes, busy, ready) || (enter && ready);
             cancel = ui.add_enabled(!busy, egui::Button::new("Cancel").min_size(Vec2::new(90.0, 32.0))).clicked() || (!busy && ui.input(|i| i.key_pressed(egui::Key::Escape)));
         });
     });
     if go {
         st.form.error.clear();
         let (old, new) = (st.form.old.clone(), st.form.password.clone());
-        st.job.start(&rt, ctx, async move { tokio::task::spawn_blocking(move || vault_key::change_password(&model::data_dir(), &old, &new)).await? });
+        st.job.start(&rt, ctx, async move { tokio::task::spawn_blocking(move || run_task(task, &old, &new)).await? });
     } else if cancel {
         *st = Change::default();
     }
+}
+
+pub fn card(app: &mut App, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
+    kit::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        kit::heading(ui, "Master password and lock");
+        ui.add_space(4.0);
+        if !vault_key::has_master_password() {
+            muted(ui, "Optional. Burrow asks for the password when it starts, and can lock itself when you step away.");
+            if ui.button("Set a master password").clicked() {
+                app.pages.master.start(Task::Set);
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Lock now").on_hover_text(crate::keys::shown(&app.vault.settings, crate::keys::Action::Lock)).clicked() {
+                app.lock();
+            }
+            if ui.button("Change password").clicked() {
+                app.pages.master.start(Task::Change);
+            }
+            if ui.button("Turn off").clicked() {
+                app.pages.master.start(Task::Remove);
+            }
+        });
+        ui.add_space(4.0);
+        let s = &mut app.vault.settings.lock;
+        let name = |m: u32| if m == 0 { "Never".to_string() } else { format!("After {m} minutes") };
+        ui.horizontal(|ui| {
+            ui.label("Lock when Burrow is not used");
+            egui::ComboBox::from_id_salt("lock-after").width(150.0).selected_text(name(s.after_mins)).show_ui(ui, |ui| {
+                for m in [0, 5, 15, 30, 60] {
+                    changed |= ui.selectable_value(&mut s.after_mins, m, name(m)).changed();
+                }
+            });
+        });
+        if cfg!(windows) && crate::hello::available() {
+            changed |= ui.checkbox(&mut s.hello, "Unlock with Windows Hello too (the start always needs the password)").changed();
+        }
+        changed |= ui.checkbox(&mut s.agents_continue, "Let AI agents keep working while Burrow is locked").changed();
+        muted(ui, "Terminals, transfers, tunnels, backups and alerts always keep running behind the lock.");
+    });
+    changed
 }
 
 pub fn agent_question(app: &mut App, ctx: &egui::Context) {
@@ -314,7 +513,40 @@ mod tests {
     fn gate(stage: Stage) -> impl FnOnce(&egui::Context, tokio::runtime::Handle) -> Gate {
         move |ctx, rt| {
             kit::apply_style(ctx);
-            Gate { rt, stage, form: Form::default(), job: Job::default(), started: Instant::now() }
+            Gate::at(rt, stage)
+        }
+    }
+
+    #[test]
+    fn a_locked_window_shows_nothing_and_stops_agents() {
+        let mut v = model::Vault::default();
+        v.settings.check_updates = false;
+        v.settings.last_seen_version = env!("CARGO_PKG_VERSION").into();
+        v.hosts.push(model::Host { id: "h".into(), label: "secret-server".into(), address: "10.0.0.1".into(), ..Default::default() });
+        for size in SIZES {
+            let mut s = Screen::new(size, &v, |ctx, rt| {
+                let app = App::new(ctx, rt.clone());
+                Gate::at(rt, Stage::Open(Box::new(app)))
+            });
+            s.need("secret-server");
+            let state = |s: &Screen<Gate>| match &s.app.stage {
+                Stage::Open(app) => app.shared.locked.load(Ordering::Relaxed),
+                _ => panic!(),
+            };
+            if let Stage::Open(app) = &mut s.app.stage {
+                app.shared.locked.store(LOCKED_WITHOUT_AGENTS, Ordering::Relaxed);
+            }
+            s.app.locked = true;
+            s.settle();
+            s.need("Burrow is locked");
+            assert!(s.seen.iter().all(|x| !x.text.contains("secret-server")));
+            s.app.form.error = "Wrong password".into();
+            s.settle();
+            s.need("Wrong password");
+            s.app.open_again();
+            s.settle();
+            s.need("secret-server");
+            assert_eq!(state(&s), UNLOCKED);
         }
     }
 

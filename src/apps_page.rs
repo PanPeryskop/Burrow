@@ -1,9 +1,10 @@
+use crate::history;
 use crate::app::App;
 use crate::deploy::{self, Job};
 use crate::model::{AppDef, AppKind, Host};
 use crate::ssh::{self, SshHandle};
 use crate::ui::{self as kit, pal};
-use egui::{Color32, RichText, Vec2};
+use egui::{RichText, Vec2};
 use std::collections::HashMap;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -49,6 +50,11 @@ fn kind_icon(k: AppKind) -> &'static str {
     }
 }
 
+pub fn edit_new(app: &mut App, a: AppDef) {
+    app.pages.apps.edit = Some(AppEdit { app: a, is_new: true, env_text: String::new() });
+    app.pages.apps.plan = None;
+}
+
 pub fn apps_page(app: &mut App, ui: &mut egui::Ui) {
     let rt = app.shared.rt.clone();
     crate::pages::head(app, ui, "Deploy a project folder from this computer to a server. Burrow keeps it running, keeps old releases and rolls back a deploy that doesn't start.", |app, ui| {
@@ -78,6 +84,7 @@ pub fn apps_page(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     confirm_remove(app, ui, &rt);
+    crate::branches::window(app, ui.ctx());
 }
 
 fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
@@ -86,6 +93,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
     let mut deploy_after = false;
     let mut cancel = false;
     let mut show_plan = false;
+    let copies: Vec<(String, String)> = app.vault.backups.iter().map(|b| (b.id.clone(), b.name.clone())).collect();
     let Some(ed) = app.pages.apps.edit.as_mut() else { return };
     kit::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -124,7 +132,11 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
             });
             ui.end_row();
             ui.label("Port");
-            ui.add(egui::DragValue::new(&mut ed.app.port).range(1..=65535));
+            if ed.app.port == 0 {
+                ui.label(RichText::new("Picked on the first deploy").color(pal::MUTED()));
+            } else {
+                ui.add(egui::DragValue::new(&mut ed.app.port).range(1..=65535));
+            }
             ui.end_row();
             ui.label("Domain");
             ui.add(kit::field(&mut ed.app.domain).hint_text("optional: app.example.com").desired_width(320.0));
@@ -141,11 +153,25 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
                     ("Start command", &mut ed.app.start_command, "detected, e.g. npm start (gets $PORT)"),
                     ("Folder on server", &mut ed.app.remote_dir, "~/apps/<name>"),
                     ("Health check path", &mut ed.app.health_path, "/ or e.g. /healthz"),
+                    ("Run before start", &mut ed.app.before_command, "e.g. npx prisma migrate deploy"),
+                    ("Run after start", &mut ed.app.after_command, "e.g. curl -s localhost:$PORT/warm-up"),
                 ] {
                     ui.label(label);
                     ui.add(kit::field(field).hint_text(hint).desired_width(320.0));
                     ui.end_row();
                 }
+                ui.label("Backup first");
+                let none = "No backup".to_string();
+                let chosen = copies.iter().find(|c| c.0 == ed.app.backup_first).map(|c| &c.1).unwrap_or(&none);
+                egui::ComboBox::from_id_salt("app-backup").width(320.0).selected_text(chosen).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut ed.app.backup_first, String::new(), &none);
+                    for (id, n) in &copies {
+                        ui.selectable_value(&mut ed.app.backup_first, id.clone(), n);
+                    }
+                })
+                .response
+                .on_hover_text("Made after the build and before the new version starts. If it fails, nothing is deployed. Add backups on the Backups page.");
+                ui.end_row();
                 ui.label("Releases to keep");
                 ui.add(egui::DragValue::new(&mut ed.app.keep_releases).range(2..=50));
                 ui.end_row();
@@ -227,6 +253,10 @@ pub fn start_deploy(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle) {
     app.pages.apps.open_log = Some(a.id.clone());
 }
 
+pub fn is_busy(app: &App, id: &str) -> bool {
+    app.pages.apps.jobs.get(id).is_some_and(|j| !j.is_done())
+}
+
 pub fn busy(app: &App) -> Vec<String> {
     app.pages.apps.jobs.values().filter(|j| !j.is_done()).map(|j| format!("{} is still running", j.title)).collect()
 }
@@ -270,6 +300,13 @@ fn run_action(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle, what: &'st
             job.log(l);
             Ok(serde_json::json!({"shown": true}))
         }),
+        "Changes" => deploy::spawn(rt, &title, |job| async move {
+            let v = crate::release_diff::changes(&host, &vault, &a2).await?;
+            for l in crate::release_diff::describe(&v) {
+                job.log(l);
+            }
+            Ok(v)
+        }),
         "Restart" => deploy::spawn(rt, &title, |job| async move {
             let v = deploy::restart(&host, &vault, &a2).await?;
             job.log(serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -298,11 +335,15 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
             kit::avatar(ui, kind_icon(kind), pal::ACCENT(), 38.0);
             ui.vertical(|ui| {
                 ui.label(RichText::new(&a.name).strong().size(15.0).color(pal::TEXT()));
-                let mut sub = format!("{host}  ·  {}  ·  port {}", if kind == AppKind::Auto { "type detected on deploy" } else { kind.label() }, a.port);
+                let mut sub = format!("{host}  ·  {}  ·  port {}", if kind == AppKind::Auto { "type detected on deploy" } else { kind.label() }, if a.port == 0 { "picked on deploy".to_string() } else { a.port.to_string() });
                 if !a.domain.is_empty() {
                     sub.push_str(&format!("  ·  {}", a.domain));
                 }
                 ui.label(RichText::new(sub).size(12.5).color(pal::MUTED()));
+                if !a.branch.is_empty() {
+                    let until = if a.remove_at > 0 { format!("  ·  {}", crate::branches::left(a.remove_at, crate::clock::unix())) } else { String::new() };
+                    ui.label(RichText::new(format!("{}  Preview of the branch {}{until}", egui_phosphor::regular::GIT_BRANCH, a.branch)).size(12.5).color(pal::ACCENT()));
+                }
                 let (status, color) = if a.last_status.is_empty() {
                     ("Not deployed yet".to_string(), pal::MUTED())
                 } else if a.last_status.starts_with("ok") {
@@ -319,23 +360,43 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
                 if ui.add(kit::primary_button("\u{E092}  Deploy")).clicked() {
                     action = Some("Deploy");
                 }
-                for (label, icon) in [("Status", "\u{E2CE}"), ("Logs", "\u{EB7A}"), ("Restart", "\u{E036}"), ("Roll back", "\u{E1A0}")] {
+                if ui.button(format!("{}  Changes", egui_phosphor::regular::GIT_DIFF)).on_hover_text("Show which files and packages the next deploy would change").clicked() {
+                    action = Some("Changes");
+                }
+                if !a.current_release.is_empty() && ui.button(format!("{}  Open", egui_phosphor::regular::ARROW_SQUARE_OUT)).on_hover_text(if a.domain.is_empty() { "Open it in the browser through a tunnel" } else { "Open it in the browser" }).clicked() {
+                    action = Some("Open");
+                }
+                for (label, icon) in [("Logs", "\u{EB7A}"), ("Restart", "\u{E036}")] {
                     if ui.button(format!("{icon}  {label}")).clicked() {
                         action = Some(label);
                     }
                 }
-                if !a.domain.is_empty() && ui.button("\u{E288}  Set up domain").on_hover_text("Point the domain at the app with HTTPS (Caddy) and open ports 80/443").clicked() {
-                    action = Some("Expose");
-                }
-                if ui.button("\u{E272}  Prepare server").on_hover_text("Install what this app needs (node and pm2, caddy or docker). Needs root or sudo.").clicked() {
-                    action = Some("Prepare");
-                }
                 if ui.button("\u{E3B4}  Edit").clicked() {
                     action = Some("Edit");
                 }
-                if ui.button(RichText::new("\u{E4A6}  Remove").color(pal::DANGER())).clicked() {
-                    action = Some("Remove");
-                }
+                crate::ui::menu_button(ui, "More  \u{E136}", |ui| {
+                    ui.set_min_width(210.0);
+                    let mut item = |ui: &mut egui::Ui, text: String, tip: &str, what: &'static str| {
+                        if ui.button(text).on_hover_text(tip).clicked() {
+                            action = Some(what);
+                            ui.close();
+                        }
+                    };
+                    item(ui, "\u{E2CE}  Status".into(), "Is it running, since when and which release", "Status");
+                    item(ui, "\u{E1A0}  Roll back".into(), "Go back to the previous release", "Roll back");
+                    if a.branch.is_empty() {
+                        item(ui, format!("{}  Preview a branch...", egui_phosphor::regular::GIT_BRANCH), "Run a git branch next to this app, on another port", "Branch");
+                    }
+                    if !a.domain.is_empty() {
+                        item(ui, "\u{E288}  Set up domain".into(), "Point the domain at the app with HTTPS (Caddy) and open ports 80/443", "Expose");
+                    }
+                    item(ui, "\u{E272}  Prepare server".into(), "Install what this app needs (node and pm2, caddy or docker). Needs root or sudo.", "Prepare");
+                    ui.separator();
+                    if ui.button(RichText::new("\u{E4A6}  Remove").color(pal::DANGER())).clicked() {
+                        action = Some("Remove");
+                        ui.close();
+                    }
+                });
             });
             if let Some(j) = job.as_ref().filter(|_| busy) {
                 ui.spinner();
@@ -387,7 +448,14 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
             app.pages.apps.plan = None;
         }
         Some("Prepare") => ask_prepare(app, a),
-        Some("Remove") => app.pages.apps.confirm_remove = Some((a.id.clone(), false)),
+        Some("Branch") => crate::branches::ask(app, a),
+        Some("Open") if !a.domain.trim().is_empty() => ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://{}", a.domain.trim()))),
+        Some("Open") => {
+            if let Some(h) = host_of(app, a) {
+                app.forward_port(&h, a.port, "/");
+            }
+        }
+        Some("Remove") => app.pages.apps.confirm_remove = Some((a.id.clone(), !a.branch.is_empty())),
         Some(what) => run_action(app, a, rt, what),
         None => {}
     }
@@ -408,7 +476,7 @@ fn confirm_remove(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle)
             if ui.button("Cancel").clicked() {
                 close = true;
             }
-            if ui.add(egui::Button::new(RichText::new("Remove").color(Color32::WHITE)).fill(pal::DANGER())).clicked() {
+            if ui.add(egui::Button::new(RichText::new("Remove").color(pal::on(pal::DANGER()))).fill(pal::DANGER())).clicked() {
                 go = true;
             }
         });
@@ -443,17 +511,6 @@ pub struct MonitorState {
     last: Option<Instant>,
 }
 
-const STATS_CMD: &str = "cut -d' ' -f1 /proc/loadavg; nproc; free -b | awk '/^Mem:/{print $2\" \"$3}'; df -B1 / | awk 'NR==2{print $2\" \"$3}'; cut -d. -f1 /proc/uptime";
-
-fn parse_stats(out: &str) -> Option<Stat> {
-    let l: Vec<&str> = out.lines().map(str::trim).collect();
-    let pair = |s: &str| -> Option<(u64, u64)> {
-        let mut it = s.split_whitespace();
-        Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
-    };
-    Some(Stat::Ok { load: l.first()?.parse().ok()?, cpus: l.get(1)?.parse().ok()?, mem: pair(l.get(2)?)?, disk: pair(l.get(3)?)?, uptime: l.get(4)?.parse().ok()? })
-}
-
 fn refresh(app: &mut App) {
     let st = &mut app.pages.monitor;
     st.last = Some(Instant::now());
@@ -486,8 +543,10 @@ fn refresh(app: &mut App) {
                         x
                     }
                 };
-                let r = ssh::exec(&handle, STATS_CMD, Duration::from_secs(15), None).await?;
-                parse_stats(&r.stdout).ok_or_else(|| anyhow::anyhow!("not a Linux server (no /proc)"))
+                let r = ssh::exec(&handle, history::STATS_CMD, Duration::from_secs(15), None).await?;
+                let (s, uptime) = history::parse(&r.stdout).ok_or_else(|| anyhow::anyhow!("not a Linux server (no /proc)"))?;
+                history::record(&h.id, &s);
+                Ok(Stat::Ok { load: s.load, cpus: s.cpus, mem: s.mem, disk: s.disk, uptime })
             }
             .await;
             stats.lock().insert(h.id.clone(), res.unwrap_or_else(|e| Stat::Err(e.to_string())));
@@ -520,10 +579,15 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
         if ui.button("\u{E036}  Refresh").clicked() {
             app.pages.monitor.last = None;
         }
+        if ui.button(format!("{}  Status page", egui_phosphor::regular::BROADCAST)).on_hover_text("Make a simple web page that says what works").clicked() {
+            crate::status_page::open(app);
+        }
     });
+    crate::status_page::window(app, ui.ctx());
     let stats = app.pages.monitor.stats.lock().clone();
     let hosts = app.vault.hosts.clone();
     let mut open_disk: Option<Host> = None;
+    let mut open_history: Option<Host> = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let w = ui.available_width();
         let cols = ((w + 12.0) / 340.0).floor().max(1.0);
@@ -569,8 +633,14 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
                                             if ui.add(egui::Button::new(if full { text.color(pal::WARN()) } else { text }).frame(false)).clicked() {
                                                 open_disk = Some(h.clone());
                                             }
+                                            if ui.add(egui::Button::new(RichText::new(egui_phosphor::regular::CHART_LINE).size(14.0)).frame(false)).on_hover_text("History of the last 30 days").clicked() {
+                                                open_history = Some(h.clone());
+                                            }
                                         });
                                     });
+                                    if let Some(d) = history::full_in(&h.id).filter(|d| *d < 30.0) {
+                                        ui.label(RichText::new(format!("{}  {}", egui_phosphor::regular::WARNING, history::forecast_text(d))).size(12.0).color(pal::WARN()));
+                                    }
                                 }
                             }
                         });
@@ -589,6 +659,9 @@ pub fn monitor_page(app: &mut App, ui: &mut egui::Ui) {
     });
     if let Some(h) = open_disk {
         crate::disk::open(app, &h);
+    }
+    if let Some(h) = open_history {
+        history::open(app, &h);
     }
 }
 
@@ -642,7 +715,7 @@ fn certs_card(app: &mut App, ui: &mut egui::Ui) {
                 });
                 ui.label(RichText::new(text).size(12.5).color(color));
                 if let Some(e) = r.and_then(|r| r.expires) {
-                    ui.label(RichText::new(e.with_timezone(&chrono::Local).format("until %Y-%m-%d").to_string()).size(11.5).color(pal::MUTED()));
+                    ui.label(RichText::new(crate::clock::text_of(e, "until %Y-%m-%d")).size(11.5).color(pal::MUTED()));
                 }
                 let from_app = app.vault.apps.iter().any(|a| crate::certs::clean_domain(&a.domain).map(|(h, _)| h) == crate::certs::clean_domain(d).map(|(h, _)| h));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -692,11 +765,5 @@ mod tests {
         let env = super::text_to_env("A=1\n# comment\n\nB = two words\nbad line");
         assert_eq!(env, vec![("A".into(), "1".into()), ("B".into(), "two words".into())]);
         assert_eq!(super::env_to_text(&env), "A=1\nB=two words");
-    }
-
-    #[test]
-    fn stats_parse() {
-        let s = super::parse_stats("0.42\n4\n8000000000 2000000000\n50000000000 10000000000\n123456\n");
-        assert!(matches!(s, Some(super::Stat::Ok { cpus: 4, .. })));
     }
 }

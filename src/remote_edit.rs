@@ -40,6 +40,7 @@ struct WatchState {
     stamp: Option<u32>,
     problem: Option<String>,
     again: bool,
+    root: bool,
     busy: bool,
     stopped: bool,
 }
@@ -60,12 +61,12 @@ impl Watch {
             let name = file_name(&path);
             loop {
                 tokio::time::sleep(Duration::from_millis(800)).await;
-                let (again, known) = {
+                let (again, known, root) = {
                     let mut s = shared.lock();
                     if s.stopped {
                         return;
                     }
-                    (std::mem::take(&mut s.again), s.stamp)
+                    (std::mem::take(&mut s.again), s.stamp, s.root)
                 };
                 let data = match tracker.changed() {
                     Some(d) => d,
@@ -76,7 +77,7 @@ impl Watch {
                     None => continue,
                 };
                 shared.lock().busy = true;
-                let r = send(&conn, &path, &data, known, again).await;
+                let r = if root { send_as_root(&conn, &path, &data, known.filter(|_| !again)).await } else { send(&conn, &path, &data, known, again).await };
                 let mut s = shared.lock();
                 s.busy = false;
                 match r {
@@ -110,6 +111,16 @@ impl Watch {
         self.state.lock().problem.clone()
     }
 
+    pub fn needs_root(&self) -> bool {
+        let s = self.state.lock();
+        !s.root && s.problem.as_deref().is_some_and(crate::sudo::denied)
+    }
+
+    pub fn push_as_root(&self) {
+        self.state.lock().root = true;
+        self.push_anyway();
+    }
+
     pub fn push_anyway(&self) {
         let mut s = self.state.lock();
         s.again = true;
@@ -134,6 +145,13 @@ async fn send(conn: &SftpConn, path: &str, data: &[u8], known: Option<u32>, forc
     }
     crate::ssh::write_remote(conn, path, data).await?;
     Ok(stamp().await)
+}
+
+async fn send_as_root(conn: &SftpConn, path: &str, data: &[u8], known: Option<u32>) -> Result<Option<u32>> {
+    match crate::sudo::write(conn, path, data, known).await? {
+        crate::sudo::Saved::Done(stamp) => Ok(stamp),
+        crate::sudo::Saved::Changed => bail!("it was changed on the server after you opened it"),
+    }
 }
 
 pub fn conflict(known: Option<u32>, now: Option<u32>) -> bool {

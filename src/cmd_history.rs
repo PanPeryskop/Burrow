@@ -74,6 +74,14 @@ impl History {
         self.entries.iter().rev().filter(|e| host_id.is_none_or(|h| e.host_id == h) && (q.is_empty() || e.command.to_lowercase().contains(&q))).collect()
     }
 
+    pub fn suggest(&self, host_id: &str, typed: &str) -> Option<String> {
+        if typed.trim().len() < 2 || typed.starts_with(' ') {
+            return None;
+        }
+        let fits = |e: &&Entry| e.host_id == host_id && e.command.len() > typed.len() && e.command.starts_with(typed) && !e.command.contains("[hidden]") && !e.command.chars().any(char::is_control);
+        self.entries.iter().rev().find(fits).map(|e| e.command.clone())
+    }
+
     pub fn rename_host(&mut self, from: &str, to: &str) {
         for e in self.entries.iter_mut().filter(|e| e.host_id == from) {
             e.host_id = to.to_string();
@@ -124,6 +132,10 @@ mod tests {
         assert_eq!(h.find(Some("a"), "").iter().map(|e| e.command.as_str()).collect::<Vec<_>>(), ["ls", "df -h"]);
         assert_eq!(h.find(Some("a"), "")[0].count, 2);
         assert_eq!(h.find(None, "DF").len(), 1);
+        h.add("a", "deploy --token [hidden]");
+        assert_eq!(h.suggest("a", "df").as_deref(), Some("df -h"));
+        assert_eq!((h.suggest("b", "df"), h.suggest("a", "d"), h.suggest("a", "dep"), h.suggest("a", "df -h")), (None, None, None, None));
+        h.forget(Some("a"), Some("deploy --token [hidden]"));
         h.forget(Some("a"), Some("ls"));
         assert_eq!(h.find(Some("a"), "").len(), 1);
     }

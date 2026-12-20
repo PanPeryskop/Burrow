@@ -36,15 +36,15 @@ struct DiffView {
 }
 
 pub fn when(at: &str) -> String {
-    let Ok(t) = chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S") else { return at.to_string() };
-    let today = chrono::Local::now().date_naive();
-    let time = t.format("%H:%M").to_string();
+    let Some(t) = crate::clock::read(at) else { return at.to_string() };
+    let today = crate::clock::today();
+    let time = t.strftime("%H:%M").to_string();
     if t.date() == today {
         format!("today {time}")
-    } else if Some(t.date()) == today.pred_opt() {
+    } else if Some(t.date()) == today.yesterday().ok() {
         format!("yesterday {time}")
     } else {
-        format!("{} {time}", t.format("%b %-d"))
+        format!("{} {time}", t.strftime("%b %-d"))
     }
 }
 
@@ -166,6 +166,7 @@ pub fn changes_page(app: &mut App, ui: &mut egui::Ui) {
     }
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        crate::planned::card(app, ui);
         let st = &app.pages.changes;
         if st.sessions.is_empty() {
             kit::card_frame().show(ui, |ui| {
@@ -195,12 +196,12 @@ pub fn changes_page(app: &mut App, ui: &mut egui::Ui) {
                         toggle = Some((s.id.clone(), !open));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button(RichText::new(icon::DOTS_THREE).size(16.0), |ui| {
+                        crate::ui::menu_button(ui, RichText::new(icon::DOTS_THREE).size(16.0), |ui| {
                             if ui.button(format!("{}  Forget this session", icon::TRASH)).on_hover_text("Delete its backups here and on the servers. Its changes stay as they are.").clicked() {
                                 forget_req = Some(s.id.clone());
-                                ui.close_menu();
+                                ui.close();
                             }
-                        });
+                        }).response.on_hover_text("More actions");
                         if pending.len() > 1 && ui.add_enabled(busy.is_none(), egui::Button::new(format!("{}  Undo session", icon::ARROW_COUNTER_CLOCKWISE))).on_hover_text("Undo every change of this session, newest first").clicked() {
                             undo_req = Some((s.id.clone(), pending.clone()));
                         }
@@ -295,7 +296,7 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
             ui.label(RichText::new(format!("{why}. Undoing now puts back what was there before the agent and throws away the newer edit.")).color(pal::TEXT()));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("Undo anyway").strong().color(Color32::WHITE)).fill(pal::DANGER()).min_size(Vec2::new(120.0, 32.0))).clicked() {
+                if ui.add(egui::Button::new(RichText::new("Undo anyway").strong().color(pal::on(pal::DANGER()))).fill(pal::DANGER()).min_size(Vec2::new(120.0, 32.0))).clicked() {
                     answer = Some(true);
                 }
                 if ui.add(egui::Button::new("Keep it").min_size(Vec2::new(100.0, 32.0))).clicked() {
@@ -318,7 +319,7 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
             ui.label(RichText::new("Its backups are deleted here and on the servers, so its changes can't be undone any more. The changes themselves stay as they are.").color(pal::MUTED()));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("Forget").strong().color(Color32::WHITE)).fill(pal::DANGER()).min_size(Vec2::new(100.0, 32.0))).clicked() {
+                if ui.add(egui::Button::new(RichText::new("Forget").strong().color(pal::on(pal::DANGER()))).fill(pal::DANGER()).min_size(Vec2::new(100.0, 32.0))).clicked() {
                     answer = Some(true);
                 }
                 if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(100.0, 32.0))).clicked() {
@@ -343,7 +344,7 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(true)
-            .default_size([760.0_f32.min(ctx.screen_rect().width() - 60.0), 520.0_f32.min(ctx.screen_rect().height() * 0.8)])
+            .default_size([760.0_f32.min(ctx.content_rect().width() - 60.0), 520.0_f32.min(ctx.content_rect().height() * 0.8)])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -391,18 +392,15 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
 }
 
 pub fn modal_open(ctx: &egui::Context) -> bool {
-    let shown: Option<u64> = ctx.data(|d| d.get_temp(egui::Id::new("modal-shown")));
+    let shown: Option<u64> = ctx.data(|d| d.get_temp(egui::Id::unique("modal-shown")));
     shown.is_some_and(|at| ctx.cumulative_pass_nr() <= at + 1)
 }
 
 pub fn modal(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut egui::Ui)) {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("modal-shown"), pass));
-    egui::Area::new(egui::Id::new((id, "backdrop"))).order(egui::Order::Middle).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
-        ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(130));
-        ui.allocate_rect(screen, Sense::click());
-    });
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("modal-shown"), pass));
+    crate::a11y::backdrop(ctx, id, 130);
     egui::Window::new(id)
         .title_bar(false)
         .order(egui::Order::Foreground)
@@ -410,7 +408,7 @@ pub fn modal(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut egui::Ui)) {
         .resizable(false)
         .fixed_size([480.0_f32.min(screen.width() - 40.0), 0.0])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(egui::Frame::window(&ctx.style()).inner_margin(18.0).corner_radius(12.0))
+        .frame(egui::Frame::window(&ctx.global_style()).inner_margin(18.0).corner_radius(12.0))
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt((id, "scroll")).max_height(screen.height() * 0.85 - 36.0).min_scrolled_height(screen.height() * 0.85 - 36.0).auto_shrink([false, true]).show(ui, add);
         });

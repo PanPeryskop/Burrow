@@ -30,10 +30,108 @@ pub struct ClientHandler {
     /// lives exactly as long as this session, so the jump connection stays open
     /// while needed and closes with it.
     _jump: Option<Handle<ClientHandler>>,
+    reverse: Option<Arc<Reverse>>,
+    agent: bool,
+}
+
+#[cfg(windows)]
+async fn local_agent() -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    const BUSY: i32 = 231;
+    let mut tries = 0;
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(r"\\.\pipe\openssh-ssh-agent") {
+            Err(e) if e.raw_os_error() == Some(BUSY) && tries < 20 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+async fn local_agent() -> std::io::Result<tokio::net::UnixStream> {
+    let path = std::env::var_os("SSH_AUTH_SOCK").ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    tokio::net::UnixStream::connect(path).await
+}
+
+async fn refuse(reply: client::ChannelOpenHandle) -> Result<(), russh::Error> {
+    reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+    Ok(())
+}
+
+pub struct Reverse {
+    host: String,
+    port: u16,
+    connections: Arc<AtomicUsize>,
 }
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        _connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let Some(to) = self.reverse.clone() else {
+            return refuse(reply).await;
+        };
+        tokio::spawn(async move {
+            let _count = Counted::new(to.connections.clone());
+            let dial = tokio::net::TcpStream::connect((to.host.as_str(), to.port));
+            match tokio::time::timeout(Duration::from_secs(10), dial).await {
+                Ok(Ok(mut sock)) => {
+                    reply.accept().await;
+                    let mut stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await;
+                }
+                _ => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+            }
+        });
+        Ok(())
+    }
+
+    async fn server_channel_open_agent_forward(&mut self, channel: russh::Channel<client::Msg>, reply: client::ChannelOpenHandle, _session: &mut client::Session) -> Result<(), Self::Error> {
+        if !self.agent {
+            return refuse(reply).await;
+        }
+        tokio::spawn(async move {
+            match local_agent().await {
+                Ok(mut agent) => {
+                    reply.accept().await;
+                    let _ = tokio::io::copy_bidirectional(&mut agent, &mut channel.into_stream()).await;
+                }
+                Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+            }
+        });
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(&mut self, _channel: russh::Channel<client::Msg>, _path: &str, reply: client::ChannelOpenHandle, _session: &mut client::Session) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_session(&mut self, _channel: russh::Channel<client::Msg>, reply: client::ChannelOpenHandle, _session: &mut client::Session) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_direct_tcpip(&mut self, _channel: russh::Channel<client::Msg>, _host: &str, _port: u32, _from: &str, _from_port: u32, reply: client::ChannelOpenHandle, _session: &mut client::Session) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_direct_streamlocal(&mut self, _channel: russh::Channel<client::Msg>, _path: &str, reply: client::ChannelOpenHandle, _session: &mut client::Session) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_x11(&mut self, _channel: russh::Channel<client::Msg>, _from: &str, _from_port: u32, reply: client::ChannelOpenHandle, _session: &mut client::Session) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
 
     async fn check_server_key(
         &mut self,
@@ -70,6 +168,8 @@ static QUIET_EVERYWHERE: AtomicBool = AtomicBool::new(false);
 tokio::task_local! {
     static QUIET: bool;
     static KEY_ONLY: bool;
+    static REVERSE: Option<Arc<Reverse>>;
+    static AGENT: bool;
 }
 
 pub fn quiet_everywhere() {
@@ -140,6 +240,9 @@ pub fn key_from_pem(name: &str, pem: &str, passphrase: &str) -> Result<SshKey> {
     let pass = if passphrase.is_empty() { None } else { Some(passphrase) };
     let k = russh::keys::decode_secret_key(pem, pass)
         .map_err(|e| anyhow!("Could not read the private key: {e}"))?;
+    if k.algorithm().to_string().starts_with("sk-") {
+        bail!("This key lives on a security key (FIDO2). Add it to your SSH agent with ssh-add, then turn on \"Also try my SSH agent\" in the server's settings.");
+    }
     let mut out = key_from_private(name, &k, passphrase)?;
     // keep the original (possibly encrypted) text exactly as given
     out.private_key = pem.to_string();
@@ -194,6 +297,18 @@ fn partial(r: &AuthResult) -> bool {
     matches!(r, AuthResult::Failure { partial_success: true, .. })
 }
 
+async fn try_certified(handle: &mut SshHandle, user: &str, key: PrivateKey, cert: Option<russh::keys::Certificate>) -> Result<AuthResult> {
+    let usable = cert.filter(|c| crate::ssh_cert::info(c).problem(crate::ssh_cert::now()).is_none());
+    if let Some(c) = usable {
+        let hash = within(handle.best_supported_rsa_hash()).await?.flatten();
+        let r = within(handle.authenticate_openssh_cert(user, PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash), c)).await?;
+        if r.success() || partial(&r) {
+            return Ok(r);
+        }
+    }
+    try_key(handle, user, key).await
+}
+
 async fn try_key(handle: &mut SshHandle, user: &str, key: PrivateKey) -> Result<AuthResult> {
     let hash = within(handle.best_supported_rsa_hash()).await?.flatten();
     within(handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))).await
@@ -239,6 +354,11 @@ where
     };
     let rsa = within(handle.best_supported_rsa_hash()).await?.flatten();
     for id in ids {
+        let touch = match &id {
+            AgentIdentity::PublicKey { key, .. } => key.algorithm().to_string().starts_with("sk-"),
+            AgentIdentity::Certificate { certificate, .. } => certificate.algorithm().to_string().starts_with("sk-"),
+        };
+        let _hint = touch.then(crate::ask::touching);
         let r = match id {
             AgentIdentity::PublicKey { key, .. } => {
                 let hash = if key.algorithm().is_rsa() { rsa } else { None };
@@ -358,7 +478,8 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
         if j.id == host.id {
             bail!("A host can't use itself as its jump host");
         }
-        let c = connect_via(&j, vault, depth + 1)
+        let c = REVERSE
+            .scope(None, AGENT.scope(false, connect_via(&j, vault, depth + 1)))
             .await
             .map_err(|e| anyhow!("Jump host {}: {e}", j.display_name()))?;
         Some(c.handle)
@@ -387,7 +508,7 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
                     .channel_open_direct_tcpip(addr.0.clone(), addr.1 as u32, "127.0.0.1", 0)
                     .await?;
                 let open_login = !quiet && ts2.load(Ordering::Relaxed);
-                let handler = ClientHandler { expected: expected2, seen: seen2, banner: banner2, open_login, _jump: Some(jump) };
+                let handler = ClientHandler { expected: expected2, seen: seen2, banner: banner2, open_login, _jump: Some(jump), reverse: REVERSE.try_with(|r| r.clone()).ok().flatten(), agent: AGENT.try_with(|a| *a).unwrap_or(false) };
                 client::connect_stream(Arc::new(config), ch.into_stream(), handler).await
             }
             None => {
@@ -398,7 +519,7 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
                 let _ = sock.set_nodelay(true);
                 let ts = sock.peer_addr().is_ok_and(|a| tailscale_ip(a.ip()));
                 ts2.store(ts, Ordering::Relaxed);
-                let handler = ClientHandler { expected: expected2, seen: seen2, banner: banner2, open_login: ts && !quiet, _jump: None };
+                let handler = ClientHandler { expected: expected2, seen: seen2, banner: banner2, open_login: ts && !quiet, _jump: None, reverse: REVERSE.try_with(|r| r.clone()).ok().flatten(), agent: AGENT.try_with(|a| *a).unwrap_or(false) };
                 client::connect_stream(Arc::new(config), sock, handler).await
             }
         }
@@ -433,6 +554,7 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     }
     let mut tried: Vec<&str> = vec![];
     let mut half = false;
+    let mut cert_problem: Option<String> = None;
     let mut ok = !key_only && try_none(&mut handle, &user, &banner, tailscale.load(Ordering::Relaxed), quiet).await?;
 
     if !ok && !host.key_id.is_empty() {
@@ -445,7 +567,13 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
         let pass = if k.passphrase.is_empty() { None } else { Some(k.passphrase.as_str()) };
         let pk = russh::keys::decode_secret_key(&k.private_key, pass)
             .map_err(|e| anyhow!("Could not unlock key '{}': {e}", k.name))?;
-        let r = try_key(&mut handle, &user, pk).await?;
+        let cert = crate::ssh_cert::load(&k.certificate);
+        cert_problem = match &cert {
+            Ok(Some(c)) => crate::ssh_cert::info(c).problem(crate::ssh_cert::now()),
+            Ok(None) => None,
+            Err(e) => Some(e.to_string()),
+        };
+        let r = try_certified(&mut handle, &user, pk, cert.ok().flatten()).await?;
         ok = r.success();
         half = partial(&r);
     }
@@ -469,7 +597,8 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
         tried.push("keys in ~/.ssh");
         for p in default_key_files() {
             if let Ok(pk) = russh::keys::load_secret_key(&p, None) {
-                if let Ok(r) = try_key(&mut handle, &user, pk).await {
+                let cert = crate::ssh_cert::load(&crate::ssh_cert::beside(&p).to_string_lossy()).ok().flatten();
+                if let Ok(r) = try_certified(&mut handle, &user, pk, cert).await {
                     ok = r.success();
                     half = partial(&r);
                     if ok || half {
@@ -500,9 +629,10 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
             bail!("No way to log in: add a password or a key to this server");
         }
         bail!(
-            "Login refused for {user}@{} (tried: {}). Check the username, password or key.",
+            "Login refused for {user}@{} (tried: {}). {}Check the username, password or key.",
             host.address,
-            tried.join(", ")
+            tried.join(", "),
+            cert_problem.map(|p| format!("{p}. ")).unwrap_or_default()
         );
     }
     let new_known = if expected.is_none() {
@@ -634,6 +764,7 @@ pub struct TermSession {
     pub local: Option<crate::local::LocalSpec>,
     pub tmux: Option<String>,
     pub observer: Mutex<crate::term::Observer>,
+    pub recorder: Mutex<Option<crate::record::Recorder>>,
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -651,6 +782,9 @@ impl TermSession {
     }
     pub fn feed(&self, data: &[u8]) -> Vec<u8> {
         let mut p = self.parser.lock();
+        if let Some(r) = self.recorder.lock().as_ref() {
+            r.output(data, p.screen().alternate_screen());
+        }
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.process(data))).is_ok();
         if !ok {
             let (rows, cols) = p.screen().size();
@@ -711,6 +845,14 @@ impl TermSession {
     }
 }
 
+async fn marked_shell(handle: &SshHandle, wanted: bool) -> Option<String> {
+    if !wanted {
+        return None;
+    }
+    let shell = exec(handle, crate::blocks::ASK_SHELL, std::time::Duration::from_secs(6), None).await.ok()?;
+    crate::blocks::start_script(&shell.stdout)
+}
+
 pub fn spawn_session(
     rt: &tokio::runtime::Handle,
     host: Host,
@@ -738,6 +880,7 @@ pub fn spawn_session(
         local: None,
         tmux: tmux.clone(),
         observer: Default::default(),
+        recorder: Default::default(),
     });
     let s = sess.clone();
     rt.spawn(async move {
@@ -746,7 +889,8 @@ pub fn spawn_session(
         };
         print(&format!("\x1b[90mConnecting to {} …\x1b[0m\n", host.target()));
         repaint();
-        let conn = match connect(&host, &vault).await {
+        let share_agent = host.forward_agent && !by_agent;
+        let conn = match AGENT.scope(share_agent, connect(&host, &vault)).await {
             Ok(c) => c,
             Err(e) => {
                 print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter or click Reconnect to try again.\x1b[0m\n"));
@@ -770,11 +914,21 @@ pub fn spawn_session(
         let res: Result<String> = async {
             let mut ch = conn.handle.channel_open_session().await?;
             let (r, c) = s.parser.lock().screen().size();
+            if share_agent {
+                if local_agent().await.is_ok() {
+                    ch.agent_forward(false).await?;
+                } else {
+                    print("\x1b[33mAgent forwarding is on, but no SSH agent runs on this computer.\x1b[0m\n");
+                }
+            }
             ch.request_pty(false, "xterm-256color", c.get() as u32, r.get() as u32, 0, 0, &[])
                 .await?;
             match &tmux {
                 Some(name) => ch.exec(false, crate::persist::start_script(Some(name.as_str()).filter(|n| !n.is_empty()))).await?,
-                None => ch.request_shell(false).await?,
+                None => match marked_shell(&conn.handle, vault.settings.command_blocks && !by_agent).await {
+                    Some(script) => ch.exec(false, script).await?,
+                    None => ch.request_shell(false).await?,
+                },
             }
             *s.state.lock() = SessState::Connected;
             if !host.startup_snippet.is_empty() && tmux.is_none() {
@@ -827,6 +981,7 @@ pub fn spawn_session(
 // ---------- SFTP ----------
 
 pub struct SftpConn {
+    pub host: Host,
     pub handle: SshHandle,
     pub sftp: russh_sftp::client::SftpSession,
 }
@@ -838,7 +993,7 @@ pub async fn open_sftp(host: &Host, vault: &Vault) -> Result<(SftpConn, Option<K
     let sftp = russh_sftp::client::SftpSession::new(ch.into_stream())
         .await
         .context("The server does not offer file transfer (SFTP)")?;
-    Ok((SftpConn { handle: conn.handle, sftp }, conn.new_known))
+    Ok((SftpConn { host: host.clone(), handle: conn.handle, sftp }, conn.new_known))
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -852,9 +1007,7 @@ pub struct RemoteEntry {
 }
 
 fn fmt_time(secs: Option<u32>) -> String {
-    secs.and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
-        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_default()
+    secs.map(|t| crate::clock::minute_of(t as i64)).unwrap_or_default()
 }
 
 fn fmt_perm(p: Option<u32>) -> String {
@@ -1170,12 +1323,13 @@ async fn run_forward(
     }
     *status.lock() = format!("Connecting to {}...", host.display_name());
     repaint();
-    let listener = tokio::net::TcpListener::bind((fwd.bind_address.as_str(), fwd.bind_port))
-        .await
-        .map_err(|e| anyhow!("Cannot listen on {}:{}: {e}", fwd.bind_address, fwd.bind_port))?;
+    let listener = match fwd.kind {
+        ForwardKind::Remote => None,
+        _ => Some(tokio::net::TcpListener::bind((fwd.bind_address.as_str(), fwd.bind_port)).await.map_err(|e| anyhow!("Cannot listen on {}:{}: {e}", fwd.bind_address, fwd.bind_port))?),
+    };
     let conn = tokio::select! {
         _ = stop.notified() => return Ok(()),
-        c = connect(&host, vault) => c?,
+        c = connect_for(&host, vault, fwd, connections) => c?,
     };
     let mut vault = vault.clone();
     if let Some(k) = &conn.new_known {
@@ -1197,7 +1351,7 @@ async fn run_forward(
                         break;
                     }
                 }
-                acc = listener.accept() => {
+                acc = accept(&listener) => {
                     let (sock, peer) = acc?;
                     let (handle, fwd, connections) = (handle.clone(), fwd.clone(), connections.clone());
                     open.spawn(async move {
@@ -1220,7 +1374,7 @@ async fn run_forward(
             repaint();
             let again = tokio::select! {
                 _ = stop.notified() => return Ok(()),
-                c = quietly(connect(&host, &vault)) => c,
+                c = quietly(connect_for(&host, &vault, fwd, connections)) => c,
             };
             match again {
                 Ok(c) => break Arc::new(c.handle),
@@ -1229,6 +1383,26 @@ async fn run_forward(
             }
         };
     }
+}
+
+async fn accept(listener: &Option<tokio::net::TcpListener>) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn connect_for(host: &Host, vault: &Vault, fwd: &PortForward, connections: &Arc<AtomicUsize>) -> Result<Conn> {
+    if fwd.kind != ForwardKind::Remote {
+        return connect(host, vault).await;
+    }
+    let to = Arc::new(Reverse { host: fwd.dest_host.trim().to_string(), port: fwd.dest_port, connections: connections.clone() });
+    let c = REVERSE.scope(Some(to), connect(host, vault)).await?;
+    c.handle
+        .tcpip_forward(fwd.bind_address.trim(), fwd.bind_port as u32)
+        .await
+        .map_err(|_| anyhow!("{} refused to listen on {}:{}. The port may be in use there, or AllowTcpForwarding is off in its SSH settings", host.display_name(), fwd.bind_address, fwd.bind_port))?;
+    Ok(c)
 }
 
 struct Counted(Arc<AtomicUsize>);
@@ -1255,6 +1429,7 @@ async fn pump(
     let (dest_host, dest_port) = match fwd.kind {
         ForwardKind::Local => (fwd.dest_host.clone(), fwd.dest_port),
         ForwardKind::Dynamic => socks5_handshake(&mut sock).await?,
+        ForwardKind::Remote => return Ok(()),
     };
     let ch = handle
         .channel_open_direct_tcpip(dest_host, dest_port as u32, peer.ip().to_string(), peer.port() as u32)

@@ -37,7 +37,7 @@ pub struct Port {
 const PRIVATE_PORTS: [u16; 20] = [1433, 1521, 2049, 2375, 2379, 3306, 5432, 5672, 5984, 6379, 7000, 8086, 9042, 9092, 9200, 9300, 11211, 15672, 27017, 33060];
 
 impl Port {
-    fn parse(v: &str) -> Option<Port> {
+    pub fn parse(v: &str) -> Option<Port> {
         let mut it = v.splitn(3, '|');
         let udp = it.next()? == "udp";
         let number: u16 = it.next()?.parse().ok()?;
@@ -255,36 +255,45 @@ pub async fn check(host: Host, vault: Vault) -> Result<Report> {
     Ok(parse_report(&out.stdout))
 }
 
+pub async fn change_safely(host: &Host, vault: &Vault, cmd: &str, undo: Option<&str>, wait: Duration) -> Result<ssh::ExecResult> {
+    let c = job::connect(host, vault).await?;
+    let out = ssh::exec(&c.handle, cmd, wait, None).await?;
+    let back = || async {
+        if let Some(undo) = undo {
+            let _ = ssh::exec(&c.handle, &format!("{SUDO}{undo}"), Duration::from_secs(60), None).await;
+        }
+    };
+    if out.exit_code != Some(0) {
+        back().await;
+        let e = if out.stderr.trim().is_empty() { out.stdout.trim().to_string() } else { out.stderr.trim().to_string() };
+        bail!("{}", if e.is_empty() { "The server refused the change without saying why".into() } else { e.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n") });
+    }
+    if undo.is_some() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if let Err(e) = tokio::time::timeout(Duration::from_secs(25), ssh::connect(host, vault)).await.map_err(|_| anyhow!("timed out")).and_then(|r| r) {
+            back().await;
+            bail!("Burrow could not log in again after the change ({e}), so it put the old setting back.");
+        }
+    }
+    Ok(out)
+}
+
 pub async fn apply(host: Host, vault: Vault, fix: Fix, r: Report) -> Result<String> {
     if fix == Fix::Firewall && r.ports.is_empty() {
         bail!("Burrow could not list the open ports, so it did not turn the firewall on. Check the server again first.");
     }
-    let c = job::connect(&host, &vault).await?;
-    let out = match ssh::exec(&c.handle, &fix_cmd(fix, &r), Duration::from_secs(1800), None).await {
-        Err(_) if fix == Fix::Reboot => return Ok("The server is restarting.".into()),
-        r => r?,
-    };
-    if out.exit_code != Some(0) && fix != Fix::Reboot {
-        if let Some(undo) = undo_cmd(fix) {
-            let _ = ssh::exec(&c.handle, &format!("{SUDO}{undo}"), Duration::from_secs(60), None).await;
-        }
-        let e = if out.stderr.trim().is_empty() { out.stdout.trim().to_string() } else { out.stderr.trim().to_string() };
-        bail!("{}", e.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
+    if fix == Fix::Reboot {
+        let c = job::connect(&host, &vault).await?;
+        let _ = ssh::exec(&c.handle, &fix_cmd(fix, &r), Duration::from_secs(60), None).await;
+        return Ok("The server is restarting.".into());
     }
-    if let Some(undo) = undo_cmd(fix) {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        if let Err(e) = tokio::time::timeout(Duration::from_secs(25), ssh::connect(&host, &vault)).await.map_err(|_| anyhow!("timed out")).and_then(|r| r) {
-            let _ = ssh::exec(&c.handle, &format!("{SUDO}{undo}"), Duration::from_secs(60), None).await;
-            bail!("Burrow could not log in again after the change ({e}), so it put the old setting back.");
-        }
-    }
+    let out = change_safely(&host, &vault, &fix_cmd(fix, &r), undo_cmd(fix), Duration::from_secs(1800)).await?;
     Ok(match fix {
         Fix::Update => match upgraded(&out.stdout) {
             Some(0) => "Everything was already up to date.".into(),
             Some(n) => format!("Installed {n} updates."),
             None => "Updates installed.".into(),
         },
-        Fix::Reboot => "The server is restarting.".into(),
         _ => "Done.".into(),
     })
 }
@@ -321,7 +330,7 @@ pub fn key_blob(public_key: &str) -> Option<String> {
     words.get(i + 1).map(|s| s.to_string())
 }
 
-fn safe_blob(b: &str) -> bool {
+pub fn safe_blob(b: &str) -> bool {
     !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
 }
 
@@ -347,7 +356,7 @@ pub async fn rotate(hosts: Vec<Host>, vault: Vault, old: SshKey) -> Result<Vec<R
     let old_blob = key_blob(&old.public_key).ok_or_else(|| anyhow!("The old key has no public part"))?;
     let kind = old.public_key.split_whitespace().next().unwrap_or("ssh-ed25519");
     let kind = if kind.contains("rsa") { "rsa" } else if kind.contains("ecdsa") { "ecdsa" } else { "ed25519" };
-    let name = format!("{} {}", old.name, chrono::Local::now().format("%Y-%m-%d"));
+    let name = format!("{} {}", old.name, crate::clock::text("%Y-%m-%d"));
     let new = tokio::task::spawn_blocking(move || ssh::generate_key(&name, kind)).await??;
     Vault::change(|v| {
         v.keys.push(new.clone());
@@ -436,6 +445,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     let hosts = app.vault.hosts.clone();
     let mut check_ids = vec![];
     let mut read_keys_for = None;
+    let mut manage = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         keys_card(app, ui);
         ui.add_space(8.0);
@@ -449,6 +459,8 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                     if h.production {
                         kit::prod_badge(ui);
                     }
+                    let narrow = ui.available_width() < 700.0;
+                    let named = |mark: &str, text: &str| if narrow { mark.to_string() } else { format!("{mark}  {text}") };
                     let summary = job.as_ref().and_then(|j| j.result()).and_then(|r| r.ok()).map(|r| findings(&r, h).iter().filter(|f| !f.ok).count());
                     match summary {
                         Some(0) => {
@@ -466,7 +478,13 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                         } else if ui.button(if job.is_some() { "Check again" } else { "Check" }).clicked() {
                             check_ids.push(h.id.clone());
                         }
-                        if ui.button(format!("{}  Who can log in", icon::KEY)).clicked() {
+                        if ui.button(named(icon::USERS, "Users")).on_hover_text("Users, sudo and SSH keys on this server").clicked() {
+                            manage = Some((h.clone(), crate::access::Tab::Users));
+                        }
+                        if ui.button(named(icon::WALL, "Firewall")).on_hover_text("See, add and remove firewall rules").clicked() {
+                            manage = Some((h.clone(), crate::access::Tab::Firewall));
+                        }
+                        if ui.button(named(icon::KEY, "My keys")).on_hover_text("Keys that can log in as the user Burrow uses. Works without sudo.").clicked() {
                             read_keys_for = Some(h.id.clone());
                         }
                     });
@@ -487,6 +505,9 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     });
     for id in check_ids {
         start_check(app, &id);
+    }
+    if let Some((h, tab)) = manage {
+        crate::access::open(app, &h, tab);
     }
     if let Some(id) = read_keys_for {
         if let Some(h) = host_of(app, &id) {
