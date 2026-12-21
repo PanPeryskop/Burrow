@@ -244,3 +244,109 @@ fn deleting_a_server_asks_first() {
     assert!(s.find("Delete server-1?").is_none());
     assert!(model::vault_path().exists());
 }
+
+fn saved_ids() -> Vec<String> {
+    Vault::load().hosts.iter().skip(12).map(|h| h.id.clone()).collect()
+}
+
+fn extra(id: &str) -> Host {
+    Host { id: id.into(), label: id.into(), address: format!("{id}.example"), ..Default::default() }
+}
+
+fn wait_for(s: &mut Screen<App>, what: &str, mut done: impl FnMut(&mut App) -> bool) {
+    let start = std::time::Instant::now();
+    while !done(&mut s.app) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{what} took too long");
+        s.pass(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_change_made_while_saving_keeps_what_an_agent_added() {
+    let mut s = Screen::new(SIZES[1], &vault(), App::new);
+    Vault::change(|v| {
+        v.hosts.push(extra("agent"));
+        Ok(())
+    })
+    .unwrap();
+    s.app.vault.hosts.push(extra("mine"));
+    s.app.save();
+    s.pass(vec![]);
+    s.app.vault.hosts.push(extra("later"));
+    s.app.save();
+    wait_for(&mut s, "saving", |_| saved_ids().contains(&"later".to_string()));
+    let mut ids = saved_ids();
+    ids.sort();
+    assert_eq!(ids, ["agent", "later", "mine"]);
+    let mut shown: Vec<String> = s.app.vault.hosts.iter().skip(12).map(|h| h.id.clone()).collect();
+    shown.sort();
+    assert_eq!(shown, ids);
+}
+
+#[test]
+fn a_save_that_failed_is_tried_again() {
+    let mut s = Screen::new(SIZES[1], &vault(), App::new);
+    let path = model::vault_path();
+    let aside = path.with_extension("aside");
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+    s.app.vault.hosts.push(extra("mine"));
+    s.app.save();
+    wait_for(&mut s, "failing", |a| a.save_failed());
+    std::fs::remove_dir_all(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    wait_for(&mut s, "saving again", |_| saved_ids() == ["mine"]);
+}
+
+#[test]
+fn an_update_waits_for_unfinished_work() {
+    let mut s = Screen::new(SIZES[1], &vault(), App::new);
+    s.app.pages.backups.running.lock().insert("nightly".into());
+    *s.app.updater.state.lock() = crate::update::State::Ready { version: "9.9.9".into(), setup: "no-such-setup.exe".into(), sha256: String::new() };
+    s.settle();
+    let at = s.need("Restart to update");
+    s.click(at);
+    s.need("1 backup(s) are still running");
+    assert!(matches!(s.app.updater.get(), crate::update::State::Ready { .. }));
+    let at = s.need("Update now");
+    s.click(at);
+    assert!(matches!(s.app.updater.get(), crate::update::State::Error(_)));
+}
+
+#[test]
+fn deploying_to_production_asks_first() {
+    let mut v = vault();
+    for (id, host) in [("shop", "h0"), ("blog", "h1")] {
+        v.apps.push(model::AppDef { id: id.into(), name: id.into(), host_id: host.into(), local_path: "missing".into(), ..Default::default() });
+    }
+    let mut s = Screen::new(SIZES[3], &v, App::new);
+    let (shop, blog) = (v.apps[0].clone(), v.apps[1].clone());
+    let rt = s.app.shared.rt.clone();
+    crate::apps_page::start_deploy(&mut s.app, &shop, &rt);
+    s.settle();
+    assert!(crate::apps_page::busy(&s.app).is_empty() && !s.app.pages.apps.jobs.contains_key("shop"));
+    s.need("server-0");
+    let yes = s.need("Deploy to production");
+    s.click(yes);
+    assert!(s.app.pages.apps.jobs.contains_key("shop"));
+    crate::apps_page::start_deploy(&mut s.app, &blog, &rt);
+    assert!(s.app.pages.apps.jobs.contains_key("blog"));
+}
+
+#[test]
+fn a_long_list_draws_only_what_is_near() {
+    let mut v = vault();
+    for i in 0..1000 {
+        v.hosts.push(Host { id: format!("m{i}"), label: format!("many-{i:04}"), address: format!("10.1.{}.{}", i / 250, i % 250), group: "Many".into(), ..Default::default() });
+    }
+    for (page, most) in [(crate::app::Page::Hosts, 200), (crate::app::Page::Security, 60)] {
+        let mut s = Screen::new(SIZES[1], &v, App::new);
+        s.app.page = page;
+        s.settle();
+        let drawn = s.nodes.iter().filter(|n| n.label().is_some_and(|l| l.contains("many-"))).count().max(s.seen.iter().filter(|x| x.text.contains("many-")).count());
+        assert!(drawn <= most, "{drawn} of 1000 servers were drawn");
+        let first = s.seen.iter().filter(|x| x.text.starts_with("many-") || x.text.starts_with("server-")).count();
+        assert!(first > 0);
+    }
+}
