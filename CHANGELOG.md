@@ -1,5 +1,48 @@
 # Changelog
 
+## Unreleased
+
+### Safer
+- New servers are closed to AI agents until you open them. Only you can confirm the identity of a new server, also when an agent connects first.
+- Agents get the full text of a snippet approved, not just its name, and can't type a dangerous command in pieces.
+- Files with secrets on a server need your approval when agents may not see secrets.
+- With a master password, agents and the console go through the Burrow window and never get the key to your data.
+- The list of dangerous commands knows many more of them.
+- Jump hosts have their identity saved and checked, like every other server.
+- When a team changes the address of a server, your saved password is no longer sent there.
+- Exports need a password of at least 12 characters and are harder to guess.
+- Python apps listen only on the server itself, unless you choose otherwise.
+- Deploys and rollbacks on production ask first.
+
+### Fixes
+- Commands typed while a terminal connects are no longer lost.
+- Changes made by an agent or a second window are no longer overwritten.
+- An update waits for your answer when something is still running.
+- Saving a file on a full disk keeps the old version.
+- Unpacking an archive never replaces your files.
+- Undo stops when someone changed the same thing later, and undoes the server before your saved data.
+- Syncing keeps both changes when two computers edit different things about one server.
+- Alerts stay quiet when your own internet is down, and don't repeat for a disk that hovers around the limit.
+- The end of a command's output is no longer cut off, and one failed connection no longer ends a tunnel.
+- Restoring a PostgreSQL backup either works completely or changes nothing.
+
+### Easier
+- On Windows, Burrow keeps watching from an icon beside the clock when you close the window.
+- Move tabs by dragging, close the others with a right-click, and list all of them when they don't fit.
+- The **+** button opens a recent server or makes a new one. The search starts with the servers you used last and puts exact names first.
+- The file editor has line numbers and search. Deleting on a server looks different from moving to the trash.
+- Downloads from a terminal show their progress.
+- Production is marked in every list of servers.
+- History is now called Connections, Logs is Live logs, and Scenarios have their own page.
+- Services and Server state remember one chosen server, with a menu of everything else you can open on it.
+- Hide pages you don't use in Settings > Appearance.
+- Server menus, the server editor, terminal settings, agent permissions and the security check are shorter, with rare options tucked away.
+- Messages no longer cover the buttons of the server editor, and nothing overlaps in small windows.
+
+### Faster
+- Searching a terminal reads only new lines, long lists draw only what you see, and an idle window rests.
+- Commands for many servers connect to all of them at once.
+
 ## 1.1.1
 
 ### Fixes

@@ -280,7 +280,7 @@ Burrow includes an MCP server, the standard way AI apps connect to tools.
 <summary><b>What assistants may do</b></summary>
 <br>
 
-You decide what assistants may do: run commands, change files, deploy apps, edit your saved servers, control terminals in the app, or see passwords (off by default). Each server can be blocked, read only or fully open to agents. Under **Ask me first** pick when Burrow stops an assistant and waits for your Allow or Deny: before risky actions (the default on new installs), before every change, or never. Assistants can read and write files on your own computer only in folders you allow, in your downloads and temporary files, and in the folders of your apps; for other places Burrow asks, and folders with keys, passwords or startup programs are always off limits. Commands that look dangerous always count as risky, and the dialog says why. Every action an assistant takes is listed under the bell icon at the top right.
+You decide what assistants may do: run commands, change files, deploy apps, edit your saved servers, control terminals in the app, or see passwords (off by default). Each server can be blocked, read only or fully open to agents, and a new server is blocked until you open it to them. Under **Ask me first** pick when Burrow stops an assistant and waits for your Allow or Deny: before risky actions (the default on new installs), before every change, or never. The list of risky commands is a help, not a wall: a script can do harm without being on it, so pick every change when you want to see everything. Assistants can read and write files on your own computer only in folders you allow. Burrow adds your downloads, temporary files, the folders of your apps and agent chats by itself, and you can remove them under **Agents > Access**. For other places Burrow asks, and folders with keys, passwords or startup programs are always off limits. Commands that look dangerous always count as risky, and the dialog says why. Every action an assistant takes is listed under the bell icon at the top right.
 
 </details>
 
@@ -306,7 +306,7 @@ Turn on sync on two computers with the same sync password. They find each other 
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/sync-dark.svg"><img src="docs/images/sync-light.svg" alt="Two computers on the same network exchange encrypted changes: a new server, an edit and a removal"></picture>
 </p>
 
-Not on the same network? Sync through a folder that Syncthing, OneDrive or Dropbox keeps the same. No second computer at hand? Export everything into one `.burrow` file locked with a password.
+Not on the same network? Sync through a folder that Syncthing, OneDrive or Dropbox keeps the same. No second computer at hand? Export everything into one `.burrow` file locked with a password of at least 12 characters.
 
 ## From the console
 
@@ -349,7 +349,7 @@ Burrow checks for new versions when it starts and shows an **Update** button whe
 
 1. Take your servers from `~/.ssh/config`, PuTTY, WinSCP, Termius, Ansible or Tailscale, or click **New server**, enter the server address, your username and a password or key, and save. For Tailscale SSH you need neither: your tailnet decides who may log in.
 2. Click the server to open a terminal. The folder icon opens its files, and the three dots show everything else.
-3. Use the sidebar for apps, monitoring, security, backups, agents and settings. Tunnels, snippets and history are tabs at the top of **Servers**, keys are under **Security**.
+3. Use the sidebar for apps, monitoring, security, backups, agents and settings. Tunnels, snippets, scenarios and past connections are tabs at the top of **Servers**, keys are under **Security**.
 
 ## Your data
 
