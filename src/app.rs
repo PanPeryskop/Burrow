@@ -147,14 +147,19 @@ impl Toast {
     }
 }
 
+const SAVE_AGAIN: Duration = Duration::from_secs(10);
+
 pub struct App {
     pub shared: Arc<Shared>,
     pub vault: Vault,
     base: Vault,
+    saving: Vault,
+    save_again: Option<Instant>,
     pub dirty: bool,
     save_job: crate::job::Job<(Vault, Option<std::time::SystemTime>)>,
     last_mtime: Option<std::time::SystemTime>,
     last_check: Instant,
+    last_used: Instant,
     /// Agent log size now / when the bell was last opened (new activity = dot).
     agent_log_len: u64,
     agent_log_seen: u64,
@@ -165,7 +170,6 @@ pub struct App {
     pub page: Page,
     pub search: String,
     pub group_filter: String,
-    pub list_view: bool,
     pub editor: Option<HostEditor>,
     pub toasts: Vec<Toast>,
     recent: Vec<Toast>,
@@ -187,6 +191,7 @@ pub struct App {
     drag_icon: Vec<u8>,
     pub updater: crate::update::Updater,
     approval_seen: Option<(u64, Instant)>,
+    approval_aside: Option<u64>,
     pub paste_confirm: Option<(u64, String, bool)>,
     pub side_agents: std::collections::HashMap<u64, u64>,
     pub side_views: std::collections::HashMap<u64, TermView>,
@@ -269,14 +274,16 @@ impl App {
             vault,
             dirty: false,
             save_job: crate::job::Job::default(),
+            saving: Vault::default(),
+            save_again: None,
             last_check: Instant::now(),
+            last_used: Instant::now(),
             events_rx: rx,
             tabs: vec![Tab::Vault],
             active: 0,
             page: Page::Hosts,
             search: String::new(),
             group_filter: String::new(),
-            list_view: false,
             editor: None,
             recent: toasts.clone(),
             toasts,
@@ -301,6 +308,7 @@ impl App {
             bell_entries: vec![],
             updater,
             approval_seen: None,
+            approval_aside: None,
             paste_confirm: None,
             side_agents: Default::default(),
             side_views: Default::default(),
@@ -386,11 +394,13 @@ impl App {
         self.toasts.push(t);
     }
 
+    pub fn must_ask(&self, production: bool) -> bool {
+        production || self.vault.settings.confirm_close
+    }
+
     fn unfinished(&self) -> Vec<(String, bool)> {
         let mut out: Vec<(String, bool)> = self.tabs.iter().filter_map(|t| if let Tab::Files(f) = t { f.unfinished() } else { None }).map(|t| (t, false)).collect();
-        if self.vault.settings.confirm_close {
-            out.extend(self.shared.sessions.lock().iter().filter(|s| s.state() == SessState::Connected && s.tmux.is_none()).map(|s| (format!("Terminal: {}", s.host.display_name()), self.is_production(s))));
-        }
+        out.extend(self.shared.sessions.lock().iter().filter(|s| s.state() == SessState::Connected && s.tmux.is_none() && self.must_ask(self.is_production(s))).map(|s| (format!("Terminal: {}", s.host.display_name()), self.is_production(s))));
         out.extend(crate::apps_page::busy(self).into_iter().map(|t| (t, false)));
         let backups = self.pages.backups.running.lock().len();
         if backups > 0 {
@@ -399,7 +409,18 @@ impl App {
         if self.editor.as_ref().is_some_and(|e| e.dirty()) {
             out.push(("Server settings that are not saved".into(), false));
         }
+        if self.save_failed() {
+            out.push(("Your last changes: Burrow could not save them yet".into(), false));
+        }
         out
+    }
+
+    pub fn restart_to_update(&mut self, ctx: &egui::Context) {
+        let left = self.unfinished();
+        if left.is_empty() {
+            return self.updater.launch(ctx);
+        }
+        self.confirm = Some(crate::confirm::Ask::new("Restart Burrow to update?", "These are still open or running and would stop:", "Update now", crate::confirm::Act::Update).items(left));
     }
 
     pub fn quit(&mut self, ctx: &egui::Context) {
@@ -439,8 +460,16 @@ impl App {
         self.dirty = true;
     }
 
+    pub fn save_failed(&self) -> bool {
+        self.save_again.is_some()
+    }
+
     pub fn ask_paste(&mut self, session: u64, text: String) {
         self.paste_confirm = Some((session, text, false));
+    }
+
+    pub fn saved(&self) -> bool {
+        !self.dirty && !self.save_job.running()
     }
 
     pub fn save_now(&mut self) {
@@ -459,8 +488,15 @@ impl App {
             }
         }
         match self.vault.save() {
-            Ok(()) => self.base = self.vault.clone(),
-            Err(e) => self.toast(format!("Could not save: {e}"), false),
+            Ok(()) => {
+                self.base = self.vault.clone();
+                self.save_again = None;
+            }
+            Err(e) => {
+                self.dirty = true;
+                self.save_again = Some(Instant::now() + SAVE_AGAIN);
+                self.toast(format!("Could not save: {e}"), false);
+            }
         }
         self.alerts_fed = None;
         self.last_mtime = model::vault_mtime();
@@ -480,7 +516,7 @@ impl App {
         match then {
             SnipThen::Paste => self.send_to_terminal(&sn.for_terminal(cmd), false),
             SnipThen::Run => self.send_to_terminal(&sn.for_terminal(cmd), true),
-            SnipThen::Hosts => crate::pages::run_on_chosen(self, &sn.for_exec(cmd)),
+            SnipThen::Hosts => crate::pages::run_on_chosen(self, &sn.id, &sn.for_exec(cmd)),
         }
     }
 
@@ -619,27 +655,29 @@ impl App {
         }
         match self.save_job.take() {
             Some(Ok((saved, mtime))) => {
-                if !self.dirty {
-                    self.vault = saved.clone();
-                }
+                self.save_again = None;
+                self.vault = if self.dirty { model::merge3(&self.saving, std::mem::take(&mut self.vault), saved.clone()) } else { saved.clone() };
                 self.base = saved;
                 self.last_mtime = mtime;
                 self.alerts_fed = None;
                 self.shared.scrollback.store(self.vault.settings.scrollback, std::sync::atomic::Ordering::Relaxed);
             }
             Some(Err(e)) => {
-                if e == "__locked__" {
-                    self.dirty = true;
-                } else {
-                    self.toast(format!("Could not save: {e}"), false);
+                self.dirty = true;
+                if e != "__locked__" {
+                    if self.save_again.is_none() {
+                        self.toast(format!("Could not save: {e}. Burrow keeps trying."), false);
+                    }
+                    self.save_again = Some(Instant::now() + SAVE_AGAIN);
                 }
             }
             None => {}
         }
-        if self.dirty && !self.save_job.running() {
+        if self.dirty && !self.save_job.running() && self.save_again.is_none_or(|t| Instant::now() >= t) {
             self.dirty = false;
             let base = self.base.clone();
             let mut ours = self.vault.clone();
+            self.saving = ours.clone();
             let last_mtime = self.last_mtime;
             self.save_job.start(&self.shared.rt, ctx, async move {
                 tokio::task::spawn_blocking(move || {
@@ -659,6 +697,9 @@ impl App {
                 })
                 .await?
             });
+        }
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.last_used = Instant::now();
         }
         if self.last_check.elapsed() > Duration::from_secs(1) {
             self.last_check = Instant::now();
@@ -681,7 +722,8 @@ impl App {
             }
             crate::workspace::remember(self);
             crate::done::tick(self, ctx);
-            ctx.request_repaint_after(Duration::from_secs(1));
+            let busy = self.dirty || self.save_job.running() || self.save_again.is_some() || self.done.waits();
+            ctx.request_repaint_after(next_look(busy, self.last_used.elapsed()));
         }
         self.toasts.retain(|t| t.at.elapsed() < t.lasts());
     }
@@ -780,6 +822,10 @@ impl App {
             self.toast("Set a master password first. It is what unlocks Burrow.", false);
         }
     }
+}
+
+fn next_look(busy: bool, idle: Duration) -> Duration {
+    Duration::from_secs(if busy || idle < Duration::from_secs(10) { 1 } else { 5 })
 }
 
 fn agent_log_len() -> u64 {
@@ -995,5 +1041,14 @@ mod tests {
         assert_eq!(local_name("C:evil"), None);
         assert_eq!(local_name("dir/"), None);
         assert_eq!(remote_path(Some("/srv/app/"), "logs/a.log"), "/srv/app/logs/a.log");
+    }
+
+    #[test]
+    fn a_quiet_window_rests() {
+        use super::{next_look, Duration};
+        let s = Duration::from_secs;
+        assert_eq!(next_look(true, s(600)), s(1));
+        assert_eq!(next_look(false, s(2)), s(1));
+        assert!(next_look(false, s(60)) >= s(5));
     }
 }

@@ -40,6 +40,10 @@ pub fn lasted(d: Duration) -> String {
 }
 
 impl Watch {
+    pub fn waits(&self) -> bool {
+        !self.running.is_empty()
+    }
+
     pub fn started(&mut self, session: u64, line: &str) {
         if let Some(command) = crate::cmd_history::command_from_line(line) {
             self.running.insert(session, Running { command, since: Instant::now() });

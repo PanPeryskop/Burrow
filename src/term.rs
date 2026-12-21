@@ -265,6 +265,7 @@ pub struct Find {
     pub at: usize,
     pub max: usize,
     searched: Option<(String, u64)>,
+    read: Searched,
     searched_at: Option<std::time::Instant>,
     jump: bool,
 }
@@ -520,24 +521,44 @@ pub fn matches_in(line: &[char], q: &[char]) -> Vec<u16> {
     out
 }
 
-fn search(p: &mut Parser, q: &str) -> (Vec<(usize, u16, u16)>, usize) {
-    let (rows, cols) = (p.screen().size().0.get(), p.screen().size().1.get());
+#[derive(Default)]
+struct Searched {
+    key: (String, u16, bool),
+    first: usize,
+    through: usize,
+    #[cfg(test)]
+    lines: usize,
+}
+
+type Hits = Vec<(usize, u16, u16)>;
+
+fn search_on(p: &mut Parser, q: &str, old: &mut Searched, hits: Hits) -> (Hits, usize) {
+    let (rows, cols) = (p.screen().size().0.get() as usize, p.screen().size().1.get());
     let keep = p.screen().scrollback();
     p.screen_mut().set_scrollback(usize::MAX);
     let max = p.screen().scrollback();
+    let first = if p.screen().alternate_screen() { 0 } else { p.callbacks().gone };
+    let key = (q.to_string(), cols, p.screen().alternate_screen());
+    let known = old.key == key && old.first <= first && old.through <= first + max && old.through > first;
+    let start = if known { old.through - first } else { 0 };
+    let mut hits: Hits = if known {
+        let gone = first - old.first;
+        hits.into_iter().filter(|h| h.0 >= gone && h.0 - gone < start).map(|h| (h.0 - gone, h.1, h.2)).collect()
+    } else {
+        vec![]
+    };
     let q: Vec<char> = q.chars().collect();
-    let mut hits = vec![];
-    let mut next = 0usize;
-    let mut off = max;
+    let mut next = start;
+    let mut off = max.saturating_sub(start);
     loop {
         p.screen_mut().set_scrollback(off);
         for r in 0..rows {
-            let abs = max - off + r as usize;
+            let abs = max - off + r;
             if abs != next {
                 continue;
             }
             next += 1;
-            for c in matches_in(&row_chars(p.screen(), r, cols), &q) {
+            for c in matches_in(&row_chars(p.screen(), r as u16, cols), &q) {
                 if hits.len() < 5000 {
                     hits.push((abs, c, q.len() as u16));
                 }
@@ -546,10 +567,22 @@ fn search(p: &mut Parser, q: &str) -> (Vec<(usize, u16, u16)>, usize) {
         if off == 0 {
             break;
         }
-        off = off.saturating_sub(rows as usize);
+        off = off.saturating_sub(rows);
     }
     p.screen_mut().set_scrollback(keep);
+    *old = Searched {
+        key,
+        first,
+        through: first + max,
+        #[cfg(test)]
+        lines: next - start,
+    };
     (hits, max)
+}
+
+#[cfg(test)]
+fn search(p: &mut Parser, q: &str) -> (Hits, usize) {
+    search_on(p, q, &mut Searched::default(), vec![])
 }
 
 fn links(chars: &[char]) -> Vec<(usize, usize)> {
@@ -1062,7 +1095,7 @@ pub fn show(
         let query_changed = f.searched.as_ref().map(|s| &s.0) != Some(&f.query);
         let stale = f.searched.as_ref() != Some(&(f.query.clone(), bytes));
         if stale && (query_changed || f.searched_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(300))) {
-            let (hits, max) = if f.query.is_empty() { (vec![], 0) } else { search(&mut parser, &f.query) };
+            let (hits, max) = if f.query.is_empty() { (vec![], 0) } else { search_on(&mut parser, &f.query, &mut f.read, std::mem::take(&mut f.hits)) };
             if query_changed {
                 f.at = hits.len().saturating_sub(1);
                 f.jump = true;
@@ -1817,5 +1850,28 @@ mod tests {
         assert_eq!(o.since_osc, 2);
         o.feed(b"\x1b]7;file://web/etc\x07root@web:/etc# ");
         assert_eq!((o.cwd.as_deref(), o.since_osc), (Some("/etc"), 0));
+    }
+
+    #[test]
+    fn searching_reads_only_new_lines() {
+        let mut p = parser(5, 20, 50);
+        let mut old = Searched::default();
+        let mut hits = vec![];
+        for i in 0..200 {
+            p.process(format!("line {i} {}\r\n", if i % 7 == 0 { "error" } else { "ok" }).as_bytes());
+            if i % 9 == 0 {
+                hits = search_on(&mut p, "error", &mut old, hits).0;
+                assert_eq!(hits, search(&mut p, "error").0, "after line {i}");
+                assert!(i < 10 || old.lines <= 9 + 2 * 5, "{} lines read again", old.lines);
+            }
+        }
+        hits = search_on(&mut p, "ok", &mut old, hits).0;
+        assert_eq!(hits, search(&mut p, "ok").0);
+        p.process(b"\x1b[2J\x1b[Hnothing");
+        hits = search_on(&mut p, "ok", &mut old, hits).0;
+        assert_eq!(hits, search(&mut p, "ok").0);
+        p.set_size(std::num::NonZeroU16::new(5).unwrap(), std::num::NonZeroU16::new(12).unwrap());
+        hits = search_on(&mut p, "ok", &mut old, hits).0;
+        assert_eq!(hits, search(&mut p, "ok").0);
     }
 }
