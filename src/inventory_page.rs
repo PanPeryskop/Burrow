@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct InventoryState {
-    pub host: String,
     pub compare: Option<usize>,
     pub filter: String,
     pub(crate) history: Option<(String, Vec<Snapshot>)>,
@@ -26,7 +25,7 @@ struct Scan {
 pub fn open_for(app: &mut App, host_id: &str) {
     app.active = 0;
     app.page = Page::Inventory;
-    app.pages.inventory.host = host_id.to_string();
+    app.pages.server = host_id.to_string();
     app.pages.inventory.compare = None;
 }
 
@@ -178,14 +177,10 @@ fn disk_bar(ui: &mut egui::Ui, mount: &str, used: u32, size: &str) {
 pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
     let hosts: Vec<Host> = app.vault.hosts.clone();
     crate::pages::head(app, ui, "A snapshot of what is on a server: services, open ports, scheduled tasks, users, packages, certificates and disks. Scan again later to see exactly what changed. Kept on this computer only.", |_, _| {});
-    if hosts.is_empty() {
+    let Some(host) = crate::pages::one_server(app) else {
         ui.label(RichText::new("Add a server first.").color(pal::MUTED()));
         return;
-    }
-    if !hosts.iter().any(|h| h.id == app.pages.inventory.host) {
-        app.pages.inventory.host = hosts[0].id.clone();
-    }
-    let host = hosts.iter().find(|h| h.id == app.pages.inventory.host).cloned().unwrap_or_else(|| hosts[0].clone());
+    };
     let (running, done) = {
         let mut s = app.pages.inventory.scan.lock();
         (s.running.clone(), s.done.take())
@@ -208,11 +203,11 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
     if busy {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
     }
-    let mut pick = host.id.clone();
+    let mut moved = false;
     let mut scan = false;
     let mut forget = false;
     ui.horizontal(|ui| {
-        kit::server_pick(ui, "inventory-host", 220.0, &hosts, &mut pick);
+        moved = crate::pages::server_bar(app, ui, &host);
         if ui.add_enabled(!busy, kit::primary_button(&format!("{}  Scan now", icon::MAGNIFYING_GLASS))).clicked() {
             scan = true;
         }
@@ -230,8 +225,7 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
             });
         }
     });
-    if pick != host.id {
-        app.pages.inventory.host = pick;
+    if moved {
         app.pages.inventory.compare = None;
         return;
     }

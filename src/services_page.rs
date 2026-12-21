@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 pub struct ServicesState {
     pub hub: Hub,
-    pub host: String,
     pub kind: Kind,
     pub filter: String,
     pub show_stopped: bool,
@@ -24,7 +23,7 @@ pub struct ServicesState {
 
 impl Default for ServicesState {
     fn default() -> Self {
-        ServicesState { hub: Hub::default(), host: String::new(), kind: Kind::Pm2, filter: String::new(), show_stopped: false, follow: true, logs_at: None, confirm: None, side_open: None, forward: None, pending: None }
+        ServicesState { hub: Hub::default(), kind: Kind::Pm2, filter: String::new(), show_stopped: false, follow: true, logs_at: None, confirm: None, side_open: None, forward: None, pending: None }
     }
 }
 
@@ -178,7 +177,7 @@ fn ago(at: Option<Instant>) -> String {
 pub fn open_for(app: &mut App, host_id: &str, kind: Option<Kind>) {
     app.active = 0;
     app.page = Page::Services;
-    app.pages.services.host = host_id.to_string();
+    app.pages.server = host_id.to_string();
     if let Some(k) = kind {
         app.pages.services.kind = k;
     }
@@ -217,15 +216,10 @@ fn logs_box(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, text:
 }
 
 pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
-    let hosts: Vec<Host> = app.vault.hosts.clone();
-    if hosts.is_empty() {
+    let Some(host) = crate::pages::one_server(app) else {
         crate::pages::head(app, ui, "Add a server first, then see what pm2, Docker and systemd run on it.", |_, _| {});
         return;
-    }
-    if !hosts.iter().any(|h| h.id == app.pages.services.host) {
-        app.pages.services.host = hosts[0].id.clone();
-    }
-    let host = hosts.iter().find(|h| h.id == app.pages.services.host).cloned().unwrap_or_else(|| hosts[0].clone());
+    };
     let (listing, loading, error, at, logs, logs_loading, busy, message) = {
         let all = app.pages.services.hub.hosts.lock();
         match all.get(&host.id) {
@@ -246,10 +240,10 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     ui.ctx().request_repaint_after(Duration::from_secs(1));
 
     crate::pages::head(app, ui, "What pm2, Docker and systemd run on a server. Nothing is installed on it: Burrow just asks over SSH.", |_, _| {});
-    let mut pick = host.id.clone();
+    let mut moved = false;
     let mut refresh = false;
     ui.horizontal(|ui| {
-        kit::server_pick(ui, "services-host", 220.0, &hosts, &mut pick);
+        moved = crate::pages::server_bar(app, ui, &host);
         if ui.add_enabled(!loading, egui::Button::new(format!("{}  Refresh", icon::ARROW_CLOCKWISE))).clicked() {
             refresh = true;
         }
@@ -266,8 +260,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
             ui.label(RichText::new(m).size(12.5).color(if *ok { pal::OK() } else { pal::DANGER() }));
         }
     });
-    if pick != host.id {
-        app.pages.services.host = pick;
+    if moved {
         return;
     }
     if refresh {

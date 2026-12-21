@@ -909,10 +909,8 @@ mod tests {
         v.hosts.push(Host { id: "web".into(), label: "web".into(), address: "127.0.0.1".into(), port: 0, ..Default::default() });
         for size in [crate::ui_tests::SIZES[0], crate::ui_tests::SIZES[1]] {
             let mut s = crate::ui_tests::Screen::new(size, &v, App::new);
-            s.app.page = crate::app::Page::Snippets;
+            s.app.page = crate::app::Page::Scenarios;
             s.settle();
-            let at = s.need("  Scenarios");
-            s.click(at);
             let at = s.need("+ New scenario");
             s.click(at);
             s.need("Step 1 has no command");

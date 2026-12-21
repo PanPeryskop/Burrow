@@ -1,23 +1,20 @@
 use super::*;
 
+pub(super) fn scenarios_page(app: &mut App, ui: &mut egui::Ui) {
+    head(app, ui, "Several commands in order, with checks between them. Burrow stops when a step goes wrong.", |app, ui| {
+        if !crate::scenarios::busy(app) && ui.add(kit::primary_button("+ New scenario")).clicked() {
+            crate::scenarios::new(app);
+        }
+    });
+    crate::scenarios::page(app, ui);
+}
+
 pub(super) fn snippets_page(app: &mut App, ui: &mut egui::Ui) {
-    head(app, ui, "Saved commands to paste or run on many servers. Scenarios run several in order.", |app, ui| {
-        if app.pages.scenarios_tab {
-            if !crate::scenarios::busy(app) && ui.add(kit::primary_button("+ New scenario")).clicked() {
-                crate::scenarios::new(app);
-            }
-        } else if ui.add(kit::primary_button("+ New snippet")).clicked() {
+    head(app, ui, "Saved commands to paste into a terminal or run on many servers.", |app, ui| {
+        if ui.add(kit::primary_button("+ New snippet")).clicked() {
             app.pages.snip_edit = Some((Snippet { name: "New snippet".into(), ..Default::default() }, true));
         }
     });
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut app.pages.scenarios_tab, false, format!("{}  Snippets", egui_phosphor::regular::CODE));
-        ui.selectable_value(&mut app.pages.scenarios_tab, true, format!("{}  Scenarios", egui_phosphor::regular::LIST_CHECKS));
-    });
-    ui.add_space(8.0);
-    if app.pages.scenarios_tab {
-        return crate::scenarios::page(app, ui);
-    }
     let hosts: Vec<Host> = app.vault.hosts.clone();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if app.pages.snip_edit.as_ref().is_some_and(|e| e.1) {

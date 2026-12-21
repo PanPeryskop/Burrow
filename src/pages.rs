@@ -44,7 +44,7 @@ pub struct PageState {
     pub fwd_edit: Option<(PortForward, bool)>,
     pub snip_edit: Option<(Snippet, bool)>,
     pub scenarios: crate::scenarios::State,
-    pub scenarios_tab: bool,
+    pub server: String,
     pub timed: crate::timed::State,
     pub imports: crate::imports::State,
     pub first_run: crate::first_run::State,
@@ -130,7 +130,8 @@ pub fn vault(app: &mut App, ui: &mut egui::Ui) {
             Page::Forwarding => forwarding_page(app, ui),
             Page::Snippets => snippets_page(app, ui),
             Page::KnownHosts => known_hosts_page(app, ui),
-            Page::Logs => logs_page(app, ui),
+            Page::Scenarios => scenarios_page(app, ui),
+            Page::Connections => logs_page(app, ui),
             Page::Apps => crate::apps_page::apps_page(app, ui),
             Page::Monitor => crate::apps_page::monitor_page(app, ui),
             Page::Dates => crate::calendar::page(app, ui),
@@ -152,9 +153,9 @@ pub type Group = (&'static str, &'static str, &'static [(Page, &'static str)]);
 pub const MENU: [Group; 7] = {
     use egui_phosphor::regular as icon;
     [
-        (icon::HARD_DRIVES, "Servers", &[(Page::Hosts, "Servers"), (Page::Forwarding, "Tunnels"), (Page::Snippets, "Snippets"), (Page::Logs, "History")]),
+        (icon::HARD_DRIVES, "Servers", &[(Page::Hosts, "Servers"), (Page::Forwarding, "Tunnels"), (Page::Snippets, "Snippets"), (Page::Scenarios, "Scenarios"), (Page::Connections, "Connections")]),
         (icon::ROCKET_LAUNCH, "Apps", &[(Page::Apps, "Apps")]),
-        (icon::PULSE, "Monitoring", &[(Page::Monitor, "Overview"), (Page::Services, "Services"), (Page::LiveLogs, "Logs"), (Page::Inventory, "Server state"), (Page::Dates, "Dates")]),
+        (icon::PULSE, "Monitoring", &[(Page::Monitor, "Overview"), (Page::Services, "Services"), (Page::LiveLogs, "Live logs"), (Page::Inventory, "Server state"), (Page::Dates, "Dates")]),
         (icon::SHIELD_CHECK, "Security", &[(Page::Security, "Checkup"), (Page::Keychain, "Keys"), (Page::KnownHosts, "Known servers")]),
         (icon::ARCHIVE, "Backups", &[(Page::Backups, "Backups")]),
         (icon::ROBOT, "Agents", &[(Page::AgentChat, "Chat"), (Page::Agents, "Access"), (Page::Changes, "Changes")]),
@@ -196,6 +197,25 @@ pub fn head(app: &mut App, ui: &mut egui::Ui, sub: &str, right: impl FnOnce(&mut
         ui.add(egui::Label::new(RichText::new(sub).size(13.0).color(pal::MUTED())).wrap());
     }
     ui.add_space(if kit::short(ui.ctx()) { 6.0 } else { 10.0 });
+}
+
+pub fn one_server(app: &mut App) -> Option<Host> {
+    let hosts = &app.vault.hosts;
+    let host = hosts.iter().find(|h| h.id == app.pages.server).or(hosts.first()).cloned()?;
+    app.pages.server = host.id.clone();
+    Some(host)
+}
+
+pub fn server_bar(app: &mut App, ui: &mut egui::Ui, host: &Host) -> bool {
+    let mut pick = host.id.clone();
+    kit::server_pick(ui, "one-server", 220.0, &app.vault.hosts, &mut pick);
+    crate::ui::menu_button(ui, format!("Open on this server  {}", egui_phosphor::regular::CARET_DOWN), |ui| {
+        ui.set_min_width(240.0);
+        egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 190.0).max(200.0)).show(ui, |ui| host_actions(app, ui, host));
+    });
+    let changed = pick != host.id;
+    app.pages.server = pick;
+    changed
 }
 
 fn nav_item(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool) {
@@ -364,6 +384,6 @@ mod tests {
         let mut all: Vec<Page> = MENU.iter().flat_map(|g| g.2.iter().map(|p| p.0)).collect();
         let n = all.len();
         all.dedup();
-        assert_eq!((n, all.len()), (18, 18));
+        assert_eq!((n, all.len()), (19, 19));
     }
 }

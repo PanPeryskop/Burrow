@@ -71,7 +71,6 @@ pub(super) fn history_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>
     if let Some(c) = keep {
         let name: String = c.chars().take(40).collect();
         app.pages.snip_edit = Some((Snippet { name, command: c, ..Default::default() }, true));
-        app.pages.scenarios_tab = false;
         app.active = 0;
         app.page = Page::Snippets;
     }
