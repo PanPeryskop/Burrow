@@ -407,6 +407,8 @@ impl FilesTab {
                     path: full,
                     text: String::new(),
                     original: String::new(),
+                    changed: false,
+                    lines: 0,
                     loading: true,
                     saving: false,
                     close_after: false,
@@ -498,12 +500,11 @@ impl FilesTab {
                 let label = format!("Extracting {name}");
                 if self.panes[i].mode == Mode::Local {
                     self.spawn_local(label, Self::rf(i), move || {
-                        let operand = if name.starts_with('-') { format!("./{name}") } else { name.clone() };
-                        run_local(&dir, "tar", &["-xf".into(), operand]).map_err(|e| anyhow!("Extract failed: {e}"))?;
-                        Ok(format!("Extracted {name}"))
+                        let folder = extract_local(&dir, &name)?;
+                        Ok(format!("Extracted into {folder}"))
                     });
                 } else if let Some(c) = self.panes[i].conn() {
-                    let cmd = format!("cd {} && {}", ssh::shell_quote(&dir), extract_cmd(&name));
+                    let cmd = extract_into_cmd(&dir, &name);
                     self.spawn_op(label, Self::rf(i), move || async move {
                         remote_sh(&c, &cmd).await?;
                         Ok(format!("Extracted {name}"))

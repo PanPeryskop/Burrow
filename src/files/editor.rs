@@ -1,17 +1,18 @@
 use super::*;
 
-pub(super) const EDIT_LIMIT: u64 = 5_000_000;
+pub(super) const EDIT_LIMIT: u64 = 1_000_000;
 
 pub(super) fn local_stamp(path: &str) -> Option<u32> {
     let t = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
     Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as u32)
 }
 
-pub(super) fn save_local(path: &str, text: &str, known: Option<u32>, force: bool) -> std::result::Result<Option<u32>, SaveProblem> {
-    if !force && crate::remote_edit::conflict(known, local_stamp(path)) {
+pub(super) fn save_local(path: &str, text: &str, original: &str, known: Option<u32>, force: bool) -> std::result::Result<Option<u32>, SaveProblem> {
+    let changed = || std::fs::read(path).map_or_else(|_| crate::remote_edit::conflict(known, local_stamp(path)), |now| now != original.as_bytes());
+    if !force && changed() {
         return Err(SaveProblem::Changed);
     }
-    std::fs::write(path, text).map_err(|e| SaveProblem::Failed(e.to_string()))?;
+    replace_file(path, text.as_bytes()).map_err(|e| SaveProblem::Failed(e.to_string()))?;
     Ok(local_stamp(path))
 }
 
@@ -58,6 +59,7 @@ impl FilesTab {
         ed.error = None;
         ed.changed_elsewhere = false;
         let (id, text, path, known) = (ed.id, ed.text.clone(), ed.path.clone(), ed.stamp);
+        let original = ed.original.clone();
         let (remote, root) = (ed.remote.clone(), ed.root);
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
@@ -70,7 +72,7 @@ impl FilesTab {
                 Some(c) => save_remote(&c, &path, &text, known, force).await,
                 None => {
                     let data = text.clone();
-                    tokio::task::spawn_blocking(move || save_local(&path, &data, known, force)).await.unwrap_or_else(|e| Err(SaveProblem::Failed(e.to_string())))
+                    tokio::task::spawn_blocking(move || save_local(&path, &data, &original, known, force)).await.unwrap_or_else(|e| Err(SaveProblem::Failed(e.to_string())))
                 }
             };
             let _ = tx.send(Msg::EditorSaved(id, text, r));
@@ -154,8 +156,9 @@ impl FilesTab {
                     }
                     if ui.add_enabled(dirty && !ed.saving, egui::Button::new("Revert")).clicked() {
                         ed.text = ed.original.clone();
+                        ed.look();
                     }
-                    ui.label(RichText::new(format!("{} lines", ed.text.lines().count())).color(pal::MUTED()));
+                    ui.label(RichText::new(format!("{} lines", ed.lines)).color(pal::MUTED()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = format!("{}  Open in {}", egui_phosphor::regular::CODE, editor_label);
                         let r = ui.add_enabled(!dirty, egui::Button::new(label));
@@ -166,7 +169,9 @@ impl FilesTab {
                     });
                 });
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut ed.text).code_editor().desired_width(f32::INFINITY).desired_rows(20));
+                    if ui.add(egui::TextEdit::multiline(&mut ed.text).code_editor().desired_width(f32::INFINITY).desired_rows(20)).changed() {
+                        ed.look();
+                    }
                 });
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
                     save = dirty;

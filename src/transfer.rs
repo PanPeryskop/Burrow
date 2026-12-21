@@ -83,16 +83,26 @@ impl Write for HashSink<'_> {
     }
 }
 
+pub fn pour_cmd() -> &'static str {
+    "O=\"$P.old\"; \
+     if [ -e \"$R\" ] && [ ! -w \"$R\" ]; then echo \"$R: Permission denied\" >&2; exit 1; fi; \
+     if ! ( umask 077; cp -- \"$R\" \"$O\" ); then rm -f -- \"$O\"; exit 1; fi; \
+     if cat -- \"$P\" > \"$R\"; then rm -f -- \"$P\" \"$O\"; \
+     elif cmp -s -- \"$O\" \"$R\" 2>/dev/null || cat -- \"$O\" > \"$R\"; then rm -f -- \"$O\"; exit 1; \
+     else echo BROKEN; exit 1; fi"
+}
+
 fn swap_in_cmd(part: &str, target: &str) -> String {
     format!(
         "P={p}; T={t}; R=$(readlink -f -- \"$T\" 2>/dev/null); [ -n \"$R\" ] || R=$T; \
          if [ -e \"$R\" ]; then \
            cp --attributes-only --preserve=mode,ownership,xattr -- \"$R\" \"$P\" 2>/dev/null; \
            A=$(stat -c %u:%g:%a -- \"$R\" 2>/dev/null); B=$(stat -c %u:%g:%a -- \"$P\" 2>/dev/null); \
-           if [ -n \"$A\" ] && [ \"$A\" = \"$B\" ] && mv -f -- \"$P\" \"$R\" 2>/dev/null; then :; else cat -- \"$P\" > \"$R\" && rm -f -- \"$P\"; fi; \
+           if [ -n \"$A\" ] && [ \"$A\" = \"$B\" ] && mv -f -- \"$P\" \"$R\" 2>/dev/null; then :; else {pour}; fi; \
          else mv -- \"$P\" \"$R\"; fi && echo DONE",
         p = remote_shell_path(part),
-        t = remote_shell_path(target)
+        t = remote_shell_path(target),
+        pour = pour_cmd()
     )
 }
 
@@ -140,6 +150,7 @@ pub async fn upload_file(conn: &SftpConn, local: &Path, remote: &str, prog: &Pro
     let swapped = ssh::exec(&conn.handle, &swap_in_cmd(&part, remote), std::time::Duration::from_secs(600), None).await;
     match swapped {
         Ok(r) if r.stdout.contains("DONE") => {}
+        Ok(r) if r.stdout.contains("BROKEN") => bail!("Cannot write {remote}: {}. The old version is on the server in {part}.old and the new one in {part}", r.stderr.trim()),
         Ok(r) if r.stderr.contains("ermission denied") || r.stderr.contains("No space") || r.stderr.contains("ead-only") => {
             let _ = sftp.remove_file(part).await;
             return Err(cannot(r.stderr.trim().to_string()));
@@ -550,5 +561,46 @@ mod tests {
         assert_eq!(std::fs::read(out.join("css").join("a.css")).unwrap().len(), 300_000);
         assert_eq!(files.load(Ordering::Relaxed), 2);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn broken_disk(fails: usize) -> String {
+        format!("stat() {{ :; }}; N=0; cat() {{ N=$((N+1)); if [ $N -le {fails} ]; then echo 'No space left on device' >&2; return 1; fi; command cat \"$@\"; }}; ")
+    }
+
+    #[test]
+    fn a_full_disk_leaves_the_old_file_whole() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("site.conf", "old");
+        dir.write("site.conf.part", "new");
+        let r = run(&dir, &format!("{}{}", broken_disk(1), swap_in_cmd("site.conf.part", "site.conf")));
+        assert!(!r.out.contains("DONE"), "{}", r.out);
+        assert_eq!(dir.read("site.conf"), "old");
+    }
+
+    #[test]
+    fn a_copy_stays_when_the_old_file_cannot_be_put_back() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("site.conf", "old");
+        dir.write("site.conf.part", "new");
+        let r = run(&dir, &format!("{}{}", broken_disk(2), swap_in_cmd("site.conf.part", "site.conf")));
+        assert!(r.out.contains("BROKEN"), "{}", r.out);
+        assert_eq!(dir.read("site.conf.part.old"), "old");
+        assert_eq!(dir.read("site.conf.part"), "new");
+    }
+
+    #[test]
+    fn a_new_version_replaces_the_file_and_cleans_up() {
+        use crate::test_shell::{run, Folder};
+        for broken in ["", "stat() { :; }; "] {
+            let dir = Folder::new();
+            dir.write("site.conf", "old");
+            dir.write("site.conf.part", "new");
+            let r = run(&dir, &format!("{broken}{}", swap_in_cmd("site.conf.part", "site.conf")));
+            assert!(r.out.contains("DONE"), "{} {}", r.out, r.err);
+            assert_eq!(dir.read("site.conf"), "new");
+            assert!(!dir.has("site.conf.part") && !dir.has("site.conf.part.old"));
+        }
     }
 }

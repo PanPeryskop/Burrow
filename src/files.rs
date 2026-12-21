@@ -373,6 +373,8 @@ struct Editor {
     path: String,
     text: String,
     original: String,
+    changed: bool,
+    lines: usize,
     loading: bool,
     saving: bool,
     close_after: bool,
@@ -385,7 +387,12 @@ struct Editor {
 
 impl Editor {
     fn dirty(&self) -> bool {
-        self.text != self.original
+        self.changed
+    }
+
+    fn look(&mut self) {
+        self.changed = self.text != self.original;
+        self.lines = self.text.lines().count();
     }
 }
 
@@ -716,6 +723,7 @@ impl FilesTab {
                             Ok(t) => {
                                 ed.text = t.clone();
                                 ed.original = t;
+                                ed.look();
                                 ed.unread = false;
                             }
                             Err(e) => ed.error = Some(e.to_string()),
@@ -728,6 +736,7 @@ impl FilesTab {
                     match r {
                         Ok(stamp) => {
                             ed.original = text;
+                            ed.look();
                             ed.stamp = stamp;
                             ed.error = None;
                             ed.changed_elsewhere = false;
@@ -938,8 +947,8 @@ mod tests {
         assert!(rename_local(&at("a"), &at("b")).is_err());
         assert_eq!(std::fs::read_to_string(at("b")).unwrap(), "b");
         rename_local(&at("a"), &at("c")).unwrap();
-        assert!(matches!(save_local(&at("b"), "new", Some(1), false), Err(SaveProblem::Changed)));
-        assert!(save_local(&at("b"), "new", Some(1), true).is_ok());
+        assert!(matches!(save_local(&at("b"), "new", "other", local_stamp(&at("b")), false), Err(SaveProblem::Changed)));
+        assert!(save_local(&at("b"), "new", "other", local_stamp(&at("b")), true).is_ok());
         assert!(copy_into(std::slice::from_ref(&dir), &dir, &Progress::default()).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         let taken: HashSet<String> = ["a copy.txt".to_string()].into();
@@ -966,5 +975,45 @@ mod tests {
         std::fs::create_dir_all(dir.join("inner")).unwrap();
         move_to_trash(std::slice::from_ref(&dir)).unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn unpacking_never_replaces_files() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("config.php", "packed");
+        assert_eq!(run(&dir, "tar -czf site.tar.gz config.php").code, 0);
+        dir.write("config.php", "mine");
+        for folder in ["site", "site-2"] {
+            let r = run(&dir, &extract_into_cmd(".", "site.tar.gz"));
+            assert_eq!(r.code, 0, "{}", r.err);
+            assert_eq!(dir.read("config.php"), "mine");
+            assert_eq!(dir.read(&format!("{folder}/config.php")), "packed");
+            assert_eq!(r.out.trim(), folder);
+        }
+        assert_eq!(extract_local(&dir.0.to_string_lossy(), "site.tar.gz").unwrap(), "site-3");
+        assert_eq!(dir.read("config.php"), "mine");
+        assert_eq!(dir.read("site-3/config.php"), "packed");
+    }
+
+    #[test]
+    fn a_broken_archive_leaves_no_empty_folder() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("site.tar.gz", "not an archive");
+        assert_ne!(run(&dir, &extract_into_cmd(".", "site.tar.gz")).code, 0);
+        assert!(extract_local(&dir.0.to_string_lossy(), "site.tar.gz").is_err());
+        assert!(!dir.has("site"));
+    }
+
+    #[test]
+    fn a_failed_local_save_keeps_the_old_file() {
+        let dir = crate::test_shell::Folder::new();
+        dir.write("a.txt", "old");
+        let at = dir.0.join("a.txt").to_string_lossy().to_string();
+        assert!(save_local(&at, "new", "old", None, false).is_ok());
+        assert_eq!(dir.read("a.txt"), "new");
+        let left = std::fs::read_dir(&dir.0).unwrap().count();
+        assert_eq!(left, 2);
     }
 }

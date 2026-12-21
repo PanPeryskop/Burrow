@@ -278,6 +278,87 @@ pub fn extract_cmd(name: &str) -> String {
     }
 }
 
+fn archive_base(name: &str) -> &str {
+    let low = name.to_lowercase();
+    let ends = [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz", ".tar", ".zip", ".7z", ".rar"];
+    let cut = ends.iter().find(|e| low.ends_with(*e)).map_or(0, |e| e.len());
+    name.get(..name.len() - cut).filter(|b| !b.is_empty()).unwrap_or("unpacked")
+}
+
+pub(super) fn extract_local(dir: &str, name: &str) -> Result<String> {
+    let base = archive_base(name);
+    let folder = std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base}-{n}"))).find(|f| Path::new(dir).join(f).symlink_metadata().is_err()).unwrap_or_default();
+    let full = Path::new(dir).join(&folder);
+    std::fs::create_dir(&full)?;
+    if let Err(e) = run_local(&full.to_string_lossy(), "tar", &["-xf".into(), format!("../{name}")]) {
+        let _ = std::fs::remove_dir_all(&full);
+        bail!("Extract failed: {e}");
+    }
+    Ok(folder)
+}
+
+pub fn extract_into_cmd(dir: &str, name: &str) -> String {
+    let dir = ssh::shell_quote(dir);
+    if name.to_lowercase().ends_with(".gz") && !name.to_lowercase().ends_with(".tar.gz") {
+        return format!("cd -- {dir} && {}", extract_cmd(name));
+    }
+    format!(
+        "cd -- {dir} || exit 1; b={}; d=$b; n=2; while [ -e \"$d\" ] || [ -L \"$d\" ]; do d=$b-$n; n=$((n+1)); done; mkdir -- \"$d\" || exit 1; \
+         ( cd -- \"$d\" && {} ) >/dev/null; r=$?; if [ $r != 0 ]; then rm -rf -- \"$d\"; exit $r; fi; printf '%s\\n' \"$d\"",
+        ssh::operand(archive_base(name)),
+        extract_cmd(&format!("../{name}"))
+    )
+}
+
+pub(super) fn replace_file(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let Ok(real) = std::fs::canonicalize(path) else { return std::fs::write(path, data) };
+    let name = real.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let staged = real.with_file_name(format!(".{name}.burrow-{}", crate::model::new_id()));
+    let made = std::fs::copy(&real, &staged).and_then(|_| {
+        let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&staged)?;
+        f.write_all(data)?;
+        f.sync_all()
+    });
+    if let Err(e) = made {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    if same_owner(&real, &staged) && swap_file(&staged, &real).is_ok() {
+        return Ok(());
+    }
+    std::fs::write(&real, data).map_err(|e| std::io::Error::new(e.kind(), format!("{e}. The new text is in {}", staged.display())))?;
+    std::fs::remove_file(&staged)
+}
+
+#[cfg(unix)]
+fn same_owner(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if (a.uid(), a.gid()) == (b.uid(), b.gid()))
+}
+
+#[cfg(not(unix))]
+fn same_owner(_: &Path, _: &Path) -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn swap_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (from, to) = (wide(from), wide(to));
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::ReplaceFileW(to.as_ptr(), from.as_ptr(), std::ptr::null(), 0, std::ptr::null(), std::ptr::null()) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn swap_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
 pub fn compress_cmd(dir: &str, names: &[String], archive: &str, zip: bool) -> String {
     let items: Vec<String> = names.iter().map(|n| ssh::operand(n)).collect();
     let a = ssh::operand(archive);
