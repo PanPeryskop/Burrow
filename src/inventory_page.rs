@@ -87,9 +87,9 @@ fn versus_card(st: &mut InventoryState, ui: &mut egui::Ui, hosts: &[Host], host:
         let chosen = st.other.as_ref().and_then(|(id, _)| hosts.iter().find(|h| h.id == *id)).filter(|h| h.id != host.id).cloned();
         ui.horizontal(|ui| {
             kit::heading(ui, "Compare with another server");
-            egui::ComboBox::from_id_salt("inventory-other").selected_text(chosen.as_ref().map_or("Pick a server".into(), |h| h.display_name())).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("inventory-other").selected_text(chosen.as_ref().map_or("Pick a server".into(), kit::server_name)).show_ui(ui, |ui| {
                 for h in hosts.iter().filter(|h| h.id != host.id) {
-                    if ui.selectable_label(chosen.as_ref().is_some_and(|c| c.id == h.id), h.display_name()).clicked() {
+                    if ui.selectable_label(chosen.as_ref().is_some_and(|c| c.id == h.id), kit::server_name(h)).clicked() {
                         st.other = Some((h.id.clone(), inventory::load(&h.id).pop()));
                     }
                 }
@@ -212,11 +212,7 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
     let mut scan = false;
     let mut forget = false;
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("inventory-host").width(220.0).selected_text(format!("{}  {}", icon::HARD_DRIVES, host.display_name())).show_ui(ui, |ui| {
-            for h in &hosts {
-                ui.selectable_value(&mut pick, h.id.clone(), h.display_name());
-            }
-        }).response.on_hover_text("Server");
+        kit::server_pick(ui, "inventory-host", 220.0, &hosts, &mut pick);
         if ui.add_enabled(!busy, kit::primary_button(&format!("{}  Scan now", icon::MAGNIFYING_GLASS))).clicked() {
             scan = true;
         }

@@ -1,4 +1,11 @@
-use super::*;impl App {
+use super::*;fn more_lines(ui: &mut egui::Ui, all: usize, shown: usize) {
+    if all > shown {
+        let n = all - shown;
+        ui.label(RichText::new(format!("and {n} more line{}", if n == 1 { "" } else { "s" })).size(12.0).color(pal::WARN()));
+    }
+}
+
+impl App {
     pub(super) fn notes_ui(&mut self, ctx: &egui::Context) {
         let (open, loading, releases, error) = {
             let s = self.notes.state.lock();
@@ -103,6 +110,7 @@ use super::*;impl App {
             let preview = model::fill_snippet(&ask.snippet.command, &ask.values);
             ui.add_space(6.0);
             ui.label(RichText::new(preview.lines().take(6).collect::<Vec<_>>().join("\n")).monospace().size(12.0).color(pal::MUTED()));
+            more_lines(ui, preview.lines().count(), 6);
             ui.add_space(8.0);
             let enter = submitted || crate::a11y::enter(ui);
             ui.horizontal(|ui| {
@@ -135,6 +143,7 @@ use super::*;impl App {
     pub(super) fn paste_confirm_ui(&mut self, ctx: &egui::Context) {
         let Some((sess, text, mut dont_ask)) = self.paste_confirm.take() else { return };
         let lines: Vec<&str> = text.trim_end_matches('\r').split('\r').collect();
+        let production = self.shared.session(sess).is_some_and(|s| self.receivers(&s).iter().any(|t| self.is_production(t)));
         let mut answer = None;
         crate::changes_page::modal_fixed(ctx, "paste-confirm", |ui| {
             ui.label(RichText::new(format!("Paste {} lines?", lines.len())).strong().size(16.0).color(pal::TEXT()));
@@ -148,11 +157,16 @@ use super::*;impl App {
                     }
                 });
             });
+            more_lines(ui, lines.len(), 200);
             ui.add_space(6.0);
-            ui.checkbox(&mut dont_ask, "Don't ask again");
+            if production {
+                kit::prod_badge(ui);
+            } else {
+                crate::confirm::dont_ask_again(ui, &mut dont_ask);
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add(kit::primary_button("Paste")).clicked() {
+                if ui.add(kit::primary_button("Paste")).clicked() || !production && crate::a11y::enter(ui) {
                     answer = Some(true);
                 }
                 if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -344,6 +358,19 @@ use super::*;impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
         }
+        if self.approval_aside == Some(ask.id) {
+            let left = ask.until.saturating_duration_since(Instant::now()).as_secs();
+            ctx.request_repaint_after(Duration::from_secs(1));
+            egui::Window::new("approval-aside").title_bar(false).order(egui::Order::Foreground).resizable(false).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -14.0]).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}  An agent waits for you, {}:{:02} left", egui_phosphor::regular::ROBOT, left / 60, left % 60)).color(pal::WARN()));
+                    if ui.add(kit::primary_button("Answer")).clicked() {
+                        self.approval_aside = None;
+                    }
+                });
+            });
+            return;
+        }
         let settled = self.approval_seen.as_ref().is_some_and(|s| s.1.elapsed() > Duration::from_millis(700));
         let left = ask.until.saturating_duration_since(Instant::now()).as_secs();
         ctx.request_repaint_after(Duration::from_millis(if settled { 1000 } else { 100 }));
@@ -401,7 +428,7 @@ use super::*;impl App {
                     if ui.add_enabled(settled, egui::Button::new(RichText::new("Allow").strong().color(pal::on(allow_fill))).fill(allow_fill).min_size(Vec2::new(110.0, 32.0))).clicked() {
                         answer = Some(crate::shared::Answer::Once);
                     }
-                    if ui.add(egui::Button::new("Deny").min_size(Vec2::new(90.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if ui.add(egui::Button::new("Deny (Esc)").min_size(Vec2::new(90.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         answer = Some(crate::shared::Answer::No);
                     }
                     if ask.repeat {
@@ -418,7 +445,7 @@ use super::*;impl App {
         if settings {
             self.active = 0;
             self.page = Page::Agents;
-            answer = Some(crate::shared::Answer::No);
+            self.approval_aside = Some(ask.id);
         }
         if let Some(reply) = answer {
             let mut list = self.shared.approvals.lock();

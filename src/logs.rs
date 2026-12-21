@@ -231,15 +231,16 @@ fn service_kind(k: LogKind) -> Option<Kind> {
 
 fn add_form(app: &mut App, ui: &mut egui::Ui) {
     let hosts = app.vault.hosts.clone();
-    if !hosts.iter().any(|h| h.id == app.pages.live_logs.new.host_id) {
-        app.pages.live_logs.new.host_id = hosts[0].id.clone();
+    if app.pages.live_logs.new.host_id.is_empty() {
+        app.pages.live_logs.new.host_id = kit::only_server(&hosts);
     }
     let n = app.pages.live_logs.new.clone();
-    let host = hosts.iter().find(|h| h.id == n.host_id).cloned().unwrap_or_else(|| hosts[0].clone());
+    let host = hosts.iter().find(|h| h.id == n.host_id).cloned();
     let kind = service_kind(n.kind);
-    let (names, loading): (Vec<String>, bool) = match kind {
-        None => (FILES.map(String::from).to_vec(), false),
-        Some(k) => {
+    let (names, loading): (Vec<String>, bool) = match (kind, &host) {
+        (None, _) => (FILES.map(String::from).to_vec(), false),
+        (_, None) => (vec![], false),
+        (Some(k), Some(host)) => {
             let hub = app.pages.services.hub.clone();
             let found = hub.hosts.lock().get(&host.id).map(|s| (s.listing.clone(), s.loading, s.error.is_some()));
             let listed = found.as_ref().and_then(|(l, ..)| l.as_ref()).and_then(|l| l.get(k).clone());
@@ -255,11 +256,7 @@ fn add_form(app: &mut App, ui: &mut egui::Ui) {
         ui.set_width(ui.available_width());
         let new = &mut app.pages.live_logs.new;
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("log-host").selected_text(host.display_name()).show_ui(ui, |ui| {
-                for h in &hosts {
-                    ui.selectable_value(&mut new.host_id, h.id.clone(), h.display_name());
-                }
-            }).response.on_hover_text("Server");
+            kit::server_pick(ui, "log-host", 180.0, &hosts, &mut new.host_id);
             for (k, name) in [(LogKind::File, "File"), (LogKind::Systemd, "systemd"), (LogKind::Docker, "Docker"), (LogKind::Pm2, "pm2")] {
                 if ui.selectable_value(&mut new.kind, k, name).changed() {
                     new.name.clear();
@@ -281,7 +278,7 @@ fn add_form(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             });
-            add = ui.add_enabled(!new.name.trim().is_empty(), kit::primary_button("Add")).clicked();
+            add = ui.add_enabled(host.is_some() && !new.name.trim().is_empty(), kit::primary_button("Add")).clicked();
             close = ui.button("Close").clicked();
         });
     });

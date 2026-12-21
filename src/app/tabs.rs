@@ -15,14 +15,15 @@ use super::*;impl App {
             },
             Some(Tab::Term(p)) => {
                 let live: Vec<Arc<crate::ssh::TermSession>> = p.ids().iter().filter_map(|id| self.shared.session(*id)).filter(|s| s.state() == SessState::Connected && s.tmux.is_none()).collect();
+                let production = live.iter().any(|s| self.is_production(s));
                 let text = match live.as_slice() {
                     [] => return self.close_tab(i),
-                    _ if !self.vault.settings.confirm_close => return self.close_tab(i),
+                    _ if !self.must_ask(production) => return self.close_tab(i),
                     [s] if s.local.is_some() => "The agent in this tab stops.".to_string(),
                     [s] => format!("The terminal on {} ends, with anything still running in it.", s.host.display_name()),
                     many => format!("{} terminals end, with anything still running in them: {}.", many.len(), many.iter().map(|s| s.host.display_name()).collect::<Vec<_>>().join(", ")),
                 };
-                (TabKey::Term(live[0].id), text, true)
+                (TabKey::Term(live[0].id), text, !production)
             }
             _ => return,
         };
@@ -79,12 +80,17 @@ use super::*;impl App {
                     use crate::update::State;
                     match self.updater.get() {
                         State::Available { version, .. } => {
-                            if ui.add(kit::primary_button(&format!("\u{E030}  Update to {version}"))).on_hover_text("Download and install the new version; Burrow restarts by itself").clicked() {
+                            if ui.add(kit::primary_button(&format!("\u{E030}  Update to {version}"))).on_hover_text("Downloads the new version. Burrow asks before it restarts.").clicked() {
                                 self.updater.install(ui.ctx());
                             }
                         }
                         State::Downloading { percent, .. } => {
                             ui.label(RichText::new(format!("Updating {percent}%")).size(12.5).color(pal::ACCENT()));
+                        }
+                        State::Ready { version, .. } => {
+                            if ui.add(kit::primary_button("Restart to update")).on_hover_text(format!("Burrow {version} is downloaded and checked. Burrow closes, installs it and starts again.")).clicked() {
+                                self.restart_to_update(ui.ctx());
+                            }
                         }
                         State::Installing => {
                             self.quitting = true;

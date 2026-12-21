@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct AppsState {
     edit: Option<AppEdit>,
-    jobs: HashMap<String, Arc<Job>>,
+    pub(crate) jobs: HashMap<String, Arc<Job>>,
     removing: HashMap<String, (String, Arc<Job>)>,
     open_log: Option<String>,
     pub confirm_remove: Option<(String, bool)>,
@@ -83,12 +83,12 @@ pub fn apps_page(app: &mut App, ui: &mut egui::Ui) {
     }
     crate::pages::head(app, ui, "Deploy a project folder from this computer to a server. Burrow keeps it running, keeps old releases and rolls back a deploy that doesn't start.", |app, ui| {
         if app.pages.apps.edit.is_none() && ui.add(kit::primary_button("+ New app")).clicked() {
-            app.pages.apps.edit = Some(AppEdit { app: AppDef { host_id: app.vault.hosts.first().map(|h| h.id.clone()).unwrap_or_default(), ..Default::default() }, is_new: true, env_text: String::new() });
+            app.pages.apps.edit = Some(AppEdit { app: AppDef { host_id: kit::only_server(&app.vault.hosts), ..Default::default() }, is_new: true, env_text: String::new() });
             app.pages.apps.plan = None;
         }
     });
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        if app.pages.apps.edit.is_some() {
+        if app.pages.apps.edit.as_ref().is_some_and(|e| e.is_new) {
             editor(app, ui, &rt);
             ui.add_space(12.0);
         }
@@ -103,6 +103,11 @@ pub fn apps_page(app: &mut App, ui: &mut egui::Ui) {
         }
         let apps = app.vault.apps.clone();
         for a in &apps {
+            if app.pages.apps.edit.as_ref().is_some_and(|e| !e.is_new && e.app.id == a.id) {
+                editor(app, ui, &rt);
+                ui.add_space(12.0);
+                continue;
+            }
             app_card(app, ui, a, &rt);
             ui.add_space(10.0);
         }
@@ -112,7 +117,7 @@ pub fn apps_page(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
-    let hosts: Vec<(String, String)> = app.vault.hosts.iter().map(|h| (h.id.clone(), h.display_name())).collect();
+    let hosts = app.vault.hosts.clone();
     let mut save = false;
     let mut deploy_after = false;
     let mut cancel = false;
@@ -137,12 +142,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
             ui.add(kit::field(&mut ed.app.name).hint_text("my-api").desired_width(field_w));
             ui.end_row();
             ui.label("Server");
-            let cur = hosts.iter().find(|(id, _)| *id == ed.app.host_id).map(|(_, n)| n.clone()).unwrap_or_else(|| "Pick a server".into());
-            egui::ComboBox::from_id_salt("app-host").width(field_w).selected_text(cur).show_ui(ui, |ui| {
-                for (id, n) in &hosts {
-                    ui.selectable_value(&mut ed.app.host_id, id.clone(), n);
-                }
-            });
+            kit::server_pick(ui, "app-host", field_w, &hosts, &mut ed.app.host_id);
             ui.end_row();
             ui.label("Project folder");
             ui.horizontal(|ui| {
@@ -204,6 +204,9 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
                 })
                 .response
                 .on_hover_text("Made after the build and before the new version starts. If it fails, nothing is deployed. Add backups on the Backups page.");
+                ui.end_row();
+                ui.label("Reachable without a domain");
+                ui.checkbox(&mut ed.app.listen_everywhere, "").on_hover_text("Python apps then answer on http://server:port for everyone the firewall lets in. Off: only through a domain or a tunnel.");
                 ui.end_row();
                 ui.label("Releases to keep");
                 ui.add(egui::DragValue::new(&mut ed.app.keep_releases).range(2..=50));
@@ -275,7 +278,34 @@ fn host_of(app: &App, a: &AppDef) -> Option<Host> {
     app.vault.host_by_id(&a.host_id).cloned()
 }
 
+fn ask_production(app: &mut App, a: &AppDef, what: &'static str) -> bool {
+    let Some(h) = host_of(app, a).filter(|h| h.production) else { return false };
+    let (title, text, yes) = match what {
+        "Deploy" => (format!("Deploy {} to production?", a.name), "The new version goes live as soon as it starts. If it doesn't start, Burrow brings the old one back.", "Deploy to production"),
+        "Roll back" => (format!("Roll back {} on production?", a.name), "The previous release goes live. The database and files outside the app stay as they are now.", "Roll back"),
+        "Restart" => (format!("Restart {} on production?", a.name), "People using it may see errors for a moment.", "Restart"),
+        _ => (format!("Set up the domain of {} on production?", a.name), "Burrow changes the web server settings and opens ports in the firewall.", "Set up"),
+    };
+    app.confirm = Some(crate::confirm::Ask::new(title, text, yes, crate::confirm::Act::AppAction(Box::new(a.clone()), what)).items(crate::confirm::with_prod(&[h])));
+    true
+}
+
+pub fn act_now(app: &mut App, a: &AppDef, what: &'static str) {
+    let rt = app.shared.rt.clone();
+    if what == "Deploy" {
+        deploy_now(app, a, &rt);
+    } else {
+        run_action(app, a, &rt, what);
+    }
+}
+
 pub fn start_deploy(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle) {
+    if !ask_production(app, a, "Deploy") {
+        deploy_now(app, a, rt);
+    }
+}
+
+fn deploy_now(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle) {
     let Some(host) = host_of(app, a) else {
         app.toast("This app's server was deleted. Edit the app and pick one.", false);
         return;
@@ -325,7 +355,7 @@ fn run_action(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle, what: &'st
     let job = match what {
         "Status" => deploy::spawn(rt, &title, |job| async move {
             let v = deploy::status(&host, &vault, &a2).await?;
-            job.log(serde_json::to_string_pretty(&v).unwrap_or_default());
+            deploy::tell(&v).into_iter().for_each(|l| job.log(l));
             Ok(v)
         }),
         "Logs" => deploy::spawn(rt, &title, |job| async move {
@@ -342,7 +372,7 @@ fn run_action(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle, what: &'st
         }),
         "Restart" => deploy::spawn(rt, &title, |job| async move {
             let v = deploy::restart(&host, &vault, &a2).await?;
-            job.log(serde_json::to_string_pretty(&v).unwrap_or_default());
+            deploy::tell(&v).into_iter().for_each(|l| job.log(l));
             Ok(v)
         }),
         "Roll back" => deploy::spawn(rt, &title, |job| deploy::rollback(job, host, vault, a2, None)),
@@ -357,6 +387,7 @@ fn run_action(app: &mut App, a: &AppDef, rt: &tokio::runtime::Handle, what: &'st
 }
 
 fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::Handle) {
+    let production = host_of(app, a).is_some_and(|h| h.production);
     let host = host_of(app, a).map(|h| h.display_name()).unwrap_or_else(|| "server deleted".into());
     let kind = if a.kind == AppKind::Auto { a.detected_kind } else { a.kind };
     let job = app.pages.apps.jobs.get(&a.id).cloned();
@@ -368,7 +399,12 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
         ui.horizontal(|ui| {
             kit::avatar(ui, kind_icon(kind), pal::ACCENT(), 38.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(&a.name).strong().size(15.0).color(pal::TEXT()));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&a.name).strong().size(15.0).color(pal::TEXT()));
+                    if production {
+                        kit::prod_badge(ui);
+                    }
+                });
                 let mut sub = format!("{host}  ·  {}  ·  port {}", if kind == AppKind::Auto { "type detected on deploy" } else { kind.label() }, if a.port == 0 { "picked on deploy".to_string() } else { a.port.to_string() });
                 if !a.domain.is_empty() {
                     sub.push_str(&format!("  ·  {}", a.domain));
@@ -490,6 +526,7 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
             }
         }
         Some("Remove") => app.pages.apps.confirm_remove = Some((a.id.clone(), !a.branch.is_empty())),
+        Some(what) if matches!(what, "Roll back" | "Restart" | "Expose") && ask_production(app, a, what) => {}
         Some(what) => run_action(app, a, rt, what),
         None => {}
     }

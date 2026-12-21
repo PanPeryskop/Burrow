@@ -1,4 +1,8 @@
-use super::*;impl App {
+use super::*;
+
+const MOST_SERVERS: usize = 60;
+
+impl App {
     pub(super) fn palette_ui(&mut self, ctx: &egui::Context) {
         let Some((mut q, mut sel)) = self.palette.take() else { return };
         enum Item {
@@ -21,7 +25,7 @@ use super::*;impl App {
                 items.push((format!("\u{E2DE} Connect to {}", h.target()), "quick connect".into(), Item::Quick(h)));
             }
         }
-        for h in self.vault.hosts.iter().filter(|h| h.matches(&q)) {
+        for h in self.vault.hosts.iter().filter(|h| h.matches(&q)).take(MOST_SERVERS) {
             items.push((format!("\u{E3D0} {}", h.display_name()), h.target(), Item::Connect(h.clone())));
             items.push((format!("\u{E24A} Files on {}", h.display_name()), "SFTP".into(), Item::Sftp(h.clone())));
         }
@@ -38,6 +42,9 @@ use super::*;impl App {
         if ql.len() >= 2 {
             use egui_phosphor::regular as ic;
             for h in &self.vault.hosts {
+                if items.len() > 6 * MOST_SERVERS {
+                    break;
+                }
                 let host_hit = h.matches(&q);
                 let tools = [
                     (ic::HARD_DRIVES, "Disk usage on", "what fills the disk", 1u8, "disk usage space clean"),
@@ -156,6 +163,9 @@ use super::*;impl App {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for (k, (title, sub, _)) in items.iter().enumerate() {
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                        if k != sel && !ui.is_rect_visible(rect) {
+                            continue;
+                        }
                         let resp = resp.choice(egui::accesskit::Role::ListBoxOption, &format!("{title}, {sub}"), k == sel);
                         if k == sel || resp.hovered() {
                             ui.painter().rect_filled(rect, 6.0, pal::SELECTED());
@@ -216,6 +226,7 @@ use super::*;impl App {
                         self.page = page;
                         if name.starts_with("Move to") {
                             self.pages.settings_tab = 4;
+                            self.pages.share_by = Some(3);
                         }
                         if name == "New server" {
                             self.new_host();

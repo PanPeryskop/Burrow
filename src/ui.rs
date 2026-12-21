@@ -392,8 +392,31 @@ pub fn host_pick(ui: &mut egui::Ui, h: &Host, width: f32) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+pub const CARD_HEIGHT: f32 = 54.0;
+const NEAR: f32 = 200.0;
+
+pub fn far(ui: &mut egui::Ui, height: f32) -> bool {
+    let (top, clip) = (ui.next_widget_position().y, ui.clip_rect());
+    let far = top + height < clip.top() - NEAR || top - height > clip.bottom() + NEAR;
+    if far {
+        ui.allocate_space(Vec2::new(ui.available_width(), height));
+    }
+    far
+}
+
+pub fn only_near(ui: &mut egui::Ui, id: egui::Id, draw: impl FnOnce(&mut egui::Ui)) {
+    let known: Option<f32> = ui.data(|d| d.get_temp(id));
+    if known.is_some_and(|h| far(ui, h)) {
+        return;
+    }
+    let height = ui.scope(draw).response.rect.height();
+    if known != Some(height) {
+        ui.data_mut(|d| d.insert_temp(id, height));
+    }
+}
+
 pub fn host_card(ui: &mut egui::Ui, h: &Host, width: f32, picked: bool) -> HostCard {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, CARD_HEIGHT), Sense::click());
     let resp = resp.button(&spoken(h));
     let over = ui.rect_contains_pointer(rect);
     let button = |n: f32| Rect::from_center_size(Pos2::new(rect.right() - 20.0 - n * 28.0, rect.center().y), Vec2::splat(26.0));
@@ -544,6 +567,61 @@ pub fn prod_badge(ui: &mut egui::Ui) -> egui::Response {
     ui.painter().rect_filled(rect, 4.0, pal::DANGER());
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "PROD", egui::FontId::proportional(10.0), pal::on(pal::DANGER()));
     resp.on_hover_text("Production server")
+}
+
+pub fn server_name(h: &crate::model::Host) -> egui::WidgetText {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::proportional(14.0);
+    job.append(&h.display_name(), 0.0, egui::TextFormat::simple(font, pal::TEXT()));
+    if h.production {
+        job.append("  PROD", 0.0, egui::TextFormat::simple(egui::FontId::proportional(10.0), pal::DANGER()));
+    }
+    job.into()
+}
+
+pub fn server_pick(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, width: f32, hosts: &[crate::model::Host], value: &mut String) -> egui::Response {
+    let current = hosts.iter().find(|h| h.id == *value).map_or_else(|| "Pick a server".into(), server_name);
+    let before = value.clone();
+    let mut r = egui::ComboBox::from_id_salt(id)
+        .width(width)
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            for h in hosts {
+                ui.selectable_value(value, h.id.clone(), server_name(h));
+            }
+        })
+        .response
+        .on_hover_text("Server");
+    if *value != before {
+        r.mark_changed();
+    }
+    r
+}
+
+pub fn only_server(hosts: &[crate::model::Host]) -> String {
+    match hosts {
+        [h] => h.id.clone(),
+        _ => String::new(),
+    }
+}
+
+pub fn tile(ui: &mut egui::Ui, size: Vec2, icon: &str, title: &str, text: &str, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.choice(egui::accesskit::Role::RadioButton, title, on).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if on { pal::SELECTED() } else if resp.hovered() { pal::CARD_HOVER() } else { pal::CARD() };
+    ui.painter().rect_filled(rect, 10.0, fill);
+    let edge = if on { (1.5, pal::ACCENT()) } else { (1.0, pal::LINE()) };
+    ui.painter().rect_stroke(rect, 10.0, edge, egui::StrokeKind::Inside);
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    p.text(rect.left_top() + Vec2::new(12.0, 20.0), egui::Align2::LEFT_CENTER, icon, egui::FontId::proportional(16.0), pal::ACCENT());
+    p.text(rect.left_top() + Vec2::new(36.0, 20.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(13.5), pal::TEXT());
+    let g = p.layout(text.to_string(), egui::FontId::proportional(11.5), pal::MUTED(), size.x - 24.0);
+    p.galley(rect.left_top() + Vec2::new(12.0, 36.0), g, pal::MUTED());
+    resp
+}
+
+pub fn menu_title(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(10.5).strong().color(pal::MUTED()));
 }
 
 pub fn heading(ui: &mut egui::Ui, text: &str) {

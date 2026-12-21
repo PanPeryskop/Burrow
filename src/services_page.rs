@@ -189,7 +189,7 @@ fn request(app: &App, host: &Host, kinds: Vec<Kind>) {
 }
 
 fn ask_action(app: &mut App, host: &Host, kind: Kind, name: &str, what: &'static str) {
-    if host.production && what != "start" {
+    if what == "stop" || host.production && what != "start" {
         app.pages.services.confirm = Some((host.clone(), kind, name.to_string(), what));
     } else {
         app.pages.services.hub.act(&app.shared.rt, &app.shared.ctx, host.clone(), app.vault.clone(), (kind, name.to_string(), what));
@@ -249,11 +249,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     let mut pick = host.id.clone();
     let mut refresh = false;
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("services-host").width(220.0).selected_text(format!("{}  {}", icon::HARD_DRIVES, host.display_name())).show_ui(ui, |ui| {
-            for h in &hosts {
-                ui.selectable_value(&mut pick, h.id.clone(), h.display_name());
-            }
-        }).response.on_hover_text("Server");
+        kit::server_pick(ui, "services-host", 220.0, &hosts, &mut pick);
         if ui.add_enabled(!loading, egui::Button::new(format!("{}  Refresh", icon::ARROW_CLOCKWISE))).clicked() {
             refresh = true;
         }
@@ -825,7 +821,11 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
     crate::changes_page::modal(ctx, "service-confirm", |ui| {
         ui.label(RichText::new(format!("{} {name} on {}?", if what == "stop" { "Stop" } else { "Restart" }, host.display_name())).strong().size(16.0).color(pal::TEXT()));
         ui.add_space(4.0);
-        ui.label(RichText::new(format!("{} is a production server. {} {} will interrupt it for its users.", host.display_name(), kind.label(), name)).color(pal::MUTED()));
+        let text = match (host.production, what) {
+            (true, _) => format!("{} is a production server. {} {name} will be interrupted for its users.", host.display_name(), kind.label()),
+            _ => format!("{} {name} stays off until you start it again.", kind.label()),
+        };
+        ui.label(RichText::new(text).color(pal::MUTED()));
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let label = if what == "stop" { "Stop it" } else { "Restart it" };
@@ -842,5 +842,28 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         if go {
             app.pages.services.hub.act(&app.shared.rt, &app.shared.ctx, host, app.vault.clone(), (kind, name, what));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_tests::{vault, Screen, SIZES};
+
+    #[test]
+    fn stopping_a_service_always_asks() {
+        let mut s = Screen::new(SIZES[1], &vault(), App::new);
+        s.app.page = Page::Services;
+        let (prod, other) = (s.app.vault.hosts[0].clone(), s.app.vault.hosts[1].clone());
+        ask_action(&mut s.app, &other, Kind::Pm2, "api", "stop");
+        assert!(s.app.pages.services.confirm.is_some());
+        s.settle();
+        s.need("Stop api on server-1?");
+        assert!(s.find("production").is_none());
+        s.key(egui::Key::Escape);
+        ask_action(&mut s.app, &prod, Kind::Pm2, "api", "restart");
+        assert!(s.app.pages.services.confirm.take().is_some());
+        ask_action(&mut s.app, &other, Kind::Pm2, "api", "restart");
+        assert!(s.app.pages.services.confirm.is_none());
     }
 }
