@@ -164,12 +164,14 @@ impl client::Handler for ClientHandler {
 }
 
 static QUIET_EVERYWHERE: AtomicBool = AtomicBool::new(false);
+static AGENT_PROCESS: AtomicBool = AtomicBool::new(false);
 
 tokio::task_local! {
     static QUIET: bool;
     static KEY_ONLY: bool;
     static REVERSE: Option<Arc<Reverse>>;
     static AGENT: bool;
+    static FOR_AGENT: bool;
 }
 
 pub fn quiet_everywhere() {
@@ -178,6 +180,15 @@ pub fn quiet_everywhere() {
 
 pub async fn quietly<F: std::future::Future>(f: F) -> F::Output {
     QUIET.scope(true, f).await
+}
+
+pub async fn for_agent<F: std::future::Future>(f: F) -> F::Output {
+    FOR_AGENT.scope(true, f).await
+}
+
+pub fn agent_process() {
+    AGENT_PROCESS.store(true, Ordering::Relaxed);
+    quiet_everywhere();
 }
 
 pub async fn key_only<F: std::future::Future>(f: F) -> F::Output {
@@ -420,6 +431,15 @@ async fn try_questions(handle: &mut SshHandle, user: &str, server: &str, passwor
 
 async fn check_identity(address: &str, port: u16, seen: &SeenKey, has_password: bool) -> Result<()> {
     let server = if port == 22 { address.to_string() } else { format!("{address}:{port}") };
+    if AGENT_PROCESS.load(Ordering::Relaxed) || FOR_AGENT.try_with(|a| *a).unwrap_or(false) {
+        let q = serde_json::json!({"server": server, "key_type": seen.key_type, "fingerprint": seen.fingerprint});
+        let reply = tokio::task::spawn_blocking(move || crate::shared::bridge_call("confirm_identity", q)).await?;
+        let reply = reply.map_err(|_| anyhow!("{server} is new to Burrow and only the user can confirm its identity ({}). Ask them to open the Burrow window and try again.", seen.fingerprint))?;
+        if reply["trusted"].as_bool() != Some(true) {
+            bail!("The user did not confirm the identity of {server}, so nothing was sent to it");
+        }
+        return Ok(());
+    }
     if QUIET_EVERYWHERE.load(Ordering::Relaxed) {
         if has_password {
             bail!("{server} is new and would get a saved password. The user has to connect to it once from Burrow to confirm its identity ({}).", seen.fingerprint);
@@ -448,6 +468,18 @@ type ConnFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<
 /// Connect, going through the host's jump host first when it has one (ProxyJump).
 fn connect_via<'a>(host: &'a Host, vault: &'a Vault, depth: u8) -> ConnFuture<'a> {
     Box::pin(connect_inner(host, vault, depth))
+}
+
+async fn remember_server(k: KnownHost) {
+    let _ = tokio::task::spawn_blocking(move || {
+        Vault::change(|v| {
+            if !v.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
+                v.known_hosts.push(k);
+            }
+            Ok(())
+        })
+    })
+    .await;
 }
 
 async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
@@ -482,6 +514,9 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
             .scope(None, AGENT.scope(false, connect_via(&j, vault, depth + 1)))
             .await
             .map_err(|e| anyhow!("Jump host {}: {e}", j.display_name()))?;
+        if let Some(k) = c.new_known {
+            remember_server(k).await;
+        }
         Some(c.handle)
     };
     let seen = Arc::new(Mutex::new(None));
@@ -694,6 +729,11 @@ pub async fn exec(handle: &SshHandle, cmd: &str, timeout: Duration, stdin: Optio
     };
     let timed_out = tokio::time::timeout(timeout, async { tokio::join!(send, read) }).await.is_err();
     if timed_out {
+        let _ = ch.signal(russh::Sig::TERM).await;
+        let gone = async { while ch.wait().await.is_some_and(|m| !matches!(m, ChannelMsg::Close)) {} };
+        if tokio::time::timeout(Duration::from_secs(2), gone).await.is_err() {
+            let _ = ch.signal(russh::Sig::KILL).await;
+        }
         let _ = ch.close().await;
     }
     let mut stdout = String::from_utf8_lossy(&out).to_string();
@@ -845,6 +885,8 @@ impl TermSession {
     }
 }
 
+const LAST_OUTPUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn marked_shell(handle: &SshHandle, wanted: bool) -> Option<String> {
     if !wanted {
         return None;
@@ -890,16 +932,23 @@ pub fn spawn_session(
         print(&format!("\x1b[90mConnecting to {} …\x1b[0m\n", host.target()));
         repaint();
         let share_agent = host.forward_agent && !by_agent;
-        let conn = tokio::select! {
-            biased;
-            cmd = rx.recv() => match cmd {
-                Some(TermCmd::Close) | None => {
-                    *s.state.lock() = SessState::Closed("Session closed".to_string());
-                    repaint();
-                    return;
-                }
-                _ => match AGENT.scope(share_agent, connect(&host, &vault)).await {
-                    Ok(c) => c,
+        let connecting = AGENT.scope(share_agent, connect(&host, &vault));
+        tokio::pin!(connecting);
+        let mut early: Vec<u8> = vec![];
+        let conn = loop {
+            tokio::select! {
+                biased;
+                cmd = rx.recv() => match cmd {
+                    Some(TermCmd::Data(b)) => early.extend(b),
+                    Some(TermCmd::Resize(..)) => {}
+                    Some(TermCmd::Close) | None => {
+                        *s.state.lock() = SessState::Closed("Session closed".to_string());
+                        repaint();
+                        return;
+                    }
+                },
+                res = &mut connecting => match res {
+                    Ok(c) => break c,
                     Err(e) => {
                         print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter or click Reconnect to try again.\x1b[0m\n"));
                         *s.state.lock() = SessState::Closed(e.to_string());
@@ -907,22 +956,8 @@ pub fn spawn_session(
                         return;
                     }
                 }
-            },
-            res = AGENT.scope(share_agent, connect(&host, &vault)) => match res {
-                Ok(c) => c,
-                Err(e) => {
-                    print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter or click Reconnect to try again.\x1b[0m\n"));
-                    *s.state.lock() = SessState::Closed(e.to_string());
-                    repaint();
-                    return;
-                }
             }
         };
-        if matches!(rx.try_recv(), Ok(TermCmd::Close) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)) {
-            *s.state.lock() = SessState::Closed("Session closed".to_string());
-            repaint();
-            return;
-        }
         if let Some(k) = &conn.new_known {
             print(&format!(
                 "\x1b[90mNew server, identity saved: {} {}\x1b[0m\n",
@@ -962,10 +997,17 @@ pub fn spawn_session(
                     ch.data(cmd.as_bytes()).await?;
                 }
             }
+            if !early.is_empty() {
+                ch.data(&early[..]).await?;
+            }
             repaint();
+            let mut ending: Option<(String, tokio::time::Instant)> = None;
             loop {
+                let limit = ending.as_ref().map_or_else(tokio::time::Instant::now, |e| e.1);
                 tokio::select! {
+                    _ = tokio::time::sleep_until(limit), if ending.is_some() => return Ok(ending.map(|e| e.0).unwrap_or_default()),
                     cmd = rx.recv() => match cmd {
+                        Some(TermCmd::Data(_)) if ending.is_some() => {}
                         Some(TermCmd::Data(b)) => { ch.data(&b[..]).await?; }
                         Some(TermCmd::Resize(c, r)) => { let _ = ch.window_change(c as u32, r as u32, 0, 0).await; }
                         Some(TermCmd::Close) | None => { let _ = ch.close().await; return Ok("Session closed".to_string()); }
@@ -982,9 +1024,12 @@ pub fn spawn_session(
                             repaint();
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
-                            return Ok(format!("Shell exited with code {exit_status}"));
+                            ending = Some((format!("Shell exited with code {exit_status}"), tokio::time::Instant::now() + LAST_OUTPUT));
                         }
-                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => return Ok("Connection closed".to_string()),
+                        Some(ChannelMsg::Eof) if ending.is_none() => {
+                            ending = Some(("Connection closed".to_string(), tokio::time::Instant::now() + LAST_OUTPUT));
+                        }
+                        Some(ChannelMsg::Close) | None => return Ok(ending.map_or_else(|| "Connection closed".to_string(), |e| e.0)),
                         _ => {}
                     }
                 }
@@ -1243,9 +1288,10 @@ pub async fn write_remote(conn: &SftpConn, path: &str, data: &[u8]) -> Result<()
             return Err(e);
         }
     }
-    let cmd = format!("cat -- {t} > {p} && rm -f -- {t}", t = shell_quote(&staged), p = shell_quote(&real));
+    let cmd = format!("P={}; R={}; {}", shell_quote(&staged), shell_quote(&real), crate::transfer::pour_cmd());
     match exec(&conn.handle, &cmd, Duration::from_secs(120), None).await {
         Ok(r) if r.exit_code == Some(0) => Ok(()),
+        Ok(r) if r.stdout.contains("BROKEN") => bail!("Cannot write {path}: {}. The old version is on the server in {staged}.old and the new one in {staged}", r.stderr.trim()),
         Ok(r) if r.stderr.contains("ermission denied") || r.stderr.contains("No space") || r.stderr.contains("ead-only") => {
             let _ = conn.sftp.remove_file(staged).await;
             bail!("Cannot write {path}: {}", r.stderr.trim())
@@ -1380,7 +1426,15 @@ async fn run_forward(
                     }
                 }
                 acc = accept(&listener) => {
-                    let (sock, peer) = acc?;
+                    let (sock, peer) = match acc {
+                        Ok(a) => a,
+                        Err(e) => {
+                            *status.lock() = format!("Active · {} · one connection was not accepted: {e}", fwd.describe());
+                            repaint();
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            continue;
+                        }
+                    };
                     let (handle, fwd, connections) = (handle.clone(), fwd.clone(), connections.clone());
                     open.spawn(async move {
                         let _count = Counted::new(connections);
