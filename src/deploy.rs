@@ -484,11 +484,12 @@ fn plan_for(app: &AppDef, files: &[(String, PathBuf)]) -> Result<Plan> {
                 p.install = Some(if has(files, "requirements.txt") { "pip install -q -r requirements.txt" } else { "pip install -q ." }.into());
             }
             if p.start.is_none() {
+                let listen = if app.listen_everywhere { "0.0.0.0" } else { "127.0.0.1" };
                 let reqs = format!("{}\n{}", read_local(files, "requirements.txt"), read_local(files, "pyproject.toml")).to_lowercase();
                 p.start = Some(if reqs.contains("uvicorn") && has(files, "main.py") {
-                    "uvicorn main:app --host 0.0.0.0 --port $PORT".into()
+                    format!("uvicorn main:app --host {listen} --port $PORT")
                 } else if reqs.contains("gunicorn") && has(files, "app.py") {
-                    "gunicorn -b 0.0.0.0:$PORT app:app".into()
+                    format!("gunicorn -b {listen}:$PORT app:app")
                 } else if has(files, "main.py") {
                     "python main.py".into()
                 } else if has(files, "app.py") {
@@ -1059,7 +1060,8 @@ pub async fn status(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
             let list: Value = serde_json::from_str(r.stdout.trim()).unwrap_or(json!([]));
             list.as_array()
                 .and_then(|a| a.iter().find(|p| p["name"] == json!(slug)))
-                .map(|p| json!({"status": p["pm2_env"]["status"], "restarts": p["pm2_env"]["restart_time"], "memory_mb": p["monit"]["memory"].as_u64().map(|m| m / 1_048_576), "cpu": p["monit"]["cpu"]}))
+                .map(|p| json!({"status": p["pm2_env"]["status"], "restarts": p["pm2_env"]["restart_time"], "memory_mb": p["monit"]["memory"].as_u64().map(|m| m / 1_048_576), "cpu": p["monit"]["cpu"],
+                    "running_secs": p["pm2_env"]["pm_uptime"].as_i64().map(|ms| (crate::clock::unix() - ms / 1000).max(0))}))
                 .unwrap_or(json!({"status": "not running"}))
         }
         AppKind::Compose => json!({"containers": run(&s.h, &format!("docker compose -p {slug} ps 2>&1"), 30).await?.stdout}),
@@ -1067,12 +1069,58 @@ pub async fn status(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
     };
     let (up, code) = health(&s, app.port, health_path(app), 4, strict(app, kind)).await;
     Ok(json!({"app": app.name, "kind": kind.label(), "host": host.display_name(), "folder": base, "current_release": current, "releases": releases,
-        "process": process, "responding": up, "http_status": code, "domain": app.domain, "last_deploy": app.last_deploy, "last_status": app.last_status}))
+        "process": process, "port": app.port, "responding": up, "http_status": code, "domain": app.domain, "last_deploy": app.last_deploy, "last_status": app.last_status}))
 }
 
 pub async fn logs(host: &Host, vault: &Vault, app: &AppDef, lines: u32) -> Result<String> {
     let s = open(host, vault).await?;
     Ok(app_logs_raw(&s, app, kind_of(app), lines.clamp(10, 2000)).await)
+}
+
+fn how_long(secs: u64) -> String {
+    let (n, unit) = match secs {
+        0..=119 => return "about a minute".into(),
+        120..=7_199 => (secs / 60, "minutes"),
+        7_200..=172_799 => (secs / 3_600, "hours"),
+        _ => (secs / 86_400, "days"),
+    };
+    format!("{n} {unit}")
+}
+
+pub fn tell(v: &Value) -> Vec<String> {
+    let text = |k: &str| v[k].as_str().unwrap_or_default();
+    let p = &v["process"];
+    let mut out = vec![];
+    match (v["restarted"].as_str(), p["status"].as_str()) {
+        (Some(name), _) => out.push(format!("{name} was restarted")),
+        (_, Some("online")) => {
+            let since = p["running_secs"].as_u64().map(|s| format!(" for {}", how_long(s))).unwrap_or_default();
+            out.push(format!("{} is running on {}{since}", text("app"), text("host")));
+        }
+        (_, Some(status)) => out.push(format!("{} is not running on {} ({status})", text("app"), text("host"))),
+        _ => out.push(format!("{} on {}", text("app"), text("host"))),
+    }
+    let code = v["http_status"].as_str().map(String::from).or_else(|| v["http_status"].as_u64().map(|c| c.to_string())).filter(|c| !c.is_empty()).map(|c| format!(" (HTTP {c})")).unwrap_or_default();
+    out.push(format!("It {} on port {}{code}", if v["responding"] == json!(true) { "answers" } else { "does not answer" }, v["port"]));
+    if !text("current_release").is_empty() {
+        let older = v["releases"].as_array().map_or(0, |r| r.iter().skip_while(|r| r.as_str() != Some(text("current_release"))).count().saturating_sub(1));
+        let back = match older {
+            0 => "no older one to go back to".to_string(),
+            1 => "1 older one to go back to".to_string(),
+            n => format!("{n} older ones to go back to"),
+        };
+        out.push(format!("Release {}, {back}", text("current_release")));
+    }
+    if let (Some(mb), Some(cpu)) = (p["memory_mb"].as_u64(), p["cpu"].as_f64()) {
+        out.push(format!("{mb} MB of memory, {cpu:.0}% of the processor, restarted {} times", p["restarts"].as_u64().unwrap_or(0)));
+    }
+    if let Some(list) = p["containers"].as_str() {
+        out.extend(list.lines().map(String::from));
+    }
+    if !text("domain").is_empty() {
+        out.push(format!("Address: https://{}", text("domain")));
+    }
+    out
 }
 
 pub async fn restart(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
@@ -1089,7 +1137,7 @@ pub async fn restart(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> 
         bail!("restart failed: {}", r.stderr.trim());
     }
     let (up, code) = health(&s, app.port, health_path(app), 30, strict(app, kind)).await;
-    Ok(json!({"restarted": app.name, "responding": up, "http_status": code}))
+    Ok(json!({"restarted": app.name, "port": app.port, "responding": up, "http_status": code}))
 }
 
 pub async fn rollback(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, to: Option<String>) -> Result<Value> {
@@ -1204,6 +1252,9 @@ pub async fn expose(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, open_p
         write_caddy_site(&s, &job, &app, &caddy_site(&app, kind, &base, &root)).await?;
         done.push(format!("https://{} now points at the app (the certificate is issued on the first visit; the domain's DNS must point at this server)", app.domain.trim()));
     }
+    if open_port && app.domain.trim().is_empty() && !app.listen_everywhere && app.start_command.trim().is_empty() && (app.kind == AppKind::Python || app.detected_kind == AppKind::Python) {
+        done.push("Python apps listen only on the server itself. To open the port to others, turn on \"Reachable without a domain\" in the app's settings and deploy again.".into());
+    }
     if open_port || !app.domain.trim().is_empty() {
         let ports = if app.domain.trim().is_empty() { app.port.to_string() } else { "80,443".to_string() };
         let fw = format!("{SUDO} if command -v ufw >/dev/null && $S ufw status | grep -q 'Status: active'; then for p in $(echo {ports} | tr ',' ' '); do $S ufw allow $p/tcp >/dev/null; done; echo opened; else echo no-ufw; fi");
@@ -1287,6 +1338,10 @@ pub async fn prepare_server(job: Arc<Job>, host: Host, vault: Vault, components:
 
 // ---------- sync a folder (incremental) ----------
 
+fn listing_cmd(folder: &str) -> String {
+    format!("cd {} && {{ if stat -c %s . >/dev/null 2>&1; then find . -type f -exec stat -c '%n\t%s\t%Y' {{}} +; else find . -type f -exec stat -f '%N%t%z%t%m' {{}} +; fi; }} | sed 's|^\\./||'", q(folder))
+}
+
 /// Upload only new or changed files (by size and modification time), optionally
 /// deleting remote files that no longer exist locally.
 pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str, delete: bool) -> Result<Value> {
@@ -1309,7 +1364,7 @@ pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str,
         bail!("Refusing to delete files in {remote}: sync into the project's own folder (e.g. ~/site) when delete is on.");
     }
     run(&s.h, &format!("mkdir -p -- {}", q(&remote)), 20).await?;
-    let listing = run(&s.h, &format!("cd {} && find . -type f -printf '%P\\t%s\\t%T@\\n'", q(&remote)), 120).await?.stdout;
+    let listing = run(&s.h, &listing_cmd(&remote), 120).await?.stdout;
     let mut remote_files = std::collections::HashMap::new();
     for l in listing.lines() {
         let mut it = l.split('\t');
@@ -1497,5 +1552,33 @@ mod tests {
         assert_eq!(detect_kind(&f(&["Dockerfile", "package.json"])).unwrap(), AppKind::Compose);
         assert_eq!(detect_kind(&f(&["dist/index.html"])).unwrap(), AppKind::Static);
         assert!(detect_kind(&f(&["notes.txt"])).is_err());
+    }
+
+    #[test]
+    fn python_apps_listen_only_on_the_server_itself() {
+        let dir = crate::test_shell::Folder::new();
+        dir.write("main.py", "app = 1");
+        dir.write("requirements.txt", "uvicorn");
+        let steps = plan(&AppDef { name: "api".into(), local_path: dir.0.to_string_lossy().into(), ..Default::default() }).unwrap().to_string();
+        assert!(steps.contains("--host 127.0.0.1") && !steps.contains("0.0.0.0"), "{steps}");
+    }
+
+    #[test]
+    fn files_are_listed_with_basic_tools() {
+        let f = crate::test_shell::Folder::new();
+        f.write("in/sub/a b.txt", "hello");
+        let r = crate::test_shell::run(&f, &format!("find() {{ for a in \"$@\"; do [ \"$a\" != -printf ] || return 9; done; command find \"$@\"; }}; {}", listing_cmd("in")));
+        let line: Vec<&str> = r.out.trim_end().split('\t').collect();
+        assert_eq!(line[..2], ["sub/a b.txt", "5"], "{} {}", r.out, r.err);
+        assert!(line[2].parse::<f64>().unwrap() > 1.0e9);
+    }
+
+    #[test]
+    fn the_state_of_an_app_is_told_in_sentences() {
+        let v = json!({"app": "shop", "host": "web", "kind": "Node.js", "port": 3000, "current_release": "20261201-1", "releases": ["20261201-1", "20261101-1"], "process": {"status": "online", "restarts": 2, "memory_mb": 80, "cpu": 1.0, "running_secs": 3 * 86_400 + 60}, "responding": true, "http_status": "200", "domain": "shop.example"});
+        assert_eq!(tell(&v), ["shop is running on web for 3 days", "It answers on port 3000 (HTTP 200)", "Release 20261201-1, 1 older one to go back to", "80 MB of memory, 1% of the processor, restarted 2 times", "Address: https://shop.example"]);
+        let v = json!({"app": "shop", "host": "web", "port": 3000, "current_release": "", "releases": [], "process": {"status": "errored"}, "responding": false, "http_status": ""});
+        assert_eq!(tell(&v), ["shop is not running on web (errored)", "It does not answer on port 3000"]);
+        assert_eq!(tell(&json!({"restarted": "shop", "port": 3000, "responding": true, "http_status": "200"})), ["shop was restarted", "It answers on port 3000 (HTTP 200)"]);
     }
 }

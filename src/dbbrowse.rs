@@ -76,6 +76,7 @@ pub fn check(sql: &str, backslash: bool) -> Result<String> {
     if !["SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "TABLE", "VALUES"].contains(&first.as_str()) {
         bail!("Only reading is possible here. Start with SELECT, WITH, SHOW or EXPLAIN. To change data, open the database in a terminal.");
     }
+    let mut bare = String::new();
     let mut quote: Option<char> = None;
     let mut chars = sql.chars();
     while let Some(c) = chars.next() {
@@ -84,17 +85,51 @@ pub fn check(sql: &str, backslash: bool) -> Result<String> {
                 chars.next();
             }
             Some(open) if c == open => quote = None,
-            Some(_) => {}
+            Some('\'') => {}
+            Some('"') if backslash => {}
+            Some(_) => bare.push(c),
             None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
             None if c == ';' => bail!("Run one question at a time, without ; in the middle."),
             None if c == '\\' => bail!("Commands that start with \\ do not work here."),
-            None => {}
+            None => bare.push(c),
         }
     }
+    only_reads(&bare)?;
     Ok(sql.to_string())
 }
 
+const SERVER_FUNCTIONS: [&str; 19] = [
+    "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND", "PG_RELOAD_CONF", "PG_ROTATE_LOGFILE", "PG_PROMOTE", "PG_SWITCH_WAL", "PG_READ_FILE", "PG_READ_BINARY_FILE", "PG_LS_DIR", "PG_STAT_FILE", "PG_DROP_REPLICATION_SLOT", "PG_CREATE_RESTORE_POINT", "SET_CONFIG", "LO_IMPORT",
+    "LO_EXPORT", "LOAD_FILE", "SYS_EXEC", "SYS_EVAL", "KILL",
+];
+
+fn only_reads(bare: &str) -> Result<()> {
+    if bare.contains("/*!") || bare.contains("/*M!") {
+        bail!("Comments that start with /*! do not work here.");
+    }
+    let mut plain = String::new();
+    let mut rest = bare;
+    while let Some(i) = rest.find("/*") {
+        plain.push_str(&rest[..i]);
+        plain.push(' ');
+        rest = rest[i..].find("*/").map_or("", |j| &rest[i + j + 2..]);
+    }
+    plain.push_str(rest);
+    let words: Vec<String> = plain.replace('(', " ( ").to_uppercase().split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ')')).filter(|w| !w.is_empty()).map(String::from).collect();
+    for w in words.windows(2) {
+        if w[0] == "INTO" && matches!(w[1].as_str(), "OUTFILE" | "DUMPFILE") {
+            bail!("Only reading is possible here. This would write a file on the server.");
+        }
+        if w[1] == "(" && (SERVER_FUNCTIONS.contains(&w[0].as_str()) || w[0].starts_with("DBLINK")) {
+            bail!("Only reading is possible here. {} can change the server or read its files. Use a terminal for that.", w[0].to_lowercase());
+        }
+    }
+    Ok(())
+}
+
 pub fn command(f: &Found, sql: &str) -> String {
+    let limited = format!("SET SESSION /*!50708 MAX_EXECUTION_TIME=25000, */ /*M!100101 max_statement_time=25, */ wait_timeout=600; {sql}");
+    let sql = if mysql(f) { limited.as_str() } else { sql };
     let pg_options = "-c default_transaction_read_only=on -c statement_timeout=25000";
     let pg = format!("-X --csv -v ON_ERROR_STOP=1 -v FETCH_COUNT=500 -P {}", q(&format!("null={NULL}")));
     let my = "--batch --default-character-set=utf8mb4 --init-command=\"SET SESSION TRANSACTION READ ONLY\"";
@@ -478,5 +513,23 @@ mod tests {
         let my = Found { kind: BackupKind::Mysql, container: "db".into(), db: "x".into() };
         assert_eq!(table_sql(&my, &Table { schema: String::new(), name: "a`b".into(), view: false, size: 0 }, None), "SELECT * FROM `a``b`");
         assert!(command(&my, "select 1").contains("READ ONLY"));
+    }
+
+    #[test]
+    fn reading_only_blocks_files_and_server_functions() {
+        for bad in ["select * from t into outfile '/tmp/x'", "SELECT a INTO  DUMPFILE '/tmp/x' FROM t", "select pg_terminate_backend(12)", "select PG_CANCEL_BACKEND (12)", "select lo_export(1, '/tmp/x')", "select pg_read_file('/etc/passwd')", "select load_file('/etc/passwd')", "select pg_reload_conf()", "select dblink_exec('x', 'drop table t')", "with a as (select 1) select sys_exec('id')"] {
+            assert!(check(bad, false).is_err(), "{bad}");
+        }
+        for ok in ["select 'into outfile'", "select outfile from t", "select pg_size_pretty(1)", "select load_file_count from t"] {
+            assert!(check(ok, false).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn mysql_questions_have_a_time_limit() {
+        for container in ["", "db"] {
+            let c = command(&Found { kind: BackupKind::Mysql, db: "shop".into(), container: container.into() }, "select 1");
+            assert!(c.contains("MAX_EXECUTION_TIME=25000") && c.contains("max_statement_time=25"), "{c}");
+        }
     }
 }
