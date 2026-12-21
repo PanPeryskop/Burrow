@@ -17,6 +17,8 @@ mod pane;
 mod system;
 mod transfers;
 
+pub use transfers::{settle, transfer_list, transfers_height};
+
 use editor::*;
 pub use system::*;
 
@@ -349,6 +351,12 @@ pub struct Transfer {
     retry: Option<Retry>,
 }
 
+impl Transfer {
+    pub fn new(label: String) -> Transfer {
+        Transfer { label, prog: Default::default(), state: Default::default(), started: Instant::now(), finished_at: None, retry: None }
+    }
+}
+
 #[derive(Clone)]
 enum Retry {
     Upload { paths: Vec<PathBuf>, conn: Arc<SftpConn>, host: String, to: usize, dest: String },
@@ -383,9 +391,51 @@ struct Editor {
     error: Option<String>,
     root: bool,
     unread: bool,
+    find: Option<FindText>,
+}
+
+fn delete_words(local: bool) -> (&'static str, bool) {
+    if local {
+        ("Move to trash", false)
+    } else {
+        ("Delete forever", true)
+    }
+}
+
+fn find_all(text: &str, q: &str) -> Vec<usize> {
+    let fold = |t: &str| t.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
+    let (text, q) = (fold(text), fold(q));
+    if q.is_empty() {
+        return vec![];
+    }
+    let mut out = vec![];
+    let mut i = 0;
+    while i + q.len() <= text.len() {
+        if text[i..i + q.len()] == q[..] {
+            out.push(i);
+            i += q.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct FindText {
+    query: String,
+    searched: String,
+    hits: Vec<usize>,
+    at: usize,
+    jump: bool,
+    focus: bool,
 }
 
 impl Editor {
+    fn new(id: u64, pane: usize, remote: Option<Arc<SftpConn>>, path: String) -> Editor {
+        Editor { id, pane, remote, path, text: String::new(), original: String::new(), changed: false, lines: 0, loading: true, saving: false, close_after: false, changed_elsewhere: false, stamp: None, error: None, root: false, unread: true, find: None }
+    }
+
     fn dirty(&self) -> bool {
         self.changed
     }
@@ -393,6 +443,9 @@ impl Editor {
     fn look(&mut self) {
         self.changed = self.text != self.original;
         self.lines = self.text.lines().count();
+        if let Some(f) = self.find.as_mut() {
+            f.searched.clear();
+        }
     }
 }
 
@@ -816,11 +869,7 @@ impl FilesTab {
                 }
             }
         }
-        for t in self.transfers.iter_mut() {
-            if t.finished_at.is_none() && t.state.lock().is_some() {
-                t.finished_at = Some(Instant::now());
-            }
-        }
+        settle(&mut self.transfers);
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, cx: &mut FilesCx) {
@@ -1015,5 +1064,35 @@ mod tests {
         assert_eq!(dir.read("a.txt"), "new");
         let left = std::fs::read_dir(&dir.0).unwrap().count();
         assert_eq!(left, 2);
+    }
+
+    #[test]
+    fn deleting_on_a_server_looks_different() {
+        assert_eq!(delete_words(true), ("Move to trash", false));
+        assert_eq!(delete_words(false), ("Delete forever", true));
+    }
+
+    #[test]
+    fn the_editor_has_line_numbers_and_search() {
+        assert_eq!(find_all("Ala ma kota, ala", "ala"), [0, 13]);
+        assert_eq!(find_all("zażółć żółć", "żółć"), [2, 7]);
+        assert!(find_all("abc", "").is_empty());
+        let mut s = crate::ui_tests::Screen::new(crate::ui_tests::SIZES[1], &crate::ui_tests::vault(), crate::app::App::new);
+        s.app.open_sftp(None);
+        s.settle();
+        let text: String = (1..=120).map(|i| format!("line{i} port\n")).collect();
+        let Some(crate::app::Tab::Files(f)) = s.app.tabs.last_mut() else { panic!() };
+        f.editor = Some(Editor { text: text.clone(), original: text, ..Editor::new(1, 0, None, "notes.txt".into()) });
+        f.editor.as_mut().unwrap().loading = false;
+        s.settle();
+        for n in ["1", "2", "7"] {
+            assert!(s.seen.iter().any(|x| x.text == n), "no line number {n}");
+        }
+        assert!(!s.seen.iter().any(|x| x.text == "119"));
+        s.keys(egui::Modifiers::COMMAND, Key::F);
+        s.type_in("line118");
+        s.key(Key::Enter);
+        s.need("1 of 1");
+        assert!(s.seen.iter().any(|x| x.text == "118"), "the match is not on the screen");
     }
 }

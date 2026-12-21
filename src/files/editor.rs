@@ -25,6 +25,88 @@ pub(super) async fn save_remote(c: &SftpConn, path: &str, text: &str, known: Opt
     Ok(stamp().await)
 }
 
+fn find_bar(ui: &mut egui::Ui, ed: &mut Editor) {
+    let Some(mut f) = ed.find.take() else { return };
+    let mut open = true;
+    ui.horizontal(|ui| {
+        let r = ui.add(kit::field(&mut f.query).hint_text("Find").desired_width(220.0));
+        if std::mem::take(&mut f.focus) {
+            r.request_focus();
+        }
+        if f.searched != f.query {
+            f.hits = find_all(&ed.text, &f.query);
+            f.searched = f.query.clone();
+            f.at = 0;
+        }
+        let (enter, shift) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift));
+        let entered = r.lost_focus() && enter;
+        let n = f.hits.len();
+        let next = ui.add_enabled(n > 0, egui::Button::new(egui_phosphor::regular::CARET_DOWN)).on_hover_text("Next (Enter)").clicked() || entered && !shift;
+        let back = ui.add_enabled(n > 0, egui::Button::new(egui_phosphor::regular::CARET_UP)).on_hover_text("Previous (Shift+Enter)").clicked() || entered && shift;
+        if n > 0 && (next || back) {
+            f.at = match (f.at, back) {
+                (0, false) => 1,
+                (0 | 1, true) => n,
+                (a, true) => a - 1,
+                (a, false) => a % n + 1,
+            };
+            f.jump = true;
+        }
+        if entered {
+            r.request_focus();
+        }
+        let text = match (f.query.is_empty(), n) {
+            (true, _) => String::new(),
+            (_, 0) => "Nothing found".into(),
+            _ => format!("{} of {n}", f.at.max(1)),
+        };
+        ui.label(RichText::new(text).size(12.0).color(pal::MUTED()));
+        let left = r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+        open = !(ui.button("×").on_hover_text("Close (Esc)").clicked() || left);
+    });
+    if open {
+        ed.find = Some(f);
+    }
+}
+
+fn text_area(ui: &mut egui::Ui, ed: &mut Editor) {
+    let digits = ed.lines.max(1).to_string().len().max(2) as f32;
+    let gutter = digits * 8.0 + 14.0;
+    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(gutter);
+            let out = egui::TextEdit::multiline(&mut ed.text).code_editor().desired_width(f32::INFINITY).desired_rows(20).show(ui);
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let clip = ui.clip_rect();
+            let mut line = 1;
+            let mut starts = true;
+            for row in &out.galley.rows {
+                let y = out.galley_pos.y + row.pos.y;
+                if starts && y + 24.0 > clip.top() && y < clip.bottom() {
+                    ui.painter().text(Pos2::new(out.response.rect.left() - 8.0, y), egui::Align2::RIGHT_TOP, line, font.clone(), pal::MUTED());
+                }
+                starts = row.ends_with_newline;
+                line += starts as usize;
+            }
+            if let Some(f) = ed.find.as_mut().filter(|f| f.jump) {
+                f.jump = false;
+                if let Some(start) = f.hits.get(f.at.saturating_sub(1)) {
+                    let (a, b) = (egui::text::CCursor::new(*start), egui::text::CCursor::new(start + f.query.chars().count()));
+                    let mut state = out.state.clone();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(a, b)));
+                    state.store(ui.ctx(), out.response.id);
+                    let spot = out.galley.pos_from_cursor(a).translate(out.galley_pos.to_vec2());
+                    ui.scroll_to_rect(spot.expand2(Vec2::new(40.0, 60.0)), None);
+                }
+            }
+            if out.response.changed() {
+                ed.look();
+            }
+        });
+    });
+}
+
 impl FilesTab {
     pub(super) fn load_editor(&mut self) {
         let Some(ed) = self.editor.as_mut() else { return };
@@ -159,6 +241,9 @@ impl FilesTab {
                         ed.look();
                     }
                     ui.label(RichText::new(format!("{} lines", ed.lines)).color(pal::MUTED()));
+                    if kit::icon_toggle(ui, "\u{E30C}", ed.find.is_some(), Vec2::new(28.0, 26.0)).on_hover_text("Find (Ctrl+F)").clicked() {
+                        ed.find = if ed.find.is_some() { None } else { Some(FindText { focus: true, ..Default::default() }) };
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = format!("{}  Open in {}", egui_phosphor::regular::CODE, editor_label);
                         let r = ui.add_enabled(!dirty, egui::Button::new(label));
@@ -168,11 +253,12 @@ impl FilesTab {
                         }
                     });
                 });
-                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    if ui.add(egui::TextEdit::multiline(&mut ed.text).code_editor().desired_width(f32::INFINITY).desired_rows(20)).changed() {
-                        ed.look();
-                    }
-                });
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+                    let f = ed.find.get_or_insert_with(FindText::default);
+                    f.focus = true;
+                }
+                find_bar(ui, ed);
+                text_area(ui, ed);
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
                     save = dirty;
                 }

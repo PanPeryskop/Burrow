@@ -58,7 +58,10 @@ impl FilesTab {
                         if p.mode == Mode::Local {
                             ui.label(RichText::new(format!("They go to the {}.", trash_name())).color(pal::MUTED()));
                         } else {
-                            ui.label(RichText::new("Folders go with everything inside. This cannot be undone.").color(pal::DANGER()));
+                            egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.14)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new(format!("{}  Servers have no trash. Files are gone for good, folders with everything inside.", egui_phosphor::regular::WARNING)).color(pal::DANGER()));
+                            });
                         }
                     }
                     Dialog::Replace(names, _) => {
@@ -127,13 +130,17 @@ impl FilesTab {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let label = match &d {
-                        Dialog::Delete(..) => "Delete",
+                        Dialog::Delete(i, _) => delete_words(self.panes[*i].mode == Mode::Local).0,
                         Dialog::GoTo(..) => "Go",
                         Dialog::Replace(..) => "Replace",
                         Dialog::Unsaved => "Save",
                         _ => "OK",
                     };
-                    let danger = matches!(d, Dialog::Delete(..) | Dialog::Replace(..));
+                    let danger = match &d {
+                        Dialog::Delete(i, _) => delete_words(self.panes[*i].mode == Mode::Local).1,
+                        Dialog::Replace(..) => true,
+                        _ => false,
+                    };
                     let b = if danger { kit::danger_button(label) } else { kit::primary_button(label) };
                     if ui.add(b).clicked() {
                         ok = true;
@@ -400,24 +407,8 @@ impl FilesTab {
                     cx.toasts.push((format!("{name} is too big to edit here. Use \"Open in {}\".", self.editor_label), false));
                     return;
                 }
-                self.editor = Some(Editor {
-                    id: next_round(),
-                    pane: i,
-                    remote: self.panes[i].conn().filter(|_| self.panes[i].mode == Mode::Remote),
-                    path: full,
-                    text: String::new(),
-                    original: String::new(),
-                    changed: false,
-                    lines: 0,
-                    loading: true,
-                    saving: false,
-                    close_after: false,
-                    changed_elsewhere: false,
-                    stamp: None,
-                    error: None,
-                    root: false,
-                    unread: true,
-                });
+                let remote = self.panes[i].conn().filter(|_| self.panes[i].mode == Mode::Remote);
+                self.editor = Some(Editor::new(next_round(), i, remote, full));
                 self.load_editor();
             }
             Act::Transfer { from, names, to, dest, sure } => {
