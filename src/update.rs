@@ -16,7 +16,7 @@ pub enum State {
     UpToDate,
     Available { version: String, page: String, asset: Option<String>, checksum: Option<String>, signature: Option<String> },
     Downloading { version: String, percent: u8 },
-    /// The installer is running; the window should close.
+    Ready { version: String, setup: std::path::PathBuf, sha256: String },
     Installing,
     Error(String),
 }
@@ -145,6 +145,13 @@ fn download_agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout_connect(wait).timeout_read(wait).timeout_write(wait).user_agent(concat!("Burrow/", env!("CARGO_PKG_VERSION"))).build()
 }
 
+fn file_sha256(path: &std::path::Path) -> anyhow::Result<String> {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 const MAX_INSTALLER: u64 = 300 * 1024 * 1024;
 
 impl Updater {
@@ -159,7 +166,7 @@ impl Updater {
 
     /// Ask GitHub for the latest release in the background.
     pub fn check(&self, ctx: &egui::Context) {
-        if matches!(self.get(), State::Checking | State::Downloading { .. } | State::Installing) {
+        if matches!(self.get(), State::Checking | State::Downloading { .. } | State::Ready { .. } | State::Installing) {
             return;
         }
         self.set(State::Checking, ctx);
@@ -195,7 +202,7 @@ impl Updater {
         self.set(State::Downloading { version: version.clone(), percent: 0 }, ctx);
         let (me, ctx) = (self.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let res = (|| -> anyhow::Result<()> {
+            let res = (|| -> anyhow::Result<State> {
                 use sha2::Digest;
                 use std::io::{Read, Write};
                 let sums = agent().get(&sum_url).call()?.into_string()?;
@@ -206,8 +213,8 @@ impl Updater {
                 let expected = parse_checksum(&sums).ok_or_else(|| anyhow::anyhow!("the release has no valid checksum"))?;
                 let resp = download_agent().get(&url).call()?;
                 let total: u64 = resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0);
-                let path = std::env::temp_dir().join(format!("burrow-{version}-setup.exe"));
-                let mut file = std::fs::File::create(&path)?;
+                let setup = std::env::temp_dir().join(format!("burrow-{version}-{}-setup.exe", uuid::Uuid::new_v4().simple()));
+                let mut file = std::fs::File::create_new(&setup)?;
                 let mut reader = resp.into_reader();
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut done = 0u64;
@@ -230,18 +237,25 @@ impl Updater {
                 drop(file);
                 let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
                 if actual != expected {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(&setup);
                     anyhow::bail!("the download does not match the published checksum");
                 }
-                // /P: passive (progress only, closes the running app), /R: start Burrow afterwards
-                std::process::Command::new(&path).args(["/P", "/R", "/NS"]).spawn()?;
-                Ok(())
+                Ok(State::Ready { version, setup, sha256: expected })
             })();
-            match res {
-                Ok(()) => me.set(State::Installing, &ctx),
-                Err(e) => me.set(State::Error(format!("Update failed: {e}")), &ctx),
-            }
+            me.set(res.unwrap_or_else(|e| State::Error(format!("Update failed: {e}"))), &ctx);
         });
+    }
+
+    pub fn launch(&self, ctx: &egui::Context) {
+        let State::Ready { setup, sha256, .. } = self.get() else { return };
+        let started = file_sha256(&setup).and_then(|found| {
+            if found != sha256 {
+                anyhow::bail!("the downloaded file was changed");
+            }
+            std::process::Command::new(&setup).args(["/P", "/R", "/NS"]).spawn()?;
+            Ok(())
+        });
+        self.set(started.map_or_else(|e| State::Error(format!("Update failed: {e}")), |()| State::Installing), ctx);
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::inventory::{self, Snapshot};
+use crate::vault_key;
 use crate::model::{self, AppDef, BackupJob, HistoryEntry, Host, KnownHost, PortForward, Settings, Snippet, SshKey, Vault};
 use crate::undo;
 use anyhow::{anyhow, bail, Context, Result};
@@ -7,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 
-pub const FORMAT: &str = "burrow-bundle-v1";
+pub const FORMAT: &str = "burrow-bundle-v2";
+const OLD_FORMAT: &str = "burrow-bundle-v1";
 pub const EXT: &str = "burrow";
-pub const MIN_PASSWORD: usize = 8;
+pub const MIN_PASSWORD: usize = 12;
 
 pub static OPEN_FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -115,6 +117,10 @@ struct Wrapper {
     salt: String,
     nonce: String,
     data: String,
+    #[serde(default)]
+    memory: u32,
+    #[serde(default)]
+    rounds: u32,
 }
 
 pub fn collect(v: &Vault, parts: &HashSet<Part>) -> Contents {
@@ -265,10 +271,10 @@ pub fn seal(c: &Contents, password: &str) -> Result<Vec<u8>> {
     let mut nonce = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut salt);
     rand::thread_rng().fill_bytes(&mut nonce);
-    let key = model::derive_key(password, &salt)?;
+    let key = vault_key::stretch(password, &salt, vault_key::MEMORY, vault_key::ROUNDS)?;
     let ct = XChaCha20Poly1305::new((&key).into()).encrypt(XNonce::from_slice(&nonce), plain.as_ref()).map_err(|_| anyhow!("encryption failed"))?;
     let b = base64::engine::general_purpose::STANDARD;
-    let w = Wrapper { format: FORMAT.into(), created: c.created.clone(), app_version: c.app_version.clone(), salt: b.encode(salt), nonce: b.encode(nonce), data: b.encode(ct) };
+    let w = Wrapper { format: FORMAT.into(), created: c.created.clone(), app_version: c.app_version.clone(), salt: b.encode(salt), nonce: b.encode(nonce), data: b.encode(ct), memory: vault_key::MEMORY, rounds: vault_key::ROUNDS };
     Ok(serde_json::to_vec_pretty(&w)?)
 }
 
@@ -284,12 +290,13 @@ pub fn open(bytes: &[u8], password: &str) -> Result<Contents> {
         c.app_version = "older Burrow".into();
         return Ok(c);
     }
-    if format != FORMAT {
+    if format != FORMAT && format != OLD_FORMAT {
         bail!("this is not a Burrow file, or it comes from a newer Burrow");
     }
     let w: Wrapper = serde_json::from_str(text)?;
     let b = base64::engine::general_purpose::STANDARD;
-    let key = model::derive_key(password, &b.decode(w.salt)?)?;
+    let salt = b.decode(w.salt)?;
+    let key = if format == OLD_FORMAT { model::derive_key(password, &salt)? } else { vault_key::stretch(password, &salt, w.memory, w.rounds)? };
     let nonce: [u8; 24] = b.decode(w.nonce)?.try_into().map_err(|_| anyhow!("the file is damaged"))?;
     let plain = XChaCha20Poly1305::new((&key).into())
         .decrypt(XNonce::from_slice(&nonce), b.decode(w.data)?.as_ref())
@@ -593,7 +600,7 @@ mod tests {
         assert_eq!(back.count(Part::Hosts), Some(1));
         assert_eq!(back.count(Part::Keys), None);
         assert_eq!(back.present(), vec![Part::Hosts, Part::Snippets, Part::Settings]);
-        assert!(seal(&c, "short").is_err());
+        assert!(seal(&c, "elevenchars").is_err());
     }
 
     #[test]
@@ -649,5 +656,25 @@ mod tests {
         let c = open(text.as_bytes(), "old-password").unwrap();
         assert_eq!(c.count(Part::Hosts), Some(1));
         assert_eq!(c.count(Part::Scans), None);
+    }
+
+    #[test]
+    fn exports_are_as_hard_to_guess_as_the_vault() {
+        let file: serde_json::Value = serde_json::from_slice(&seal(&Contents::default(), "twelve chars").unwrap()).unwrap();
+        assert_eq!((file["memory"].as_u64(), file["rounds"].as_u64()), (Some(64 * 1024), Some(3)));
+        assert_ne!(file["format"], "burrow-bundle-v1");
+    }
+
+    #[test]
+    fn exports_made_before_still_open() {
+        use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};
+        let c = Contents { computer: "old laptop".into(), ..Default::default() };
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&serde_json::to_vec(&c).unwrap()).unwrap();
+        let key = model::derive_key("eight ch", &[7; 16]).unwrap();
+        let data = XChaCha20Poly1305::new((&key).into()).encrypt(XNonce::from_slice(&[9; 24]), gz.finish().unwrap().as_ref()).unwrap();
+        let b = base64::engine::general_purpose::STANDARD;
+        let file = serde_json::json!({"format": "burrow-bundle-v1", "created": "", "app_version": "1.1.1", "salt": b.encode([7; 16]), "nonce": b.encode([9; 24]), "data": b.encode(data)});
+        assert_eq!(open(file.to_string().as_bytes(), "eight ch").unwrap().computer, "old laptop");
     }
 }

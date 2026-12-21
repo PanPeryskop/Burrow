@@ -16,8 +16,8 @@ pub const MIN_PASSWORD: usize = 8;
 const FORMAT: &str = "burrow-key-v1";
 const START: &str = "{\"format\":\"burrow-key-v1\"";
 const WRAP: &str = "burrow-key-wrap-v1";
-const MEMORY: u32 = 64 * 1024;
-const ROUNDS: u32 = 3;
+pub const MEMORY: u32 = 64 * 1024;
+pub const ROUNDS: u32 = 3;
 const PLAIN_COPY: &str = "vault.before-encryption.json";
 
 static CURRENT: Mutex<Option<(String, Key)>> = Mutex::new(None);
@@ -114,7 +114,7 @@ fn check_of(key: &Key) -> String {
     B64.encode(&h.finalize()[..9])
 }
 
-fn stretch(password: &str, salt: &[u8], memory: u32, rounds: u32) -> Result<Key> {
+pub fn stretch(password: &str, salt: &[u8], memory: u32, rounds: u32) -> Result<Key> {
     let params = argon2::Params::new(memory.min(1024 * 1024), rounds.min(20), 1, Some(32)).map_err(|e| anyhow!("{e}"))?;
     let mut out = [0u8; 32];
     argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params).hash_password_into(password.as_bytes(), salt, &mut out).map_err(|e| anyhow!("{e}"))?;
@@ -453,21 +453,10 @@ fn current(dir: &Path) -> Result<Option<(KeyFile, Key)>> {
     }
     let key = match file.guard {
         Guard::Keychain => from_store(system_store().as_ref(), &file).map_err(|e| Locked(e.to_string()))?,
-        Guard::Password { .. } => from_window(&file)?,
+        Guard::Password { .. } => return Err(Locked("Burrow is locked. Open the Burrow window and type your master password first.".into()).into()),
     };
     remember(&file, key);
     Ok(Some((file, key)))
-}
-
-fn from_window(file: &KeyFile) -> Result<Key> {
-    let locked = || Locked("Burrow is locked. Open the Burrow window and type your master password first.".into());
-    let reply = crate::shared::bridge_call("vault_key", serde_json::json!({})).map_err(|_| locked())?;
-    let key: Option<Key> = reply.as_str().and_then(|t| B64.decode(t).ok()).and_then(|k| k.try_into().ok());
-    Ok(key.filter(|k| check_of(k) == file.check).ok_or_else(locked)?)
-}
-
-pub fn for_other_process() -> Result<String> {
-    CURRENT.lock().as_ref().map(|(_, k)| B64.encode(k)).ok_or_else(|| anyhow!("Burrow is locked"))
 }
 
 static MODE: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);

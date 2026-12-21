@@ -400,7 +400,7 @@ pub fn change_window(app: &mut App, ctx: &egui::Context) {
         title(ui, heading);
         let mut focus = !std::mem::replace(&mut st.form.asked_focus, true);
         if task == Task::Set {
-            muted(ui, "Burrow will ask for it at every start, and when it is locked. It encrypts your servers, passwords and keys, so even another program running as you can't read the file while Burrow is closed.");
+            muted(ui, "Burrow will ask for it at every start, and when it is locked. It encrypts your servers, passwords and keys, so even another program running as you can't read the file while Burrow is closed. A locked Burrow still keeps them in memory, because backups and tunnels keep running. Quit Burrow to clear them.");
         }
         if task == Task::Remove {
             muted(ui, &format!("{} will protect your data again, and Burrow will open without asking.", if cfg!(windows) { "Your Windows account" } else { vault_key::STORE_NAME }));
