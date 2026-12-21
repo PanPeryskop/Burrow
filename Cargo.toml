@@ -61,7 +61,7 @@ zbus-secret-service-keyring-store = { version = "1.0", features = ["rt-async-io-
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Security_Credentials_UI", "Win32_Foundation", "Win32_System_WinRT"] }
 windows-future = "0.3"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Security_Cryptography", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "=0.1.17"

@@ -83,6 +83,7 @@ mod team;
 mod term;
 mod timed;
 mod transfer;
+mod tray;
 mod ui;
 #[cfg(test)]
 mod ui_tests;

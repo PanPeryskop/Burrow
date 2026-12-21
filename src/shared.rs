@@ -321,8 +321,7 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
         "open_link" => {
             let link = crate::links::Link::parse(p["link"].as_str().unwrap_or(""))?;
             shared.requests.lock().push(UiRequest::Link(link, p["trusted"].as_bool() == Some(true)));
-            shared.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            shared.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            crate::tray::open_window(&shared.ctx);
             shared.ctx.request_repaint();
             Ok(json!({}))
         }
