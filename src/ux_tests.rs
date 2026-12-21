@@ -301,3 +301,166 @@ fn a_backup_plan_shows_two_buttons() {
     s.need("Open the folder with copies");
     s.need("Delete this plan");
 }
+
+fn icon_at(s: &Win, icon: &str) -> Option<Pos2> {
+    s.seen.iter().find(|x| x.whole && x.text == icon && x.rect.bottom() < 46.0).map(|x| x.rect.center())
+}
+
+fn open(s: &mut Win, ids: &[&str]) {
+    for id in ids {
+        let h = s.app.vault.host_by_id(id).unwrap().clone();
+        s.app.open_terminal(&h, None, None);
+    }
+    s.settle();
+}
+
+fn tab_names(s: &Win) -> Vec<String> {
+    let mut all: Vec<(f32, String)> = s.seen.iter().filter(|x| x.rect.bottom() < 46.0 && x.text.starts_with("server-")).map(|x| (x.rect.left(), x.text.clone())).collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    all.into_iter().map(|x| x.1).collect()
+}
+
+#[test]
+fn pages_about_one_server_share_the_choice() {
+    let mut s = at(Page::Hosts, &vault(), 1);
+    crate::services_page::open_for(&mut s.app, "h3", None);
+    s.settle();
+    s.need("server-3");
+    s.app.page = Page::Inventory;
+    s.settle();
+    s.need("server-3");
+    press(&mut s, "Open on this server");
+    s.need("Browse files");
+    s.need("Disk usage");
+}
+
+#[test]
+fn plus_offers_servers_and_a_new_one() {
+    let mut v = vault();
+    v.hosts[7].last_connected = "2026-12-20 10:00:00".into();
+    let mut s = at(Page::Snippets, &v, 1);
+    let plus = icon_at(&s, egui_phosphor::regular::PLUS).unwrap();
+    s.click(plus);
+    assert!(s.app.palette.is_none());
+    assert!(top(&s, "New server") < top(&s, "server-7") && top(&s, "server-7") < top(&s, "server-1"));
+    press(&mut s, "New server");
+    assert!(s.app.editor.as_ref().is_some_and(|e| e.is_new));
+}
+
+#[test]
+fn search_starts_with_recent_servers_and_puts_exact_names_first() {
+    let mut v = vault();
+    v.hosts[7].last_connected = "2026-12-20 10:00:00".into();
+    let mut s = at(Page::Hosts, &v, 1);
+    let list = |s: &Win| -> Vec<String> { {
+        let mut all: Vec<(f64, String)> = s.nodes.iter().filter(|n| n.role() == egui::accesskit::Role::ListBoxOption).filter_map(|n| Some((n.bounds()?.y0, n.label()?.to_string()))).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all.into_iter().map(|x| x.1).collect()
+    } };
+    s.app.palette = Some((String::new(), 0));
+    s.settle();
+    let all = list(&s);
+    assert!(all[0].contains("server-7"), "{all:?}");
+    assert!(!all.iter().any(|x| x.contains("Files on") || x.contains("System overview")), "{all:?}");
+    s.app.palette = Some(("server-1".into(), 0));
+    s.settle();
+    assert!(list(&s)[0].contains("server-1,"), "{:?}", list(&s));
+    s.app.palette = Some(("keys".into(), 0));
+    s.settle();
+    assert!(list(&s)[0].contains("Keys"), "{:?}", list(&s));
+}
+
+#[test]
+fn tabs_can_be_moved_and_closed_from_a_menu() {
+    let mut s = at(Page::Hosts, &vault(), 3);
+    open(&mut s, &["h1", "h2", "h3"]);
+    assert_eq!(tab_names(&s), ["server-1", "server-2", "server-3"]);
+    s.app.move_tab(3, 1);
+    s.settle();
+    assert_eq!(tab_names(&s), ["server-3", "server-1", "server-2"]);
+    assert_eq!(s.app.active, 1);
+    let tab = |s: &Win, name: &str| s.seen.iter().find(|x| x.text == name && x.rect.bottom() < 46.0).unwrap().rect.center();
+    let (from, to) = (tab(&s, "server-3"), tab(&s, "server-2"));
+    s.drag(from, to);
+    assert_eq!(tab_names(&s), ["server-1", "server-2", "server-3"]);
+    let at = tab(&s, "server-2");
+    s.right_click(at);
+    s.need("Close the tabs to the right");
+    press(&mut s, "Close the other tabs");
+    assert_eq!(tab_names(&s), ["server-2"]);
+}
+
+#[test]
+fn tabs_that_do_not_fit_are_listed() {
+    let mut s = at(Page::Hosts, &vault(), 0);
+    open(&mut s, &["h1"]);
+    assert!(icon_at(&s, egui_phosphor::regular::CARET_DOWN).is_none());
+    open(&mut s, &["h2", "h3", "h4", "h5", "h6", "h7", "h8", "h9"]);
+    let more = icon_at(&s, egui_phosphor::regular::CARET_DOWN).expect("no list of tabs");
+    s.click(more);
+    let first = s.seen.iter().find(|x| x.text.contains("server-1") && x.rect.top() > 46.0 && x.rect.left() > 300.0).unwrap().rect.center();
+    s.click(first);
+    assert_eq!(s.app.active, 1);
+}
+
+#[test]
+fn pages_are_called_what_they_are() {
+    let titles: Vec<&str> = crate::pages::MENU.iter().flat_map(|g| g.2.iter().map(|p| p.1)).collect();
+    for name in ["Connections", "Live logs", "Scenarios"] {
+        assert!(titles.contains(&name), "{name}");
+    }
+    assert!(!titles.contains(&"History") && !titles.contains(&"Logs"));
+}
+
+#[test]
+fn typing_into_all_panes_is_one_click_away() {
+    let mut s = at(Page::Hosts, &vault(), 1);
+    open(&mut s, &["h1"]);
+    let icon = egui_phosphor::regular::BROADCAST;
+    assert!(icon_at(&s, icon).is_none());
+    s.app.split_active();
+    s.settle();
+    let at = icon_at(&s, icon).expect("no button");
+    s.click(at);
+    assert!(matches!(&s.app.tabs[1], crate::app::Tab::Term(p) if p.together));
+}
+
+#[test]
+fn a_download_from_a_terminal_shows_its_progress() {
+    let mut s = at(Page::Hosts, &vault(), 1);
+    open(&mut s, &["h1"]);
+    let session = s.app.active_session().unwrap();
+    s.app.download_from(&session, "burrow-test.log");
+    s.settle();
+    s.need("Transfers");
+    assert!(seen(&s, "burrow-test.log →"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_watching_window_goes_beside_the_clock() {
+    use crate::tray::{self, Act};
+    use egui::ViewportCommand as Cmd;
+    let mut v = vault();
+    v.settings.alerts.enabled = true;
+    v.settings.alerts.keep_running = true;
+    let mut s = at(Page::Hosts, &v, 1);
+    for _ in 0..2 {
+        s.close_window();
+        assert!(s.commands.contains(&Cmd::CancelClose) && s.commands.contains(&Cmd::Visible(false)), "{:?}", s.commands);
+        assert!(tray::shown());
+        tray::press(Act::Open);
+        s.pass(vec![]);
+        assert!(s.commands.contains(&Cmd::Visible(true)) && !tray::shown(), "{:?}", s.commands);
+    }
+    s.close_window();
+    let (reply, _answer) = std::sync::mpsc::channel();
+    s.app.shared.approvals.lock().push(Approval { call: String::new(), id: 9, tool: "run_command".into(), summary: "x".into(), details: "ls".into(), warning: String::new(), hosts: "server-1".into(), production: false, repeat: false, until: Instant::now() + Duration::from_secs(100), reply });
+    s.pass(vec![]);
+    assert!(s.commands.contains(&Cmd::Visible(true)) && !tray::shown(), "{:?}", s.commands);
+    s.app.shared.approvals.lock().clear();
+    s.close_window();
+    tray::press(Act::Quit);
+    s.pass(vec![]);
+    assert!(s.commands.contains(&Cmd::Close), "{:?}", s.commands);
+}
