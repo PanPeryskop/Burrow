@@ -45,6 +45,7 @@ impl App {
     }
 
     fn plus_menu(&mut self, ui: &mut egui::Ui) {
+        egui::containers::menu::menu_style(ui.style_mut());
         ui.set_width(270.0);
         if ui.add(egui::Button::new(format!("{}  New server", egui_phosphor::regular::PLUS)).min_size(Vec2::new(270.0, 28.0))).clicked() {
             egui::Popup::close_all(ui.ctx());

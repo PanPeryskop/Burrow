@@ -118,7 +118,8 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
         });
         crate::workspace::menu(app, ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if kit::ghost(ui, egui::Button::new(if app.vault.settings.list_view { "\u{E560}" } else { "\u{E2F0}" }).frame(false)).on_hover_text("Grid or list").clicked() {
+            let room = ui.max_rect().width() > 440.0;
+            if room && kit::ghost(ui, egui::Button::new(if app.vault.settings.list_view { "\u{E560}" } else { "\u{E2F0}" }).frame(false)).on_hover_text("Grid or list").clicked() {
                 app.vault.settings.list_view = !app.vault.settings.list_view;
                 app.save();
             }

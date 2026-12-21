@@ -130,7 +130,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     let u = url(f, p);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&u).monospace().size(12.0).color(pal::ACCENT()));
-                        if ui.small_button(icon::COPY).on_hover_text("Copy").clicked() {
+                        if crate::ui::small_button(ui, icon::COPY).on_hover_text("Copy").clicked() {
                             ui.ctx().copy_text(u.clone());
                         }
                     });

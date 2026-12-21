@@ -436,7 +436,6 @@ fn a_download_from_a_terminal_shows_its_progress() {
     assert!(seen(&s, "burrow-test.log →"));
 }
 
-#[cfg(windows)]
 #[test]
 fn a_watching_window_goes_beside_the_clock() {
     use crate::tray::{self, Act};
@@ -463,4 +462,85 @@ fn a_watching_window_goes_beside_the_clock() {
     tray::press(Act::Quit);
     s.pass(vec![]);
     assert!(s.commands.contains(&Cmd::Close), "{:?}", s.commands);
+}
+
+fn buttons(s: &Win) -> Vec<(String, egui::Rect)> {
+    s.nodes.iter().filter(|n| n.role() == egui::accesskit::Role::Button).filter_map(|n| n.bounds().map(|b| (n.label().unwrap_or_default().to_string(), egui::Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32))))).collect()
+}
+
+fn covered(s: &Win) -> Vec<String> {
+    let all = buttons(s);
+    let mut out = vec![];
+    for x in &s.seen {
+        for (name, r) in &all {
+            let own = r.expand(2.0).contains_rect(x.rect) || x.rect.expand(2.0).contains_rect(*r);
+            if !own && r.shrink(3.0).intersects(x.rect.shrink(3.0)) {
+                out.push(format!("{} / {name}", x.text));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn nothing_is_covered_in_a_small_window() {
+    use crate::services::{HostState, Listing, Service};
+    let mut s = at(Page::Services, &vault(), 0);
+    s.app.pages.server = "h0".into();
+    let one = Service { name: "shop".into(), status: "online".into(), running: true, cpu: Some(3.1), mem: Some(184_200_000), restarts: Some(0), ports: vec![crate::services::Listen { host: "127.0.0.1".into(), port: 3000 }], ..Default::default() };
+    s.app.pages.services.hub.hosts.lock().insert("h0".into(), HostState { listing: Some(Listing { pm2: Some(Ok(vec![one])), ..Default::default() }), at: Some(Instant::now()), ..Default::default() });
+    s.settle();
+    s.need("175.7 MB");
+    assert_eq!(covered(&s), [""; 0]);
+    assert_eq!(s.seen.iter().filter(|x| x.text.contains("PROD")).count(), 1);
+    s.app.page = Page::Inventory;
+    s.app.pages.inventory.history = Some(("h0".into(), vec![crate::inventory::Snapshot { at: "2026-12-14 09:12:00".into(), os: "Ubuntu".into(), ..Default::default() }; 12]));
+    s.settle();
+    s.need("Forget scans");
+    assert_eq!(covered(&s), [""; 0]);
+    let right = buttons(&s).iter().filter(|b| b.1.top() > 46.0).map(|b| b.1.right()).fold(0.0, f32::max);
+    assert!(right <= 820.0 - 12.0, "a button ends at {right}");
+}
+
+#[test]
+fn messages_do_not_cover_the_save_button() {
+    for i in 0..4 {
+        let mut s = at(Page::Hosts, &vault(), i);
+        s.app.edit_host("h1");
+        s.app.toast("The backup of the shop database failed because the server did not answer", false);
+        s.settle();
+        let toast = s.find("The backup of the shop").unwrap().rect;
+        let left = s.seen.iter().find(|x| x.text == "Edit server").unwrap().rect.left();
+        assert!(toast.right() < left, "size {i}: {toast:?} over the editor at {left}");
+    }
+}
+
+#[test]
+fn small_buttons_have_room_around_the_text() {
+    let mut s = at(Page::Backups, &vault(), 1);
+    s.settle();
+    let (name, r) = buttons(&s).into_iter().find(|b| b.0.contains("I have a recovery key")).unwrap();
+    assert!(r.height() >= 21.0, "{name} is {} high", r.height());
+}
+
+#[test]
+fn the_list_fits_beside_the_open_editor() {
+    let mut s = at(Page::Hosts, &vault(), 0);
+    s.app.edit_host("h1");
+    s.settle();
+    let edge = s.app.editor_left;
+    let over: Vec<String> = s.seen.iter().filter(|x| x.rect.top() > 46.0 && x.rect.left() < edge && x.rect.right() > edge - 4.0).map(|x| x.text.clone()).collect();
+    assert_eq!(over, [""; 0], "over the edge at {edge}");
+    let cut: Vec<String> = buttons(&s).into_iter().filter(|b| b.1.top() > 46.0 && b.1.left() < edge && b.1.right() > edge - 12.0).map(|b| b.0).collect();
+    assert_eq!(cut, [""; 0]);
+    s.need("Connections");
+    s.need("All groups");
+}
+
+#[test]
+fn search_marks_production() {
+    let mut s = at(Page::Snippets, &vault(), 1);
+    s.app.palette = Some(("server-0".into(), 0));
+    s.settle();
+    s.need("PROD");
 }

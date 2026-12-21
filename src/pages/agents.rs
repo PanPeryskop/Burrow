@@ -375,7 +375,7 @@ pub(super) fn agent_folders_card(app: &mut App, ui: &mut egui::Ui) {
         for f in &own {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove").clicked() {
+                    if crate::ui::small_button(ui, "Remove").clicked() {
                         remove = Some(f.clone());
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -387,7 +387,7 @@ pub(super) fn agent_folders_card(app: &mut App, ui: &mut egui::Ui) {
         for f in &other {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove").on_hover_text("Burrow then asks before an agent uses this folder").clicked() {
+                    if crate::ui::small_button(ui, "Remove").on_hover_text("Burrow then asks before an agent uses this folder").clicked() {
                         block = Some(f.clone());
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -399,7 +399,7 @@ pub(super) fn agent_folders_card(app: &mut App, ui: &mut egui::Ui) {
         for f in &app.vault.settings.agent.blocked_folders {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Allow again").clicked() {
+                    if crate::ui::small_button(ui, "Allow again").clicked() {
                         allow = Some(f.clone());
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {

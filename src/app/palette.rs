@@ -180,7 +180,7 @@ impl App {
                 sel = sel.min(items.len().saturating_sub(1));
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for (k, (title, sub, _)) in items.iter().enumerate() {
+                    for (k, (title, sub, item)) in items.iter().enumerate() {
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
                         if k != sel && !ui.is_rect_visible(rect) {
                             continue;
@@ -194,7 +194,10 @@ impl App {
                         let title_max_x = (rect.right() - sub_w - 22.0).max(rect.left() + 60.0);
                         let title_clip = Rect::from_min_max(rect.min, Pos2::new(title_max_x, rect.max.y)).intersect(ui.clip_rect());
                         let sub_clip = Rect::from_min_max(Pos2::new(title_max_x + 4.0, rect.min.y), rect.max).intersect(ui.clip_rect());
-                        ui.painter().with_clip_rect(title_clip).text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.0), pal::TEXT());
+                        let name = ui.painter().with_clip_rect(title_clip).text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.0), pal::TEXT());
+                        if matches!(item, Item::Connect(h) | Item::Sftp(h) if h.production) {
+                            ui.painter().with_clip_rect(title_clip).text(name.right_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, "PROD", egui::FontId::proportional(10.0), pal::DANGER());
+                        }
                         ui.painter().with_clip_rect(sub_clip).text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, sub, sub_font, pal::MUTED());
                         if resp.clicked() {
                             chosen = Some(k);

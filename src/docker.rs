@@ -272,7 +272,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                                 ui.label(RichText::new(service).color(pal::TEXT()));
                                 ui.label(RichText::new(status).size(12.0).color(pal::MUTED()));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if up && ui.small_button(format!("{}  Shell", icon::TERMINAL_WINDOW)).clicked() {
+                                    if up && crate::ui::small_button(ui, format!("{}  Shell", icon::TERMINAL_WINDOW)).clicked() {
                                         terminal = Some(container.clone());
                                     }
                                 });

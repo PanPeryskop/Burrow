@@ -251,9 +251,6 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
             let text = if loading { "Updating...".to_string() } else { format!("Updated {}", ago(at)) };
             ui.label(RichText::new(text).size(12.0).color(pal::MUTED()));
         }
-        if host.production {
-            kit::prod_badge(ui);
-        }
         if let Some(b) = &busy {
             ui.label(RichText::new(format!("{b}…")).size(12.5).color(pal::ACCENT()));
         } else if let Some((m, ok)) = &message {
@@ -388,7 +385,7 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                 let compact_cols = avail < 680.0;
                 let mut fixed = if usage { [90.0, 64.0, 90.0, 74.0, 420.0] } else { [90.0, 0.0, 0.0, 0.0, 290.0] };
                 if narrow {
-                    fixed[4] = if usage { if compact_cols { 180.0 } else { 240.0 } } else { 140.0 };
+                    fixed[4] = if usage { 240.0 } else { 140.0 };
                     if avail < 820.0 {
                         fixed[3] = 0.0;
                     }

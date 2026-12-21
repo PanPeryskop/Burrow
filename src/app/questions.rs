@@ -460,12 +460,13 @@ impl App {
             return;
         }
         let screen = ctx.content_rect();
+        let edge = if self.active == 0 && self.page == Page::Hosts && self.editor.is_some() { self.editor_left } else { screen.right() };
         let mut y = screen.bottom() - 16.0;
         let mut gone = None;
         let shown: Vec<Toast> = self.toasts.iter().rev().take(4).cloned().collect();
         for t in shown {
-            let r = egui::Area::new(egui::Id::unique(("toast", t.id))).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_BOTTOM).fixed_pos(Pos2::new(screen.right() - 16.0, y)).show(ctx, |ui| {
-                let wrap_w = (screen.width() - 90.0).clamp(180.0, 360.0);
+            let r = egui::Area::new(egui::Id::unique(("toast", t.id))).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_BOTTOM).fixed_pos(Pos2::new(edge - 16.0, y)).show(ctx, |ui| {
+                let wrap_w = (edge - 90.0).clamp(180.0, 360.0);
                 let g = ui.painter().layout(t.text.clone(), egui::FontId::proportional(13.5), Color32::WHITE, wrap_w);
                 let (r, resp) = ui.allocate_exact_size(g.size() + Vec2::new(46.0, 20.0), Sense::CLICK);
                 crate::a11y::announce(&resp, &t.text, !t.ok);

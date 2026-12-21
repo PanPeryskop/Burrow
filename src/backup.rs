@@ -584,10 +584,10 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         if app.vault.backup_lock.keys.is_empty() {
-            if ui.small_button("I have a recovery key").clicked() {
+            if crate::ui::small_button(ui, "I have a recovery key").clicked() {
                 app.pages.backups.lock_window = Some(LockWindow { turn_on: false, ..Default::default() });
             }
-        } else if ui.small_button(format!("{}  Recovery key", icon::KEY)).clicked() {
+        } else if crate::ui::small_button(ui, format!("{}  Recovery key", icon::KEY)).clicked() {
             app.pages.backups.lock_window = Some(LockWindow { key: app.vault.backup_lock.keys[0].clone(), ..Default::default() });
         }
     });
@@ -621,7 +621,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(RichText::new("Backing up...").size(12.0).color(pal::ACCENT()));
-                                if ui.small_button("Stop").clicked() {
+                                if crate::ui::small_button(ui, "Stop").clicked() {
                                     app.pages.backups.stop.send_replace(j.id.clone());
                                 }
                             });

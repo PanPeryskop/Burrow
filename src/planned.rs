@@ -158,7 +158,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
                     if ui.add_enabled(!busy, egui::Button::new("Do it").small()).clicked() {
                         go = Some(vec![i.id.clone()]);
                     }
-                    if ui.small_button(if st.open.contains(&i.id) { "Less" } else { "Details" }).clicked() {
+                    if crate::ui::small_button(ui, if st.open.contains(&i.id) { "Less" } else { "Details" }).clicked() {
                         toggle = Some(i.id.clone());
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {

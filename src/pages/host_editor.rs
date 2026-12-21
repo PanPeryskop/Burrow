@@ -194,7 +194,7 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
                     ui.add(kit::field(&mut h.mac).hint_text("MAC address, to wake it up").desired_width((w - 60.0).max(80.0)));
                     if ed.mac_job.running() {
                         ui.spinner();
-                    } else if ui.small_button("Find").on_hover_text("Ask the server for its network card address. Wake-on-LAN works for computers on your own network.").clicked() {
+                    } else if crate::ui::small_button(ui, "Find").on_hover_text("Ask the server for its network card address. Wake-on-LAN works for computers on your own network.").clicked() {
                         find_mac = true;
                     }
                 });

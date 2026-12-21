@@ -356,7 +356,7 @@ pub fn card(app: &mut crate::app::App, ui: &mut egui::Ui) {
         for p in shown {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{}  {}", egui_phosphor::regular::WARNING, p.text)).color(pal::WARN()));
-                if ui.small_button("Ignore").on_hover_text("Don't warn about this again").clicked() {
+                if crate::ui::small_button(ui, "Ignore").on_hover_text("Don't warn about this again").clicked() {
                     a.ignore.push(p.key.clone());
                     changed = true;
                 }
@@ -381,7 +381,7 @@ pub fn card(app: &mut crate::app::App, ui: &mut egui::Ui) {
             if !a.ignore.is_empty() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{} ignored", a.ignore.len())).size(12.5).color(pal::MUTED()));
-                    if ui.small_button("Warn about them again").clicked() {
+                    if crate::ui::small_button(ui, "Warn about them again").clicked() {
                         a.ignore.clear();
                         changed = true;
                     }

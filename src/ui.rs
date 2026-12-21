@@ -588,6 +588,16 @@ pub fn only_server(hosts: &[crate::model::Host]) -> String {
     }
 }
 
+pub fn small_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+        ui.spacing_mut().interact_size.y = 22.0;
+        ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.5));
+        ui.button(text)
+    })
+    .inner
+}
+
 pub fn tile(ui: &mut egui::Ui, size: Vec2, icon: &str, title: &str, text: &str, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.choice(egui::accesskit::Role::RadioButton, title, on).on_hover_cursor(egui::CursorIcon::PointingHand);

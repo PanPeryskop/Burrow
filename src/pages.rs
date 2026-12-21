@@ -110,6 +110,7 @@ pub fn vault(app: &mut App, ui: &mut egui::Ui) {
 
     if app.page == Page::Hosts && app.editor.is_some() {
         let editor_w = (ui.available_width() * 0.48).clamp(240.0, if compact { 330.0 } else { 360.0 });
+        app.editor_left = ui.max_rect().right() - editor_w;
         egui::Panel::right("host-editor")
             .exact_size(editor_w)
             .resizable(false)
@@ -175,7 +176,7 @@ fn hidden(app: &App, title: &str) -> bool {
 pub fn head(app: &mut App, ui: &mut egui::Ui, sub: &str, right: impl FnOnce(&mut App, &mut egui::Ui)) {
     let tabs = MENU[group_of(app.page)].2;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
+        ui.spacing_mut().item_spacing.x = if ui.available_width() < 440.0 { 0.0 } else { 16.0 };
         for (page, name) in tabs {
             let here = app.page == *page;
             if !here && hidden(app, name) {
@@ -207,8 +208,9 @@ pub fn one_server(app: &mut App) -> Option<Host> {
 
 pub fn server_bar(app: &mut App, ui: &mut egui::Ui, host: &Host) -> bool {
     let mut pick = host.id.clone();
-    kit::server_pick(ui, "one-server", 220.0, &app.vault.hosts, &mut pick);
-    crate::ui::menu_button(ui, format!("Open on this server  {}", egui_phosphor::regular::CARET_DOWN), |ui| {
+    let tight = ui.available_width() < 800.0;
+    kit::server_pick(ui, "one-server", if tight { 180.0 } else { 220.0 }, &app.vault.hosts, &mut pick);
+    crate::ui::menu_button(ui, format!("{}  {}", if tight { "Open" } else { "Open on this server" }, egui_phosphor::regular::CARET_DOWN), |ui| {
         ui.set_min_width(240.0);
         egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 190.0).max(200.0)).show(ui, |ui| host_actions(app, ui, host));
     });

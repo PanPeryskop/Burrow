@@ -437,10 +437,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                                 v.changed = true;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                if ui.small_button(icon::TRASH).on_hover_text("Delete").clicked() {
+                                if crate::ui::small_button(ui, icon::TRASH).on_hover_text("Delete").clicked() {
                                     v.delete = Some(i);
                                 }
-                                if ui.small_button(icon::PENCIL_SIMPLE).on_hover_text("Edit").clicked() {
+                                if crate::ui::small_button(ui, icon::PENCIL_SIMPLE).on_hover_text("Edit").clicked() {
                                     v.edit = Some((Some(i), when.clone(), command.clone()));
                                 }
                                 if ui.add_enabled(!v.run.running() && !v.root, egui::Button::new(icon::PLAY).small()).on_hover_text("Run it now and show the output").clicked() {
@@ -476,7 +476,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Running...");
-                    if ui.small_button("Stop waiting").on_hover_text("The task may keep running on the server").clicked() {
+                    if crate::ui::small_button(ui, "Stop waiting").on_hover_text("The task may keep running on the server").clicked() {
                         v.run.cancel();
                     }
                 });

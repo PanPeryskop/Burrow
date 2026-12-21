@@ -178,7 +178,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
             for (i, a) in s.addresses.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(a).monospace().size(12.5));
-                    if ui.small_button(icon::X).on_hover_text("Remove").clicked() {
+                    if crate::ui::small_button(ui, icon::X).on_hover_text("Remove").clicked() {
                         remove = Some(i);
                     }
                 });

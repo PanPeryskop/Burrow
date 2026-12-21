@@ -640,7 +640,7 @@ fn authorized_ui(app: &mut App, ui: &mut egui::Ui, h: &Host) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if used.as_deref() == Some(k.blob.as_str()) {
                             ui.label(RichText::new("Burrow logs in with this one").size(11.5).color(pal::MUTED()));
-                        } else if ui.small_button("Remove").clicked() {
+                        } else if crate::ui::small_button(ui, "Remove").clicked() {
                             app.pages.security.remove = Some((h.id.clone(), k.clone()));
                         }
                     });
@@ -722,12 +722,12 @@ fn update_all_ui(app: &mut App, ui: &mut egui::Ui) {
             if job.running() {
                 ui.spinner();
                 ui.label(RichText::new("one at a time, production servers last").size(12.0).color(pal::MUTED()));
-                if ui.small_button("Stop").on_hover_text("Servers that were not started yet are left alone").clicked() {
+                if crate::ui::small_button(ui, "Stop").on_hover_text("Servers that were not started yet are left alone").clicked() {
                     app.pages.security.stop_updates.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !job.running() && ui.small_button(icon::X).clicked() {
+                if !job.running() && crate::ui::small_button(ui, icon::X).clicked() {
                     app.pages.security.update_all = None;
                 }
             });

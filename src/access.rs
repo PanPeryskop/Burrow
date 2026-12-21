@@ -521,7 +521,7 @@ fn firewall_tab(ui: &mut egui::Ui, v: &mut View, a: &Access, busy: bool) -> Opti
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Running without a rule:").size(12.0).color(pal::MUTED()));
                 for p in shut {
-                    if ui.small_button(p.label()).on_hover_text("Fill in this port").clicked() {
+                    if crate::ui::small_button(ui, p.label()).on_hover_text("Fill in this port").clicked() {
                         v.rule.port = p.number.to_string();
                         v.rule.udp = p.udp;
                     }

@@ -211,19 +211,20 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
         if ui.add_enabled(!busy, kit::primary_button(&format!("{}  Scan now", icon::MAGNIFYING_GLASS))).clicked() {
             scan = true;
         }
-        if busy {
-            ui.spinner();
-            ui.label(RichText::new("Scanning, this takes a few seconds").size(12.5).color(pal::MUTED()));
-        } else if let Some(last) = history.last() {
-            ui.label(RichText::new(format!("Last scan {} · {} kept", crate::changes_page::when(&last.at), history.len())).size(12.5).color(pal::MUTED()));
-        }
-        if !history.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new("Forget scans").color(pal::DANGER()))).on_hover_text("Delete the saved scans of this server from this computer").clicked() {
-                    forget = true;
-                }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !history.is_empty() && ui.add(egui::Button::new(RichText::new("Forget scans").color(pal::DANGER()))).on_hover_text("Delete the saved scans of this server from this computer").clicked() {
+                forget = true;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let text = if busy {
+                    ui.spinner();
+                    "Scanning, this takes a few seconds".to_string()
+                } else {
+                    history.last().map(|last| format!("Last scan {} · {} kept", crate::changes_page::when(&last.at), history.len())).unwrap_or_default()
+                };
+                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(pal::MUTED())).truncate());
             });
-        }
+        });
     });
     if moved {
         app.pages.inventory.compare = None;
