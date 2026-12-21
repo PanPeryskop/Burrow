@@ -21,8 +21,9 @@ pub enum Page {
     Keychain,
     Forwarding,
     Snippets,
+    Scenarios,
     KnownHosts,
-    Logs,
+    Connections,
     Agents,
     Changes,
     AgentChat,
@@ -185,6 +186,8 @@ pub struct App {
     pub side_panel: bool,
     pub side_tab: u8,
     pub broadcast: bool,
+    moved_tab: Option<usize>,
+    pub downloads: Vec<crate::files::Transfer>,
     pub themes: Vec<term::Theme>,
     next_files_id: u64,
     pub pages: crate::pages::PageState,
@@ -299,6 +302,8 @@ impl App {
             side_panel: false,
             side_tab: 0,
             broadcast: false,
+            moved_tab: None,
+            downloads: vec![],
             themes: term::themes(),
             next_files_id: 1,
             pages: Default::default(),
@@ -845,7 +850,28 @@ fn make_drag_icon() -> Vec<u8> {
 }
 
 impl App {
+    fn beside_the_clock(&mut self, ctx: &egui::Context) {
+        use crate::tray::{self, Act};
+        if !tray::shown() {
+            return;
+        }
+        let act = tray::pressed();
+        let wanted = !self.shared.approvals.lock().is_empty() || crate::ask::open();
+        if act == Some(Act::Quit) {
+            let left = self.unfinished();
+            if left.is_empty() {
+                tray::leave();
+                return self.quit(ctx);
+            }
+            self.confirm = Some(crate::confirm::Ask::new("Close Burrow?", "These are still open or running:", "Close Burrow", crate::confirm::Act::Quit).items(left));
+        }
+        if act.is_some() || wanted {
+            tray::open_window(ctx);
+        }
+    }
+
     fn closing(&mut self, ctx: &egui::Context, locked: bool) {
+        self.beside_the_clock(ctx);
         let a = &self.vault.settings.alerts;
         let minimized = ctx.input(|i| i.viewport().minimized);
         let hold = match minimized {
@@ -853,7 +879,9 @@ impl App {
             None => !self.close_held,
         };
         let closing = !self.quitting && ctx.input(|i| i.viewport().close_requested());
-        let stays = a.enabled && a.keep_running && hold;
+        let watching = a.enabled && a.keep_running;
+        let tray = closing && watching && crate::tray::show(ctx);
+        let stays = watching && (tray || hold);
         if closing && !stays {
             let left = self.unfinished();
             if !left.is_empty() && !(locked && self.close_warned) {
@@ -868,7 +896,14 @@ impl App {
         if closing && stays {
             self.close_held = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(if tray { egui::ViewportCommand::Visible(false) } else { egui::ViewportCommand::Minimized(true) });
+            if tray {
+                self.close_held = false;
+            }
+            if tray && !self.hidden_note {
+                self.hidden_note = true;
+                crate::alerts::notify("Burrow keeps watching your servers", "It is beside the clock now. Click its icon to open it, right-click to quit.");
+            }
             if !self.hidden_note {
                 self.hidden_note = true;
                 crate::alerts::notify("Burrow keeps watching your servers", "It stays in the taskbar and tells you when something needs attention. Close it from the taskbar to quit.");
@@ -942,7 +977,15 @@ impl eframe::App for App {
                     };
                     f.ui(ui, &mut cx);
                 }
-                Tab::Term(_) => self.terminal_tab(ui, idx),
+                Tab::Term(_) => {
+                    crate::files::settle(&mut self.downloads);
+                    if !self.downloads.is_empty() {
+                        egui::Panel::bottom("terminal-downloads").exact_size(crate::files::transfers_height(&self.downloads, ui.available_height())).frame(egui::Frame::NONE).show(ui, |ui| {
+                            crate::files::transfer_list(ui, 0, &mut self.downloads);
+                        });
+                    }
+                    self.terminal_tab(ui, idx)
+                }
             }
         });
         for (t, ok) in toasts {

@@ -2,6 +2,17 @@ use super::*;
 
 const MOST_SERVERS: usize = 60;
 
+fn rank(title: &str, q: &str) -> u8 {
+    let title = title.trim_start_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    match title.find(q) {
+        Some(0) if title.len() == q.len() => 0,
+        Some(0) => 1,
+        Some(_) if title.contains(&format!(" {q}")) => 2,
+        Some(_) => 3,
+        None => 4,
+    }
+}
+
 impl App {
     pub(super) fn palette_ui(&mut self, ctx: &egui::Context) {
         let Some((mut q, mut sel)) = self.palette.take() else { return };
@@ -25,9 +36,13 @@ impl App {
                 items.push((format!("\u{E2DE} Connect to {}", h.target()), "quick connect".into(), Item::Quick(h)));
             }
         }
-        for h in self.vault.hosts.iter().filter(|h| h.matches(&q)).take(MOST_SERVERS) {
+        let mut hosts: Vec<&Host> = self.vault.hosts.iter().filter(|h| h.matches(&q)).collect();
+        hosts.sort_by(|a, b| b.last_connected.cmp(&a.last_connected));
+        for h in hosts.into_iter().take(MOST_SERVERS) {
             items.push((format!("\u{E3D0} {}", h.display_name()), h.target(), Item::Connect(h.clone())));
-            items.push((format!("\u{E24A} Files on {}", h.display_name()), "SFTP".into(), Item::Sftp(h.clone())));
+            if !q.trim().is_empty() {
+                items.push((format!("\u{E24A} Files on {}", h.display_name()), "SFTP".into(), Item::Sftp(h.clone())));
+            }
         }
         let ql = q.trim().to_lowercase();
         for w in self.vault.settings.workspaces.iter().filter(|w| !ql.is_empty() && (w.name.to_lowercase().contains(&ql) || "workspace".contains(&ql))) {
@@ -76,7 +91,7 @@ impl App {
                 }
             }
         }
-        for s in self.vault.snippets.iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q.to_lowercase())) {
+        for s in self.vault.snippets.iter().filter(|s| !ql.is_empty() && s.name.to_lowercase().contains(&q.to_lowercase())) {
             items.push((format!("\u{E860}  {}", s.name), "paste snippet into terminal".into(), Item::Saved(s.clone())));
         }
         if let Some(s) = self.active_session().filter(|s| s.local.is_none() && q.trim().len() >= 2) {
@@ -89,8 +104,9 @@ impl App {
             ("Keys", Page::Keychain),
             ("Tunnels (port forwarding)", Page::Forwarding),
             ("Snippets", Page::Snippets),
+            ("Scenarios", Page::Scenarios),
             ("Known servers", Page::KnownHosts),
-            ("Connection history", Page::Logs),
+            ("Connection history", Page::Connections),
             ("Apps", Page::Apps),
             ("Monitoring", Page::Monitor),
             ("Services (pm2, Docker, systemd)", Page::Services),
@@ -108,6 +124,9 @@ impl App {
             if q.is_empty() || name.to_lowercase().contains(&q.to_lowercase()) {
                 items.push((format!("\u{E272} {name}"), "open".into(), Item::Action(name, page)));
             }
+        }
+        if !ql.is_empty() {
+            items.sort_by_key(|i| if matches!(i.2, Item::Quick(_)) { 0 } else { rank(&i.0, &ql) });
         }
         let mut chosen: Option<usize> = None;
         let mut close = false;

@@ -122,17 +122,28 @@ impl App {
             n += 1;
         }
         let (vault, events, ctx) = (self.vault.clone(), self.shared.events.clone(), self.shared.ctx.clone());
-        self.toast(format!("Downloading {file}"), true);
+        let t = crate::files::Transfer::new(format!("{file} → {}", dir.display()));
+        let (prog, state) = (t.prog.clone(), t.state.clone());
+        self.downloads.push(t);
         self.shared.rt.spawn(async move {
-            let r = async {
+            let work = async {
                 let (conn, _) = crate::ssh::open_sftp(&host, &vault).await?;
-                crate::ssh::download(&conn.sftp, &remote, &local, &Default::default()).await
-            }
-            .await;
-            let (text, ok) = match r {
+                crate::transfer::download_file(&conn, &remote, &local, &prog).await
+            };
+            let stopped = async {
+                while !prog.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            };
+            let r = tokio::select! {
+                r = work => r,
+                _ = stopped => Err(anyhow::anyhow!("Cancelled")),
+            };
+            let (text, ok) = match &r {
                 Ok(()) => (format!("Saved {}", local.display()), true),
                 Err(e) => (format!("Could not download {file}: {e}"), false),
             };
+            *state.lock() = Some(r.map_err(|e| e.to_string()));
             let _ = events.send(AppEvent::Toast(text, ok));
             ctx.request_repaint();
         });

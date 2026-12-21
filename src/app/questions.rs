@@ -354,8 +354,7 @@ impl App {
         };
         if self.approval_seen.as_ref().map(|s| s.0) != Some(ask.id) {
             self.approval_seen = Some((ask.id, Instant::now()));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            crate::tray::open_window(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
         }
         if self.approval_aside == Some(ask.id) {
