@@ -17,6 +17,7 @@ pub enum UiRequest {
     Link(crate::links::Link, bool),
 }
 
+const LONGEST_REQUEST: usize = 16 * 1024 * 1024;
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(180);
 pub const REPEAT_MINUTES: u64 = 15;
 
@@ -30,6 +31,7 @@ pub enum Answer {
 
 #[derive(Clone)]
 pub struct Approval {
+    pub call: String,
     pub id: u64,
     pub tool: String,
     pub summary: String,
@@ -170,7 +172,7 @@ pub fn start_bridge(shared: Arc<Shared>) {
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let token = uuid::Uuid::new_v4().simple().to_string();
     let info = BridgeInfo { port, token: token.clone(), pid: std::process::id() };
-    let _ = crate::secure::write_private(&model::bridge_path(), serde_json::to_string(&info).unwrap_or_default().as_bytes());
+    let _ = crate::secure::write_private_atomic(&model::bridge_path(), serde_json::to_string(&info).unwrap_or_default().as_bytes());
     *shared.bridge_port.lock() = Some(port);
     std::thread::spawn(move || {
         let active = Arc::new(AtomicU64::new(0));
@@ -199,15 +201,19 @@ pub fn start_bridge(shared: Arc<Shared>) {
                 let mut reader = BufReader::new(stream);
                 loop {
                     let mut buf = Vec::new();
-                    let mut limited = (&mut reader).take(2 * 1024 * 1024 + 1);
+                    let mut limited = (&mut reader).take(LONGEST_REQUEST as u64 + 1);
                     let Ok(n) = limited.read_until(b'\n', &mut buf) else { break };
-                    if n == 0 || buf.len() > 2 * 1024 * 1024 {
+                    if n == 0 || buf.len() > LONGEST_REQUEST {
                         break;
                     }
                     let Ok(line) = String::from_utf8(buf) else { break };
                     let resp = match serde_json::from_str::<Value>(line.trim_end()) {
                         Ok(req) if req["token"].as_str() == Some(token.as_str()) => {
                             let method = req["method"].as_str().unwrap_or("").to_string();
+                            if method == "console_run" {
+                                crate::cli::run_in_window(&shared, &req["params"], reader, writer);
+                                return;
+                            }
                             match handle(&shared, &method, &req["params"]) {
                                 Ok(v) => json!({"ok": true, "result": v}),
                                 Err(e) => json!({"ok": false, "error": e.to_string()}),
@@ -302,6 +308,12 @@ pub fn wait_idle(s: &TermSession, before: u64, idle: Duration, timeout: Duration
     }
 }
 
+fn tell_when_locked(shared: &Shared) {
+    if shared.locked.load(Ordering::Relaxed) != UNLOCKED {
+        crate::alerts::notify("An AI agent waits for your answer", "Unlock Burrow to allow or deny it.");
+    }
+}
+
 fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
     let closed = shared.locked.load(Ordering::Relaxed) == LOCKED_WITHOUT_AGENTS;
     match method {
@@ -315,7 +327,30 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
             Ok(json!({}))
         }
         _ if closed => Err(anyhow!(LOCKED_TEXT)),
-        "vault_key" => Ok(json!(crate::vault_key::for_other_process()?)),
+        "agent_call" => Ok(shared.rt.block_on(crate::mcp::call_in_window(p))),
+        "agent_left" => {
+            crate::mcp::leave_window(p["session"].as_str().unwrap_or(""));
+            Ok(json!({}))
+        }
+        "cancel" => {
+            let call = p["call"].as_str().unwrap_or("");
+            crate::mcp::mark_cancelled(call);
+            shared.approvals.lock().retain(|a| a.call != call);
+            shared.ctx.request_repaint();
+            Ok(json!({}))
+        }
+        "confirm_identity" => {
+            tell_when_locked(shared);
+            let text = |k: &str| p[k].as_str().unwrap_or("").to_string();
+            let q = crate::ask::Question::NewServer { server: text("server"), key_type: text("key_type"), fingerprint: text("fingerprint") };
+            Ok(json!({"trusted": shared.rt.block_on(crate::ask::ask(q)).is_some()}))
+        }
+        "console_list" => {
+            if shared.locked.load(Ordering::Relaxed) != UNLOCKED {
+                bail!("Burrow is locked. Unlock its window first.");
+            }
+            Ok(json!(Vault::try_load()?.hosts.iter().map(|h| (h.display_name(), h.target())).collect::<Vec<_>>()))
+        }
         "status" => Ok(json!({
             "locked": shared.locked.load(Ordering::Relaxed) != UNLOCKED,
             "app": model::APP_NAME,
@@ -438,7 +473,10 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
             static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
             let id = NEXT_APPROVAL.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel();
+            tell_when_locked(shared);
+            let call = p["call"].as_str().unwrap_or("").to_string();
             shared.approvals.lock().push(Approval {
+                call: call.clone(),
                 id,
                 tool: p["tool"].as_str().unwrap_or("").to_string(),
                 summary: p["summary"].as_str().unwrap_or("").to_string(),
@@ -451,10 +489,13 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
                 reply: tx,
             });
             shared.ctx.request_repaint();
+            if crate::mcp::is_cancelled(&call) {
+                shared.approvals.lock().retain(|a| a.id != id);
+            }
             let answer = rx.recv_timeout(APPROVAL_WAIT).unwrap_or(Answer::Late);
             shared.approvals.lock().retain(|a| a.id != id);
             shared.ctx.request_repaint();
-            Ok(json!({"approved": matches!(answer, Answer::Once | Answer::Repeat), "repeat": answer == Answer::Repeat, "late": answer == Answer::Late}))
+            Ok(json!({"approved": matches!(answer, Answer::Once | Answer::Repeat), "repeat": answer == Answer::Repeat, "late": answer == Answer::Late, "locked": shared.locked.load(Ordering::Relaxed) != UNLOCKED}))
         }
         "notify" => {
             let m = p["message"].as_str().unwrap_or("").to_string();
@@ -466,6 +507,13 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
     }
 }
 
+pub fn late_text(locked: bool) -> &'static str {
+    if locked {
+        return "Burrow is locked, so the user could not see the question and nothing was done. Ask them to unlock Burrow and try again.";
+    }
+    "The user did not answer in time, so nothing was done. Ask them to look at the Burrow window and try again."
+}
+
 pub fn refuse_when_locked() -> Result<()> {
     if bridge_call("locked", json!({})).is_ok_and(|v| v.as_bool() == Some(true)) {
         bail!(LOCKED_TEXT);
@@ -475,14 +523,27 @@ pub fn refuse_when_locked() -> Result<()> {
 
 /// Client side, used by the MCP server process.
 pub fn bridge_call(method: &str, params: Value) -> Result<Value> {
+    bridge_call_for(method, params, Duration::from_secs(600))
+}
+
+pub fn bridge_open(method: &str, params: Value, wait: Option<Duration>) -> Result<std::net::TcpStream> {
     let s = std::fs::read_to_string(model::bridge_path())
         .map_err(|_| anyhow!("The Burrow window is not open. Start the app to use app_* tools (the other tools work without it)."))?;
     let info: BridgeInfo = serde_json::from_str(&s)?;
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", info.port))
         .map_err(|_| anyhow!("The Burrow window is not open (or was closed). Start the app to use app_* tools."))?;
-    stream.set_read_timeout(Some(Duration::from_secs(600)))?;
+    stream.set_read_timeout(wait)?;
     let req = json!({"token": info.token, "method": method, "params": params});
+    let req = req.to_string();
+    if req.len() > LONGEST_REQUEST {
+        bail!("This is too much at once ({} MB). Send a file with upload instead.", req.len() / (1024 * 1024));
+    }
     writeln!(stream, "{req}")?;
+    Ok(stream)
+}
+
+pub fn bridge_call_for(method: &str, params: Value, wait: Duration) -> Result<Value> {
+    let stream = bridge_open(method, params, Some(wait))?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
     let v: Value = serde_json::from_str(&line)?;

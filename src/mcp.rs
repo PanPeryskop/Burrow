@@ -9,6 +9,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -108,7 +109,7 @@ fn defs() -> Vec<ToolDef> {
         ToolDef { name: "move_path", desc: "Rename or move a file/folder on a server.", props: json!({"host": s(HOST), "from": s("Current path"), "to": s("New path")}), required: &["host", "from", "to"], need: FileWrite },
         ToolDef { name: "copy_path", desc: "Copy a file/folder to another place on the same server.", props: json!({"host": s(HOST), "from": s("Source path"), "to": s("Destination path")}), required: &["host", "from", "to"], need: FileWrite },
         ToolDef { name: "compress", desc: "Pack files/folders on a server into a .zip or .tar.gz.", props: json!({"host": s(HOST), "folder": s("Folder that contains the items"), "items": arr("Names inside that folder"), "archive": s("Archive file name, e.g. backup.zip or backup.tar.gz")}), required: &["host", "folder", "items", "archive"], need: FileWrite },
-        ToolDef { name: "extract", desc: "Unpack a .zip/.tar.gz/.tar.xz/.tar.bz2/.gz/.7z/.rar on a server into its folder.", props: json!({"host": s(HOST), "archive": s("Full path of the archive")}), required: &["host", "archive"], need: FileWrite },
+        ToolDef { name: "extract", desc: "Unpack a .zip/.tar.gz/.tar.xz/.tar.bz2/.gz/.7z/.rar on a server into a new folder next to it, named after the archive. Never replaces files that are already there.", props: json!({"host": s(HOST), "archive": s("Full path of the archive")}), required: &["host", "archive"], need: FileWrite },
         ToolDef { name: "set_permissions", desc: "chmod a file/folder on a server.", props: json!({"host": s(HOST), "path": s("Path"), "mode": s("Octal mode like 755 or 644"), "recursive": b("Apply inside folders too")}), required: &["host", "path", "mode"], need: FileWrite },
         ToolDef { name: "file_info", desc: "Size, type, dates and permissions of a path on a server (folders include total size).", props: json!({"host": s(HOST), "path": s("Path")}), required: &["host", "path"], need: Read },
         ToolDef { name: "search_files", desc: "Find files by name pattern and/or containing text under a folder on a server.", props: json!({"host": s(HOST), "folder": s("Where to search"), "name_pattern": s("Like *.log"), "contains": s("Text the file must contain"), "max_results": n("Default 200")}), required: &["host", "folder"], need: Read },
@@ -141,8 +142,9 @@ fn defs() -> Vec<ToolDef> {
     ]
 }
 
-pub fn tool_list() -> Vec<(&'static str, &'static str)> {
-    defs().into_iter().map(|d| (d.name, d.desc)).collect()
+pub fn tool_list() -> &'static [(&'static str, &'static str)] {
+    static LIST: std::sync::OnceLock<Vec<(&str, &str)>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| defs().into_iter().map(|d| (d.name, d.desc)).collect())
 }
 
 fn tools_json() -> Value {
@@ -186,13 +188,19 @@ impl Runner {
         self.0.need = def.need;
         self.0.rec.session.client = client.to_string();
         self.0.failed = false;
-        let r = self.0.perform(def, name, a, v).await;
+        let shown = if a["command"].is_string() { a.clone() } else { pinned(&v, name, a)? };
+        let r = self.0.perform(def, name, &shown, v).await;
         let r = match r {
             Ok(v) => self.finished(v).await,
             e => e,
         };
         model::agent_log(name, &format!("{} (planned, run by the user){}", summarize(name, a), r.as_ref().err().map(|e| format!(" \u{2192} {e}")).unwrap_or_default()), r.is_ok());
         r.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub async fn answer(&mut self, call: &str, name: &str, a: &Value) -> Value {
+        self.0.answer(call, name, a).await
     }
 
     #[cfg(test)]
@@ -216,85 +224,208 @@ impl Runner {
     }
 }
 
+static CANCELLED: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+pub fn mark_cancelled(call: &str) {
+    let mut all = CANCELLED.lock();
+    if all.len() > 1000 {
+        all.drain(..500);
+    }
+    all.push(call.into());
+}
+
+pub fn is_cancelled(call: &str) -> bool {
+    !call.is_empty() && CANCELLED.lock().iter().any(|c| c == call)
+}
+
+pub fn cancel(call: &str) {
+    mark_cancelled(call);
+    let _ = bridge_call("cancel", json!({"call": call}));
+}
+
+struct Desk {
+    used: std::time::Instant,
+    agent: Arc<tokio::sync::Mutex<Mcp>>,
+}
+
+static DESKS: Mutex<Option<HashMap<String, Desk>>> = Mutex::new(None);
+const DESK_IDLE: Duration = Duration::from_secs(12 * 3600);
+
+pub async fn call_in_window(p: &Value) -> Value {
+    let text = |k: &str| p[k].as_str().unwrap_or("").to_string();
+    let agent = {
+        let mut desks = DESKS.lock();
+        let desks = desks.get_or_insert_with(HashMap::new);
+        desks.retain(|_, d| d.used.elapsed() < DESK_IDLE || Arc::strong_count(&d.agent) > 1);
+        let desk = desks.entry(text("session")).or_insert_with(|| Desk { used: std::time::Instant::now(), agent: Arc::new(tokio::sync::Mutex::new(Mcp::new())) });
+        desk.used = std::time::Instant::now();
+        desk.agent.clone()
+    };
+    let mut agent = agent.lock().await;
+    agent.rec.session.client = text("client").chars().take(40).collect();
+    agent.folder = p["folder"].as_str().map(Into::into);
+    ssh::quietly(ssh::for_agent(agent.answer(&text("call"), &text("tool"), &p["args"]))).await
+}
+
+pub fn leave_window(session: &str) {
+    if let Some(desks) = DESKS.lock().as_mut() {
+        desks.remove(session);
+    }
+}
+
+fn ask_window(session: &str, call: &str, client: &str, tool: &str, args: &Value) -> Value {
+    let mut args = args.clone();
+    if let Some(p) = args["local_path"].as_str().filter(|p| !p.is_empty() && !p.starts_with('~')).and_then(|p| std::path::absolute(p).ok()) {
+        args["local_path"] = json!(p.to_string_lossy());
+    }
+    let asked = json!({"session": session, "call": call, "client": client, "tool": tool, "args": args, "folder": std::env::current_dir().ok()});
+    crate::shared::bridge_call_for("agent_call", asked, Duration::from_secs(LONGEST + 1800)).unwrap_or_else(|e| {
+        let text = if bridge_call("locked", json!({})).is_err() { "Burrow is locked. Ask the user to open the Burrow window and type the master password first.".to_string() } else { e.to_string() };
+        json!({"content": [{"type": "text", "text": format!("Error: {text}")}], "isError": true})
+    })
+}
+
 pub fn serve() {
-    crate::ssh::quiet_everywhere();
+    crate::ssh::agent_process();
+    serve_on(std::io::BufReader::new(std::io::stdin()), std::io::stdout());
+}
+
+struct Work {
+    id: Value,
+    call: String,
+    tool: String,
+    args: Value,
+}
+
+pub fn serve_on(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static) {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let mut m = Mcp::new();
-    let helper = std::env::var_os("BURROW_AI_HELPER").is_some();
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = writeln!(stdout, "{}", json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}}));
-                let _ = stdout.flush();
-                continue;
-            }
-        };
-        let id = req.get("id").cloned();
-        let method = req["method"].as_str().unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or(json!({}));
-        let result: Option<Result<Value, (i64, String)>> = match method {
-            "initialize" => {
-                let ver = params["protocolVersion"].as_str().unwrap_or("2025-06-18").to_string();
-                if let Some(c) = params["clientInfo"]["title"].as_str().or(params["clientInfo"]["name"].as_str()).filter(|c| !c.trim().is_empty()) {
-                    m.rec.session.client = pretty_client(c);
-                }
-                Some(Ok(json!({
-                    "protocolVersion": ver,
-                    "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "burrow", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Burrow manages SSH servers saved by the user. Start with list_hosts. Use run_command for one-off commands, the file tools for SFTP, and app_* tools to work in visible terminal tabs while the Burrow window is open. Respect permission errors: the user controls them in the app under Agents > Access."
-                })))
-            }
-            "notifications/initialized" | "initialized" => None,
-            "ping" => Some(Ok(json!({}))),
-            "tools/list" => Some(Ok(json!({"tools": if helper { json!([]) } else { tools_json() }}))),
-            "tools/call" if helper => Some(Ok(json!({"content": [{"type": "text", "text": "Burrow's tools are switched off for the terminal AI helper."}], "isError": true}))),
-            "tools/call" => {
-                let name = params["name"].as_str().unwrap_or("").to_string();
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let r = rt.block_on(m.call(&name, &args));
-                let summary = summarize(&name, &args);
-                Some(Ok(match r {
-                    Ok(v) => {
-                        model::agent_log(&name, &summary, true);
-                        let text = match v {
-                            Value::String(s) => s,
-                            other => serde_json::to_string_pretty(&other).unwrap_or_default(),
-                        };
-                        json!({"content": [{"type": "text", "text": clip(&text, 120_000)}], "isError": false})
-                    }
-                    Err(e) => {
-                        model::agent_log(&name, &format!("{summary} → {e}"), false);
-                        json!({"content": [{"type": "text", "text": format!("Error: {e}")}], "isError": true})
-                    }
-                }))
-            }
-            "resources/list" => Some(Ok(json!({"resources": []}))),
-            "prompts/list" => Some(Ok(json!({"prompts": []}))),
-            _ => {
-                if id.is_none() {
-                    None
-                } else {
-                    Some(Err((-32601, format!("Method not found: {method}"))))
+    let session = model::new_id();
+    let output = Arc::new(Mutex::new(output));
+    let client = Arc::new(Mutex::new(m.rec.session.client.clone()));
+    let calls: Arc<Mutex<HashMap<String, String>>> = Default::default();
+    let (tx, work) = std::sync::mpsc::channel::<Work>();
+    {
+        let (output, client, calls) = (output.clone(), client.clone(), calls.clone());
+        std::thread::spawn(move || {
+            for line in input.lines().map_while(std::result::Result::ok).filter(|l| !l.trim().is_empty()) {
+                if let Some(reply) = take_line(&line, &client, &calls, &tx) {
+                    say(&output, &reply);
                 }
             }
-        };
-        if let (Some(id), Some(r)) = (id, result) {
-            let msg = match r {
-                Ok(v) => json!({"jsonrpc": "2.0", "id": id, "result": v}),
-                Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
-            };
-            let _ = writeln!(stdout, "{msg}");
-            let _ = stdout.flush();
-        }
+        });
     }
+    for w in work {
+        if !is_cancelled(&w.call) {
+            let name = client.lock().clone();
+            let r = if crate::vault_key::has_master_password() {
+                ask_window(&session, &w.call, &name, &w.tool, &w.args)
+            } else {
+                m.rec.session.client = name;
+                rt.block_on(ssh::for_agent(m.answer(&w.call, &w.tool, &w.args)))
+            };
+            if !is_cancelled(&w.call) {
+                say(&output, &json!({"jsonrpc": "2.0", "id": w.id, "result": r}));
+            }
+        }
+        calls.lock().remove(&w.id.to_string());
+    }
+    let _ = bridge_call("agent_left", json!({"session": session}));
+}
+
+fn say(output: &Mutex<impl Write>, reply: &Value) {
+    let mut o = output.lock();
+    let _ = writeln!(o, "{reply}");
+    let _ = o.flush();
+}
+
+fn take_line(line: &str, client: &Mutex<String>, calls: &Mutex<HashMap<String, String>>, work: &std::sync::mpsc::Sender<Work>) -> Option<Value> {
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}})),
+    };
+    let id = req.get("id").cloned();
+    let params = &req["params"];
+    let helper = std::env::var_os("BURROW_AI_HELPER").is_some();
+    let result = match req["method"].as_str().unwrap_or("") {
+        "initialize" => {
+            if let Some(c) = params["clientInfo"]["title"].as_str().or(params["clientInfo"]["name"].as_str()).filter(|c| !c.trim().is_empty()) {
+                *client.lock() = pretty_client(c);
+            }
+            json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "burrow", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "Burrow manages SSH servers saved by the user. Start with list_hosts. Use run_command for one-off commands, the file tools for SFTP, and app_* tools to work in visible terminal tabs while the Burrow window is open. Respect permission errors: the user controls them in the app under Agents > Access."
+            })
+        }
+        "notifications/cancelled" => {
+            let call = calls.lock().get(&params["requestId"].to_string()).cloned();
+            if let Some(call) = call {
+                cancel(&call);
+            }
+            return None;
+        }
+        "tools/call" if helper => json!({"content": [{"type": "text", "text": "Burrow's tools are switched off for the terminal AI helper."}], "isError": true}),
+        "tools/call" => {
+            let id = id?;
+            let call = model::new_id();
+            calls.lock().insert(id.to_string(), call.clone());
+            let args = params.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or(json!({}));
+            let _ = work.send(Work { id, call, tool: params["name"].as_str().unwrap_or("").into(), args });
+            return None;
+        }
+        "tools/list" => json!({"tools": if helper { json!([]) } else { tools_json() }}),
+        "ping" => json!({}),
+        "resources/list" => json!({"resources": []}),
+        "prompts/list" => json!({"prompts": []}),
+        method => return id.filter(|_| !method.starts_with("notifications/")).map(|id| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Method not found: {method}")}})),
+    };
+    id.map(|id| json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+const LONGEST: u64 = 3600;
+
+fn seconds(a: &Value) -> u64 {
+    a["timeout_secs"].as_u64().unwrap_or(120).clamp(1, LONGEST)
+}
+
+fn secret_in(name: &str, a: &Value) -> Option<String> {
+    let private = |k: &str| a[k].as_str().filter(|p| model::remote_private(p)).map(String::from);
+    let whole = |k: &str| {
+        a[k].as_str().map(|p| p.trim().trim_end_matches('/')).filter(|p| matches!(*p, "" | "." | "~" | "/root" | "/home" | "/etc") || p.strip_prefix("/home/").is_some_and(|r| !r.contains('/'))).map(|p| if p.is_empty() { "/".into() } else { p.to_string() })
+    };
+    match name {
+        "read_file" => private("path"),
+        "download" => private("remote_path").or_else(|| whole("remote_path")),
+        "copy_path" | "move_path" => private("from"),
+        "compress" => private("folder").or_else(|| str_list(a, "items").into_iter().find(|p| model::remote_private(p))),
+        "search_files" if !a["contains"].as_str().unwrap_or("").is_empty() => private("folder").or_else(|| private("name_pattern")),
+        _ => commands_in(name, a).iter().flat_map(|c| c.split(|c: char| c.is_whitespace() || "\"'`;|&<>()=:,{}".contains(c)).map(String::from).collect::<Vec<_>>()).find(|w| model::remote_private(w)),
+    }
+}
+
+fn pinned(v: &Vault, name: &str, a: &Value) -> Result<Value> {
+    let mut a = a.clone();
+    if name == "run_snippet" {
+        let sn = v.find_snippet(arg(&a, "snippet")?).ok_or_else(|| anyhow!("No such snippet"))?;
+        a["command"] = json!(snippet_command(sn, &a)?);
+    }
+    Ok(a)
+}
+
+fn search_cmd(folder: &str, name: &str, text: &str, most: u64) -> String {
+    let q = ssh::shell_quote;
+    let mut cmd = format!("find {} ", ssh::operand(folder));
+    if !name.is_empty() {
+        cmd.push_str(&format!("-name {} ", q(name)));
+    }
+    cmd.push_str("-type f ");
+    if !text.is_empty() {
+        cmd.push_str(&format!("-exec grep -l -I -F -- {} {{}} + ", q(text)));
+    }
+    cmd.push_str(&format!("2>/dev/null | head -n {most}"));
+    cmd
 }
 
 fn pretty_client(c: &str) -> String {
@@ -385,6 +516,8 @@ fn exec_text(r: &ssh::ExecResult) -> String {
 }
 
 struct Mcp {
+    call: String,
+    folder: Option<std::path::PathBuf>,
     failed: bool,
     conns: HashMap<String, Arc<SshHandle>>,
     sftps: HashMap<String, Arc<SftpConn>>,
@@ -411,6 +544,26 @@ fn touches_production(name: &str, need: Need, a: &Value) -> bool {
 
 fn never_repeats(name: &str) -> bool {
     name.starts_with("delete_") || matches!(name, "app_remove" | "forget_known_host" | "update_host")
+}
+
+const ENTER_KEYS: [&str; 4] = ["enter", "ctrl-j", "ctrl-m", "ctrl-o"];
+const RECALL_KEYS: [&str; 9] = ["up", "down", "tab", "ctrl-r", "ctrl-n", "ctrl-p", "ctrl-s", "ctrl-x", "ctrl-y"];
+
+fn presses(a: &Value, keys: &[&str]) -> bool {
+    a["keys"].as_array().is_some_and(|k| k.iter().filter_map(Value::as_str).any(|k| keys.contains(&k.to_lowercase().as_str())))
+}
+
+fn runs_line(a: &Value) -> bool {
+    a["enter"].as_bool() == Some(true) || presses(a, &ENTER_KEYS) || a["text"].as_str().is_some_and(|t| t.contains(['\n', '\r', '\u{0f}']))
+}
+
+fn runs_unseen_line(a: &Value) -> bool {
+    let unseen = |c: char| c.is_control() && !matches!(c, '\n' | '\r');
+    runs_line(a) && (presses(a, &RECALL_KEYS) || a["text"].as_str().is_some_and(|t| t.contains(unseen)))
+}
+
+fn in_folder(folder: &str, command: &str) -> String {
+    format!("cd -- {} || exit 1\n{command}", ssh::shell_quote(folder))
 }
 
 fn is_risky(name: &str, a: &Value) -> bool {
@@ -469,9 +622,7 @@ fn commands_in(name: &str, a: &Value) -> Vec<String> {
         }
         "app_send_input" => v.push(format!("{}{}", a["typed_before"].as_str().unwrap_or(""), a["text"].as_str().unwrap_or(""))),
         "run_snippet" => {
-            if let Some(sn) = a["snippet"].as_str().and_then(|r| Vault::load().find_snippet(r).cloned()) {
-                v.push(snippet_command(&sn, a).unwrap_or(sn.command));
-            }
+            v.extend(a["command"].as_str().map(String::from));
         }
         _ => {}
     }
@@ -496,6 +647,9 @@ fn snippet_command(sn: &crate::model::Snippet, a: &Value) -> Result<String> {
 
 fn danger_reasons(name: &str, a: &Value) -> Vec<&'static str> {
     let mut out = vec![];
+    if name == "app_send_input" && runs_unseen_line(a) {
+        out.push("Runs a line that Burrow can't read before it starts");
+    }
     for c in commands_in(name, a) {
         for r in crate::danger::check(&c) {
             if !out.contains(&r) {
@@ -513,12 +667,12 @@ struct Asking {
     repeat: bool,
 }
 
-fn ask_user(name: &str, a: &Value, ask: &Asking) -> Result<bool> {
-    let details = json!({"tool": name, "summary": visible(&summarize(name, a)), "details": approval_details(a), "warning": ask.warning, "hosts": ask.hosts, "production": ask.production, "repeat": ask.repeat});
+fn ask_user(call: &str, name: &str, a: &Value, ask: &Asking) -> Result<bool> {
+    let details = json!({"call": call, "tool": name, "summary": visible(&summarize(name, a)), "details": approval_details(a), "warning": ask.warning, "hosts": ask.hosts, "production": ask.production, "repeat": ask.repeat});
     let r = tokio::task::block_in_place(|| bridge_call("approve", details))
         .map_err(|_| anyhow!("The user wants to approve this action in Burrow, but the Burrow window is not open. Ask them to open it and try again."))?;
     if r["late"].as_bool() == Some(true) {
-        bail!("The user did not answer in time, so nothing was done. Ask them to look at the Burrow window and try again.");
+        bail!("{}", crate::shared::late_text(r["locked"].as_bool() == Some(true)));
     }
     if r["approved"].as_bool() != Some(true) {
         bail!("The user declined this action in Burrow.");
@@ -551,7 +705,7 @@ fn level_for(v: &Vault, hosts: &[Host]) -> ConfirmLevel {
 
 impl Mcp {
     fn new() -> Mcp {
-        Mcp { conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need: Need::Read, rec: crate::undo::Recorder::new(), repeat: HashMap::new(), failed: false }
+        Mcp { call: String::new(), folder: std::env::current_dir().ok(), conns: HashMap::new(), sftps: HashMap::new(), jobs: HashMap::new(), need: Need::Read, rec: crate::undo::Recorder::new(), repeat: HashMap::new(), failed: false }
     }
 
     fn check(&self, v: &Vault, need: Need) -> Result<()> {
@@ -587,7 +741,7 @@ impl Mcp {
 
     fn may_use(&self, h: &Host, limits: &Host) -> Result<()> {
         if !limits.agent_access {
-            bail!("The user has blocked agents from using “{}”.", h.display_name());
+            bail!("Agents may not use “{}”. The user can allow it in Burrow under Agents > Access.", h.display_name());
         }
         if limits.agent_read_only && self.need != Need::Read {
             bail!("The user lets agents only look at “{}” (read only): listing and reading files work, changes and commands don't.", h.display_name());
@@ -633,7 +787,7 @@ impl Mcp {
             _ => None,
         };
         let Some(path) = path.filter(|p| !p.is_empty()) else { return Ok(None) };
-        match model::local_access(std::path::Path::new(&path), &model::agent_folders(v), dirs::home_dir().as_deref()) {
+        match model::agent_local_access(v, std::path::Path::new(&path), self.folder.as_deref(), dirs::home_dir().as_deref()) {
             model::LocalAccess::Allowed => Ok(None),
             model::LocalAccess::Ask(why) => Ok(Some(why)),
             model::LocalAccess::Never(why) => bail!("{why}"),
@@ -642,9 +796,9 @@ impl Mcp {
 
     fn confirm(&mut self, v: &Vault, need: Need, name: &str, a: &Value) -> Result<bool> {
         let outside = self.local_warning(v, name, a)?;
-        let typing = name == "app_send_input" && (a["enter"].as_bool() == Some(true) || a["keys"].as_array().is_some_and(|k| k.iter().any(|k| k.as_str().is_some_and(|k| k.eq_ignore_ascii_case("enter")))));
+        let secret = secret_in(name, a).filter(|_| !v.settings.agent.allow_secrets).map(|p| format!("Uses {p}, which can hold passwords or keys"));
         let mut seen = a.clone();
-        if typing {
+        if name == "app_send_input" && runs_line(a) {
             let line = tokio::task::block_in_place(|| bridge_call("read_terminal", json!({"session_id": a["session_id"]}))).ok().and_then(|r| r["input_line"].as_str().map(crate::danger::strip_prompt));
             seen["typed_before"] = json!(line.unwrap_or_default());
         }
@@ -652,18 +806,35 @@ impl Mcp {
         let production = hosts.iter().any(|h| h.production) && touches_production(name, need, a);
         let mut reasons: Vec<String> = danger_reasons(name, &seen).into_iter().map(String::from).collect();
         let key = format!("{name}|{}", hosts.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(","));
-        let repeat = reasons.is_empty() && outside.is_none() && !never_repeats(name) && !hosts.is_empty();
+        let repeat = reasons.is_empty() && outside.is_none() && secret.is_none() && !never_repeats(name) && !hosts.is_empty();
         self.repeat.retain(|_, until| *until > std::time::Instant::now());
-        let wanted = needs_confirm(level_for(v, &hosts), need, name, &seen) || production || outside.is_some();
+        let wanted = needs_confirm(level_for(v, &hosts), need, name, &seen) || production || outside.is_some() || secret.is_some();
         if !wanted || (repeat && self.repeat.contains_key(&key)) {
             return Ok(false);
         }
         reasons.extend(outside);
+        reasons.extend(secret);
         let ask = Asking { warning: reasons.join(" · "), hosts: hosts.iter().map(|h| h.display_name()).collect::<Vec<_>>().join(", "), production, repeat };
-        if ask_user(name, a, &ask)? && repeat {
+        let answer = ask_user(&self.call, name, a, &ask);
+        self.still_wanted()?;
+        if answer? && repeat {
             self.repeat.insert(key, std::time::Instant::now() + Duration::from_secs(crate::shared::REPEAT_MINUTES * 60));
         }
         Ok(true)
+    }
+
+    fn still_wanted(&self) -> Result<()> {
+        if is_cancelled(&self.call) {
+            bail!("The agent cancelled this call, so nothing was done.");
+        }
+        Ok(())
+    }
+
+    fn no_hidden_secret(&self, v: &Vault, asked: &str, real: &str) -> Result<()> {
+        if !v.settings.agent.allow_secrets && model::remote_private(real) && !model::remote_private(asked) {
+            bail!("{asked} leads to {real}, which can hold passwords or keys. Ask for {real} directly, then the user can decide.");
+        }
+        Ok(())
     }
 
     fn remember(&self, host: &Host, known: Option<model::KnownHost>, kind: &str) {
@@ -693,10 +864,29 @@ impl Mcp {
             }
         }
         let c = ssh::connect(host, v).await?;
+        self.keep(host, v, c)
+    }
+
+    async fn ssh_many(&mut self, hosts: &[Host], v: &Vault) -> Vec<Result<Arc<SshHandle>>> {
+        let open: Vec<_> = hosts.iter().map(|h| self.conns.get(&ssh::login_key(h)).filter(|c| !c.is_closed()).cloned()).collect();
+        let made = futures::future::join_all(hosts.iter().zip(&open).map(|(h, o)| async move { if o.is_some() { None } else { Some(ssh::connect(h, v).await) } })).await;
+        hosts
+            .iter()
+            .zip(open)
+            .zip(made)
+            .map(|((h, open), made)| match (open, made) {
+                (Some(c), _) => Ok(c),
+                (None, Some(c)) => self.keep(h, v, c?),
+                (None, None) => bail!("not connected"),
+            })
+            .collect()
+    }
+
+    fn keep(&mut self, host: &Host, v: &Vault, c: ssh::Conn) -> Result<Arc<SshHandle>> {
         self.refuse_twin(v, host, &c.new_known)?;
         self.remember(host, c.new_known, "Agent command");
         let h = Arc::new(c.handle);
-        self.conns.insert(key, h.clone());
+        self.conns.insert(ssh::login_key(host), h.clone());
         Ok(h)
     }
 
@@ -728,6 +918,25 @@ impl Mcp {
         Ok(r.stdout)
     }
 
+    async fn answer(&mut self, call: &str, name: &str, args: &Value) -> Value {
+        self.call = call.into();
+        let summary = summarize(name, args);
+        match self.call(name, args).await {
+            Ok(v) => {
+                model::agent_log(name, &summary, true);
+                let text = match v {
+                    Value::String(s) => s,
+                    other => serde_json::to_string_pretty(&other).unwrap_or_default(),
+                };
+                json!({"content": [{"type": "text", "text": clip(&text, 120_000)}], "isError": false})
+            }
+            Err(e) => {
+                model::agent_log(name, &format!("{summary} \u{2192} {e}"), false);
+                json!({"content": [{"type": "text", "text": format!("Error: {e}")}], "isError": true})
+            }
+        }
+    }
+
     async fn call(&mut self, name: &str, a: &Value) -> Result<Value> {
         let def = defs().into_iter().find(|d| d.name == name).ok_or_else(|| anyhow!("Unknown tool {name}"))?;
         if crate::vault_key::has_master_password() {
@@ -736,6 +945,7 @@ impl Mcp {
         let mut v = Vault::try_load()?;
         self.check(&v, def.need)?;
         self.need = def.need;
+        let a = &pinned(&v, name, a)?;
         if v.settings.agent.dry_run && waits_for_the_user(name, def.need, a) {
             return self.plan(&v, name, a);
         }
@@ -743,6 +953,7 @@ impl Mcp {
             v = Vault::try_load()?;
             self.check(&v, def.need)?;
         }
+        self.still_wanted()?;
         self.perform(def, name, a, v).await
     }
 
@@ -819,6 +1030,11 @@ impl Mcp {
         let v = Vault::load();
         let Some(host) = v.host_by_id(&change.host_id).cloned() else { return };
         for step in &mut change.steps {
+            if let crate::undo::Step::Snapshot { path, after, .. } = step {
+                if let Ok(h) = self.ssh(&host, &v).await {
+                    *after = crate::undo::fingerprint(&h, path).await;
+                }
+            }
             if let crate::undo::Step::RemoveNew { dir, before, created } = step {
                 if let Ok(c) = self.sftp(&host, &v).await {
                     if let Ok(now) = ssh::list_dir(&c.sftp, dir).await {
@@ -848,7 +1064,7 @@ impl Mcp {
                 Ok(j)
             }
             "add_host" | "update_host" => {
-                let mut h = if name == "add_host" { Host::default() } else { self.host(&v, arg(a, "host")?)? };
+                let mut h = if name == "add_host" { Host { agent_access: true, ..Default::default() } } else { self.host(&v, arg(a, "host")?)? };
                 if name == "update_host" {
                     keeps_limits(&v, &h)?;
                 }
@@ -1091,7 +1307,7 @@ fn check_session_access(v: &Vault, a: &Value, need: Need, call: &dyn Fn(&'static
     match s["host_id"].as_str().and_then(|hid| v.host_by_id(hid)) {
         Some(h) if limited(v, h).agent_access && limited(v, h).agent_read_only && need != Need::Read => bail!("The user lets agents only look at “{}” (read only).", h.display_name()),
         Some(h) if limited(v, h).agent_access => Ok(()),
-        Some(h) => bail!("The user has blocked agents from using “{}”.", h.display_name()),
+        Some(h) => bail!("Agents may not use “{}”. The user can allow it in Burrow under Agents > Access.", h.display_name()),
         None => bail!("This terminal is on a host that isn't saved in the vault; agents can only use terminals on saved hosts."),
     }
 }
@@ -1412,7 +1628,6 @@ impl Mcp {
                     let conn = self.sftp(&h, v).await?;
                     let before = ssh::list_dir(&conn.sftp, &dir).await?.into_iter().map(|e| e.name).collect();
                     c.steps.push(Step::RemoveNew { dir, before, created: None });
-                    c.note = "Files the archive overwrote are not brought back.".into();
                 }
                 "set_permissions" => {
                     let h = host.clone().ok_or_else(|| anyhow!("no host"))?;
@@ -1476,9 +1691,9 @@ impl Mcp {
                 let h = self.host(v, arg(a, "host")?)?;
                 let mut cmd = arg(a, "command")?.to_string();
                 if let Some(cwd) = opt(a, "cwd").filter(|s| !s.is_empty()) {
-                    cmd = format!("cd {} && {cmd}", q(&cwd));
+                    cmd = in_folder(&cwd, &cmd);
                 }
-                let secs = a["timeout_secs"].as_u64().unwrap_or(120);
+                let secs = seconds(a);
                 let handle = self.ssh(&h, v).await?;
                 let stdin = opt(a, "stdin");
                 let r = ssh::exec(&handle, &cmd, Duration::from_secs(secs), stdin.as_deref().map(|s| s.as_bytes())).await?;
@@ -1487,8 +1702,7 @@ impl Mcp {
             }
             "run_command_on_many" | "run_snippet" => {
                 let (cmd, refs) = if name == "run_snippet" {
-                    let sn = v.find_snippet(arg(a, "snippet")?).cloned().ok_or_else(|| anyhow!("No such snippet"))?;
-                    (snippet_command(&sn, a)?, str_list(a, "hosts"))
+                    (arg(a, "command")?.to_string(), str_list(a, "hosts"))
                 } else {
                     let mut refs = str_list(a, "hosts");
                     if let Some(g) = opt(a, "group") {
@@ -1499,17 +1713,18 @@ impl Mcp {
                 if refs.is_empty() {
                     bail!("Give hosts (or a group)");
                 }
-                let secs = a["timeout_secs"].as_u64().unwrap_or(120);
+                let secs = seconds(a);
                 let mut tasks = vec![];
+                let mut hosts = vec![];
                 for r in refs {
-                    let h = match self.host(v, &r) {
-                        Ok(h) => h,
-                        Err(e) => {
-                            tasks.push((r.clone(), None, Some(e.to_string())));
-                            continue;
-                        }
-                    };
-                    match self.ssh(&h, v).await {
+                    match self.host(v, &r) {
+                        Ok(h) => hosts.push(h),
+                        Err(e) => tasks.push((r.clone(), None, Some(e.to_string()))),
+                    }
+                }
+                let links = self.ssh_many(&hosts, v).await;
+                for (h, link) in hosts.into_iter().zip(links) {
+                    match link {
                         Ok(handle) => {
                             let cmd = cmd.clone();
                             let jh = tokio::spawn(async move { ssh::exec(&handle, &cmd, Duration::from_secs(secs), None).await });
@@ -1600,6 +1815,8 @@ impl Mcp {
                 let h = self.host(v, arg(a, "host")?)?;
                 let c = self.sftp(&h, v).await?;
                 let path = arg(a, "path")?.to_string();
+                let real = c.sftp.canonicalize(path.clone()).await.unwrap_or_default();
+                self.no_hidden_secret(v, &path, &real)?;
                 let max = a["max_bytes"].as_u64().unwrap_or(200_000) as usize;
                 use tokio::io::AsyncReadExt;
                 // Read at most max_bytes: a multi-GB log must not be pulled into memory.
@@ -1650,6 +1867,8 @@ impl Mcp {
                 let h = self.host(v, arg(a, "host")?)?;
                 let c = self.sftp(&h, v).await?;
                 let remote = arg(a, "remote_path")?.to_string();
+                let real = c.sftp.canonicalize(remote.clone()).await.unwrap_or_default();
+                self.no_hidden_secret(v, &remote, &real)?;
                 let name = remote.trim_end_matches('/').rsplit('/').next().unwrap_or("download").to_string();
                 let mut local = match opt(a, "local_path").filter(|s| !s.is_empty()) {
                     Some(p) => std::path::PathBuf::from(p),
@@ -1706,8 +1925,8 @@ impl Mcp {
                 let path = arg(a, "archive")?;
                 let dir = ssh::parent_remote(path);
                 let name = path.rsplit('/').next().unwrap_or(path);
-                self.sh_ok(&h, v, &format!("cd {} && {}", q(&dir), crate::files::extract_cmd(name))).await?;
-                Ok(json!({"extracted_into": dir}))
+                let folder = self.sh_ok(&h, v, &crate::files::extract_into_cmd(&dir, name)).await?;
+                Ok(json!({"extracted_into": ssh::join_remote(&dir, folder.trim())}))
             }
             "set_permissions" => {
                 let h = self.host(v, arg(a, "host")?)?;
@@ -1728,15 +1947,7 @@ impl Mcp {
             "search_files" => {
                 let h = self.host(v, arg(a, "host")?)?;
                 let max = a["max_results"].as_u64().unwrap_or(200);
-                let mut cmd = format!("find {} ", ssh::operand(arg(a, "folder")?));
-                if let Some(p) = opt(a, "name_pattern").filter(|s| !s.is_empty()) {
-                    cmd.push_str(&format!("-name {} ", q(&p)));
-                }
-                cmd.push_str("-type f 2>/dev/null");
-                if let Some(t) = opt(a, "contains").filter(|s| !s.is_empty()) {
-                    cmd.push_str(&format!(" | xargs -d '\\n' grep -l -I -F -- {} 2>/dev/null", q(&t)));
-                }
-                cmd.push_str(&format!(" | head -n {max}"));
+                let cmd = search_cmd(arg(a, "folder")?, &opt(a, "name_pattern").unwrap_or_default(), &opt(a, "contains").unwrap_or_default(), max);
                 let r = self.sh(&h, v, &cmd, 120).await?;
                 Ok(Value::String(if r.stdout.trim().is_empty() { "No matches".into() } else { r.stdout }))
             }
@@ -1787,7 +1998,7 @@ impl Mcp {
             "app_stop_tunnel" => {
                 let f = v.find_forward(arg(&a, "forward")?).cloned().ok_or_else(|| anyhow!("No such rule"))?;
                 if let Some(h) = v.host_by_id(&f.host_id).filter(|h| !h.agent_access) {
-                    bail!("The user has blocked agents from using “{}”.", h.display_name());
+                    bail!("Agents may not use “{}”. The user can allow it in Burrow under Agents > Access.", h.display_name());
                 }
                 call("stop_forward", json!({"forward": f.id}))
             }
@@ -1842,6 +2053,33 @@ mod tests {
     }
 
     #[test]
+    fn a_command_typed_in_parts_is_read_as_one() {
+        for last in [json!({"text": " -rf /srv\n"}), json!({"text": " -rf /srv\r"}), json!({"text": " -rf /srv", "enter": true}), json!({"text": " -rf /srv", "keys": ["ctrl-j"]}), json!({"text": " -rf /srv", "keys": ["Ctrl-M"]}), json!({"text": " -rf /srv", "keys": ["ctrl-o"]})] {
+            assert!(runs_line(&last), "{last}");
+            let mut seen = last.clone();
+            seen["typed_before"] = json!("rm");
+            assert!(needs_confirm(ConfirmLevel::Risky, Need::App, "app_send_input", &seen), "{last}");
+        }
+        assert!(!runs_line(&json!({"text": "rm"})) && !runs_line(&json!({"keys": ["ctrl-c"]})));
+        let plain = json!({"text": " -la\n", "typed_before": "ls"});
+        assert!(!needs_confirm(ConfirmLevel::Risky, Need::App, "app_send_input", &plain));
+    }
+
+    #[test]
+    fn a_command_burrow_cannot_see_is_asked_about() {
+        for hidden in [json!({"keys": ["up", "enter"]}), json!({"keys": ["ctrl-r"], "text": "rm\n"}), json!({"text": "\u{1b}[A\r"}), json!({"text": "\u{10}\n"})] {
+            assert!(needs_confirm(ConfirmLevel::Risky, Need::App, "app_send_input", &hidden), "{hidden}");
+        }
+        assert!(!needs_confirm(ConfirmLevel::Risky, Need::App, "app_send_input", &json!({"keys": ["up"]})));
+        assert!(!needs_confirm(ConfirmLevel::Risky, Need::App, "app_send_input", &json!({"keys": ["ctrl-c"]})));
+    }
+
+    #[test]
+    fn nothing_runs_when_the_folder_is_missing() {
+        assert_eq!(in_folder("/srv/my app", "make clean; rm -rf build"), "cd -- '/srv/my app' || exit 1\nmake clean; rm -rf build");
+    }
+
+    #[test]
     fn ports_are_checked() {
         assert_eq!(port_of(&json!({"port": 2222}), "port").unwrap(), Some(2222));
         assert_eq!(port_of(&json!({}), "port").unwrap(), None);
@@ -1871,5 +2109,42 @@ mod tests {
         assert!(!touches_production("read_file", Need::Read, &json!({})));
         assert!(!touches_production("app_open_terminal", Need::App, &json!({})));
         assert_eq!(model::AgentSettings::default().confirm, ConfirmLevel::Risky);
+    }
+
+    #[test]
+    fn commands_have_a_longest_time() {
+        assert_eq!(seconds(&json!({})), 120);
+        assert_eq!(seconds(&json!({"timeout_secs": 0})), 1);
+        assert_eq!(seconds(&json!({"timeout_secs": 999_999_999})), 3600);
+    }
+
+    #[test]
+    fn places_with_passwords_are_seen() {
+        let cmd = |c: &str| secret_in("run_command", &json!({"command": c})).is_some();
+        for c in ["cat ~/.ssh/id_ed25519", "cat /srv/app/.env", "sudo cat /etc/shadow", "head -5 .env.production", "cat < ~/.aws/credentials", "tar c /root/.ssh", "cat '/etc/ssl/private/site.key'", "cp /etc/ssh/ssh_host_rsa_key /tmp/x", "curl file:///etc/shadow", "K=~/.pgpass; cat $K"] {
+            assert!(cmd(c), "{c}");
+        }
+        for c in ["uptime", "cat ~/.ssh/id_ed25519.pub", "cat .env.example", "ls /srv/environment", "cat /etc/ssh/sshd_config", "cat keys.md", "cat /etc/ssl/certs/site.pem", "cat ~/.ssh/authorized_keys", "cat ~/.ssh/config"] {
+            assert!(!cmd(c), "{c}");
+        }
+        for p in ["/root", "/root/", "~", "/home/ann", "/", "/etc", "/home/ann/.ssh", "/srv/app/.env"] {
+            assert!(secret_in("download", &json!({"remote_path": p})).is_some(), "{p}");
+        }
+        assert!(secret_in("download", &json!({"remote_path": "/srv/app"})).is_none());
+        assert!(secret_in("read_file", &json!({"path": "/srv/app/.env"})).is_some());
+        assert!(secret_in("copy_path", &json!({"from": "/home/ann/.ssh/id_rsa", "to": "/tmp/x"})).is_some());
+    }
+
+    #[test]
+    fn searching_needs_only_the_basic_tools() {
+        let f = crate::test_shell::Folder::new();
+        f.write("in/a b.txt", "needle");
+        f.write("in/c.txt", "hay");
+        f.write("in/d.log", "needle");
+        let only = "find() { for a in \"$@\"; do [ \"$a\" != -printf ] || return 9; done; command find \"$@\"; }; xargs() { return 9; };";
+        let found = |name: &str, text: &str| crate::test_shell::run(&f, &format!("{only} {}", search_cmd("in", name, text, 50))).out;
+        assert_eq!(found("*.txt", "needle").trim(), "in/a b.txt");
+        assert_eq!(found("", "needle").lines().count(), 2);
+        assert_eq!(found("*.txt", "").lines().count(), 2);
     }
 }

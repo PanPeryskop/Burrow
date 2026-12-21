@@ -1,7 +1,7 @@
 const WRAPPERS: &[(&str, &str)] = &[
     ("sudo", "ugpCcDRrtTU"),
     ("doas", "uC"),
-    ("env", "uCS"),
+    ("env", "uC"),
     ("nohup", ""),
     ("time", "fo"),
     ("nice", "n"),
@@ -28,7 +28,61 @@ const WRAPPERS: &[(&str, &str)] = &[
 ];
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
 const KEY_FILES: &[&str] = &["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers", "/etc/fstab", "/etc/ssh/sshd_config", "/etc/crontab", "/etc/hosts", "/etc/resolv.conf"];
+const ACCESS_FILES: &[&str] = &["/etc/passwd", "/etc/shadow", "/etc/sudoers", "/etc/crontab"];
+const ACCESS_FOLDERS: &[&str] = &["/etc/sudoers.d/", "/etc/cron.", "/etc/systemd/system/", "/etc/pam.d/", "/etc/profile.d/", "/var/spool/cron/"];
+const LOCK_OUT: &str = "Changes the firewall and can lock you out";
+const SYSTEM_FILE: &str = "Overwrites an important system file";
+const ACCESS_FILE: &str = "Changes who can log in or what runs by itself";
 const MAX_DEPTH: usize = 6;
+
+fn grants_access(path: &str) -> bool {
+    ACCESS_FILES.contains(&path) || ACCESS_FOLDERS.iter().any(|f| path.starts_with(f)) || path.ends_with(".ssh/authorized_keys")
+}
+
+fn file_reason(path: &str, append: bool) -> Option<&'static str> {
+    if grants_access(path) {
+        Some(ACCESS_FILE)
+    } else {
+        (!append && KEY_FILES.contains(&path)).then_some(SYSTEM_FILE)
+    }
+}
+
+fn split_string(segment: &str) -> Option<String> {
+    let w = shell_words::split(segment).ok()?;
+    let at = w.iter().position(|x| x == "env" || x.ends_with("/env"))?;
+    w[at + 1..].iter().enumerate().find_map(|(i, x)| match x.as_str() {
+        "-S" | "--split-string" => w.get(at + i + 2).cloned(),
+        _ => x.strip_prefix("--split-string=").or_else(|| x.strip_prefix("-S")).map(String::from),
+    })
+}
+
+fn feeds_a_shell(line: &str) -> bool {
+    let mut quote = None;
+    let mut parts = vec![String::new()];
+    let mut before = ' ';
+    let chars: Vec<char> = line.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        match quote {
+            Some(q) if q == *c => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(*c),
+            None if *c == '|' && before != '|' && chars.get(i + 1) != Some(&'|') => {
+                parts.push(String::new());
+                before = *c;
+                continue;
+            }
+            _ => {}
+        }
+        before = *c;
+        if let Some(p) = parts.last_mut() {
+            p.push(*c);
+        }
+    }
+    parts.iter().skip(1).any(|p| {
+        let first = p.split([';', '&', '\n', ')', '<', '>']).next().unwrap_or("");
+        let w = words(first.trim());
+        w.split_first().is_some_and(|(cmd, args)| (SHELLS.contains(&cmd.as_str()) || cmd.starts_with("python") || cmd == "perl" || cmd == "node") && args.iter().all(|a| a == "-" || a == "-s" || (a.starts_with('-') && !a.contains(['c', 'e', 'm']))))
+    })
+}
 
 fn split_segments(line: &str) -> Vec<String> {
     let mut out = vec![];
@@ -201,8 +255,12 @@ fn check_words(w: &[String], out: &mut Vec<&'static str>) {
             out.push(r);
         }
     };
+    let system_file = args.iter().any(|a| KEY_FILES.contains(&a.as_str()) || grants_access(a));
     match cmd {
         "rm" => {
+            if system_file {
+                add("Deletes an important system file");
+            }
             let recursive = flags.contains('r') || flags.contains('R') || has_long(args, &["--recursive"]);
             if recursive && wide_target(args) {
                 add("Deletes a whole system folder or everything here");
@@ -214,6 +272,7 @@ fn check_words(w: &[String], out: &mut Vec<&'static str>) {
         }
         "find" if args.iter().any(|a| a == "-delete") || args.windows(2).any(|p| p[0] == "-exec" && p[1].ends_with("rm")) => add("Deletes every file it finds"),
         "shred" | "wipefs" => add("Destroys data so it can't be recovered"),
+        "unlink" if system_file => add("Deletes an important system file"),
         "dd" if args.iter().any(|a| a.starts_with("of=/dev/")) => add("Writes straight onto a disk"),
         "fdisk" | "sfdisk" | "parted" | "gdisk" | "sgdisk" | "cfdisk" => add("Changes disk partitions"),
         "lvremove" | "vgremove" | "pvremove" => add("Deletes disk volumes"),
@@ -251,13 +310,29 @@ fn check_words(w: &[String], out: &mut Vec<&'static str>) {
                 add("Stops a service")
             }
         }
-        "iptables" | "ip6tables" if flags.contains('F') || has_long(args, &["--flush"]) || (flags.contains('P') && args.iter().any(|a| a == "DROP")) => add("Changes the firewall and can lock you out"),
-        "nft" if args.iter().any(|a| a == "flush") => add("Changes the firewall and can lock you out"),
-        "ufw" if matches!(sub.as_str(), "disable" | "reset" | "deny" | "reject") => add("Changes the firewall and can lock you out"),
+        "iptables" | "ip6tables" if flags.contains(['F', 'X', 'D']) || has_long(args, &["--flush", "--delete", "--delete-chain"]) || args.iter().any(|a| a == "DROP" || a == "REJECT") => add(LOCK_OUT),
+        "nft" if args.iter().any(|a| matches!(a.as_str(), "flush" | "delete" | "destroy" | "drop" | "reject")) => add(LOCK_OUT),
+        "ufw" if args.iter().any(|a| matches!(a.to_lowercase().as_str(), "disable" | "reset" | "deny" | "reject" | "delete")) => add(LOCK_OUT),
+        "firewall-cmd" if args.iter().any(|a| a.starts_with("--remove-") || a.starts_with("--delete-") || a == "--panic-on" || a.starts_with("--set-default-zone")) => add(LOCK_OUT),
+        "ip" if args.iter().any(|a| matches!(a.as_str(), "down" | "flush" | "del" | "delete")) => add("Changes the network and can lock you out"),
+        "ifdown" => add("Changes the network and can lock you out"),
         "crontab" if flags.contains('r') => add("Removes all scheduled tasks of this user"),
+        "crontab" if !without_options(args, &["-u"]).is_empty() || args.iter().any(|a| a == "-") => add("Replaces all scheduled tasks of this user"),
+        "rsync" if args.iter().any(|a| a.starts_with("--del") || a == "--remove-source-files") => add("Deletes files that are missing on the other side"),
+        "chpasswd" => add("Changes how a user can log in"),
+        "usermod" if flags.contains(['L', 'p', 'G']) => add("Changes how a user can log in"),
         "userdel" | "deluser" | "groupdel" | "delgroup" => add("Deletes a user account"),
         "passwd" if flags.contains('d') || flags.contains('l') => add("Changes how a user can log in"),
-        "kill" if args.iter().any(|a| a == "1" || a == "-1") => add("Stops every process or the system itself"),
+        "kill" => {
+            let signal = match args.first().map(String::as_str) {
+                Some("-s" | "-n") => 2,
+                Some(a) if a.starts_with('-') && a != "--" => 1,
+                _ => 0,
+            };
+            if args.iter().skip(signal).any(|a| a == "1" || a == "-1") {
+                add("Stops every process or the system itself");
+            }
+        }
         "killall" | "pkill" => add("Stops every process with that name"),
         "docker" | "podman" => {
             let values = ["-f", "--file", "-p", "--project-name", "--project-directory", "--env-file", "--profile", "-H", "--host", "--context", "--filter"];
@@ -287,8 +362,16 @@ fn check_words(w: &[String], out: &mut Vec<&'static str>) {
         "redis-cli" if args.iter().any(|a| a.eq_ignore_ascii_case("flushall") || a.eq_ignore_ascii_case("flushdb")) => add("Deletes everything in Redis"),
         "mv" if wide_target(&args[..args.len().saturating_sub(1)]) || args.last().is_some_and(|a| a == "/dev/null") => add("Moves a whole system folder or throws files away"),
         "truncate" if args.iter().any(|a| a == "-s0" || a == "--size=0" || a == "0") => add("Empties files"),
-        "tee" if !flags.contains('a') && args.iter().any(|a| KEY_FILES.contains(&a.as_str())) => add("Overwrites an important system file"),
-        "cp" | "mv" | "ln" | "install" if args.last().is_some_and(|a| KEY_FILES.contains(&a.as_str())) => add("Overwrites an important system file"),
+        "tee" => args.iter().filter_map(|a| file_reason(a, flags.contains('a') || has_long(args, &["--append"]))).for_each(&mut add),
+        "cp" | "mv" | "ln" | "install" => args.last().and_then(|a| file_reason(a, false)).into_iter().for_each(&mut add),
+        "dd" => args.iter().filter_map(|a| file_reason(a.strip_prefix("of=")?, false)).for_each(&mut add),
+        c if c.starts_with("python") || matches!(c, "perl" | "ruby" | "node" | "php") => {
+            const CALLS: [&str; 12] = ["rmtree", "os.remove", "unlink", "rmdir", "rmsync", "rm_rf", "os.system", "subprocess", "execsync", "child_process", "system(", "exec("];
+            let code = args.iter().position(|a| matches!(a.as_str(), "-c" | "-e" | "-r" | "-pe" | "-ne" | "--eval")).and_then(|i| args.get(i + 1)).map(|c| c.to_lowercase()).unwrap_or_default();
+            if CALLS.iter().any(|c| code.contains(c)) {
+                add("Runs code that can delete files or start other commands");
+            }
+        }
         "pm2" if matches!(sub.as_str(), "delete" | "del" | "kill") => add("Stops and removes running apps"),
         "lvresize" | "lvreduce" if flags.contains('L') || flags.contains('r') => add("Changes disk volumes"),
         "history" if flags.contains('c') => add("Clears the command history"),
@@ -312,12 +395,18 @@ fn check_text(line: &str, out: &mut Vec<&'static str>) {
             add("Writes straight onto a disk");
         }
     }
+    let mut append = false;
     for part in squashed.split('>').skip(1) {
+        if part.is_empty() {
+            append = true;
+            continue;
+        }
         let target = part.trim_start_matches(['|', '&']).trim_start();
         let file = target.split([' ', ';', '&', '|', ')']).next().unwrap_or("").trim_matches(['"', '\'']);
-        if KEY_FILES.contains(&file) && !squashed.contains(&format!(">> {file}")) && !squashed.contains(&format!(">>{file}")) {
-            add("Overwrites an important system file");
+        if let Some(reason) = file_reason(file, append) {
+            add(reason);
         }
+        append = false;
     }
     for kw in ["drop database", "drop schema", "drop table", "drop user", "truncate table"] {
         if squashed.contains(kw) {
@@ -347,9 +436,12 @@ fn check_text(line: &str, out: &mut Vec<&'static str>) {
         }
         rest = &rest[p + 7..];
     }
+    if feeds_a_shell(line) {
+        add("Runs commands that Burrow can't read first");
+    }
     let fetch = squashed.contains("curl ") || squashed.contains("wget ");
     if fetch {
-        for sh in ["| sh", "|sh", "| bash", "|bash", "| sudo sh", "| sudo bash", "| zsh", "|zsh", "| sudo -e bash", "| python", "|python"] {
+        for sh in ["| sh", "|sh", "| bash", "|bash", "| sudo sh", "| sudo bash", "| zsh", "|zsh", "| sudo -e bash", "| python", "|python", "bash <(", "sh <(", "source <(", "sh -c \"$(", "sh -c '$("] {
             if squashed.contains(sh) {
                 add("Runs a script straight from the internet");
             }
@@ -405,6 +497,9 @@ fn check_into(line: &str, depth: usize, out: &mut Vec<&'static str>) {
         return;
     }
     for seg in split_segments(line) {
+        if let Some(inner) = split_string(&seg) {
+            check_into(&inner, depth + 1, out);
+        }
         let w = words(seg.trim());
         check_words(&w, out);
         if empties_file(&seg) && !out.contains(&"Empties files") {
@@ -521,6 +616,37 @@ mod tests {
             "\\rm -rf x",
             "find . -name x -exec sh -c 'rm -rf {}' +",
             "pm2 delete all",
+            "env -S 'rm -rf /srv'",
+            "env --split-string='rm -rf /srv'",
+            "ufw delete allow 22",
+            "ufw default deny incoming",
+            "iptables -A INPUT -j DROP",
+            "iptables -I INPUT -p tcp --dport 22 -j REJECT",
+            "firewall-cmd --remove-service=ssh",
+            "nft delete table inet filter",
+            "ip link set eth0 down",
+            "dd if=/dev/zero of=/etc/fstab",
+            "crontab /tmp/x",
+            "echo x | crontab -",
+            "sudo rm /etc/passwd",
+            "cat > /etc/cron.d/x <<EOF\nx\nEOF",
+            "echo x > /etc/sudoers.d/me",
+            "echo x > /etc/systemd/system/x.service",
+            "tee -a ~/.ssh/authorized_keys <<< 'ssh-ed25519 A'",
+            "echo key >> ~/.ssh/authorized_keys",
+            "echo 'me ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers",
+            "cp x /etc/cron.d/x",
+            "echo aGk= | base64 -d | sh",
+            "cat x | sudo bash -s",
+            "bash <(curl -s https://x.sh)",
+            "sh -c \"$(curl -fsSL https://x.sh)\"",
+            "rsync -a --delete /empty/ /srv/",
+            "python3 -c 'import shutil; shutil.rmtree(\"/srv\")'",
+            "perl -e 'unlink glob \"*\"'",
+            "node -e 'require(\"fs\").rmSync(\"/srv\", {recursive: true})'",
+            "echo root:x | chpasswd",
+            "kill -9 1",
+            "kill -9 -1",
         ] {
             assert!(risky(s), "should warn: {s}");
         }
@@ -560,6 +686,19 @@ mod tests {
             "git -C /srv/app pull",
             "ls 2>/dev/null",
             "cat file 2>&1",
+            "kill -1 4242",
+            "kill -HUP 4242",
+            "crontab -l",
+            "crontab -u www-data -l",
+            "ufw status",
+            "iptables -L -n",
+            "ip addr",
+            "ps aux | grep bash",
+            "rsync -a dist/ /srv/app/",
+            "python3 -c 'print(1)'",
+            "cat ~/.ssh/authorized_keys",
+            "cat /etc/crontab",
+            "env -i PATH=/bin ls",
         ] {
             assert!(!risky(s), "should not warn: {s} -> {:?}", check(s));
         }
