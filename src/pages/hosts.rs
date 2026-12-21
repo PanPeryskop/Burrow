@@ -1,16 +1,30 @@
 use super::*;
 
-pub(super) fn search_order(app: &App, q: &str) -> Vec<Host> {
+fn in_order(name: &str) -> String {
+    let mut out = String::new();
+    let mut digits = String::new();
+    for c in name.to_lowercase().chars().chain([' ']) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        if !digits.is_empty() {
+            out.push_str(&format!("{digits:0>12}"));
+            digits.clear();
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub(super) fn search_order(app: &App, q: &str) -> Vec<usize> {
     let quick = Host::parse_quick(q).filter(|_| q.contains('@') || q.contains('.'));
-    let mut v: Vec<Host> = app
-        .vault
-        .hosts
-        .iter()
-        .filter(|h| h.matches(q) || quick.as_ref().is_some_and(|x| x.address.eq_ignore_ascii_case(&h.address)))
-        .filter(|h| app.group_filter.is_empty() || h.group == app.group_filter)
-        .cloned()
+    let hosts = &app.vault.hosts;
+    let mut v: Vec<usize> = (0..hosts.len())
+        .filter(|&i| hosts[i].matches(q) || quick.as_ref().is_some_and(|x| x.address.eq_ignore_ascii_case(&hosts[i].address)))
+        .filter(|&i| app.group_filter.is_empty() || hosts[i].group == app.group_filter)
         .collect();
-    v.sort_by(|a, b| a.group.cmp(&b.group));
+    v.sort_by_cached_key(|&i| (hosts[i].group.clone(), in_order(&hosts[i].display_name())));
     v
 }
 
@@ -82,7 +96,7 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
     }
     let q = app.search.clone();
     let hosts = search_order(app, &q);
-    let target = enter_target(&q, &hosts);
+    let target = if q.trim().is_empty() { None } else { enter_target(&q, &hosts.iter().map(|&i| app.vault.hosts[i].clone()).collect::<Vec<_>>()) };
     if let (true, Some(h)) = (go, &target) {
         app.connect(h);
     }
@@ -96,6 +110,7 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
             if ui.button("Encrypted Burrow backup…").clicked() {
                 app.page = Page::Settings;
                 app.pages.settings_tab = 4;
+                app.pages.share_by = Some(3);
                 ui.close();
             }
             if !app.vault.hosts.is_empty() && ui.button("Export to ~/.ssh/config…").on_hover_text("So the normal ssh command knows your servers too").clicked() {
@@ -105,8 +120,9 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
         });
         crate::workspace::menu(app, ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if kit::ghost(ui, egui::Button::new(if app.list_view { "\u{E560}" } else { "\u{E2F0}" }).frame(false)).on_hover_text("Grid or list").clicked() {
-                app.list_view = !app.list_view;
+            if kit::ghost(ui, egui::Button::new(if app.vault.settings.list_view { "\u{E560}" } else { "\u{E2F0}" }).frame(false)).on_hover_text("Grid or list").clicked() {
+                app.vault.settings.list_view = !app.vault.settings.list_view;
+                app.save();
             }
             let groups = app.vault.groups();
             if !groups.is_empty() {
@@ -148,17 +164,19 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
             crate::first_run::welcome(app, ui);
             return;
         }
-        let favs: Vec<Host> = hosts.iter().filter(|h| h.favorite).cloned().collect();
-        let mut sections: Vec<(String, Vec<Host>)> = vec![];
-        if !favs.is_empty() && q.is_empty() && app.group_filter.is_empty() {
+        let grouped = q.is_empty() && app.group_filter.is_empty();
+        let favs: Vec<usize> = hosts.iter().copied().filter(|&i| app.vault.hosts[i].favorite).collect();
+        let mut sections: Vec<(String, Vec<usize>)> = vec![];
+        let hosts: Vec<usize> = hosts.iter().copied().filter(|i| !grouped || !favs.contains(i)).collect();
+        if !favs.is_empty() && grouped {
             sections.push(("\u{E46A} Favorites".into(), favs));
         }
-        let mut groups: Vec<String> = hosts.iter().map(|h| h.group.clone()).collect();
+        let mut groups: Vec<String> = hosts.iter().map(|&i| app.vault.hosts[i].group.clone()).collect();
         groups.sort();
         groups.dedup();
         let only = groups.len() == 1 && sections.is_empty();
         for g in groups {
-            let list: Vec<Host> = hosts.iter().filter(|h| h.group == g).cloned().collect();
+            let list: Vec<usize> = hosts.iter().copied().filter(|&i| app.vault.hosts[i].group == g).collect();
             let title = match (g.is_empty(), only) {
                 (true, true) => String::new(),
                 (true, false) => "Without a group".into(),
@@ -171,31 +189,43 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new(title).strong().size(13.5).color(pal::MUTED()));
                 ui.add_space(4.0);
             }
-            if app.list_view {
-                for h in &list {
-                    host_row(app, ui, h, picked.as_deref() == Some(h.id.as_str()));
+            if app.vault.settings.list_view {
+                for &i in &list {
+                    if kit::far(ui, 40.0) {
+                        continue;
+                    }
+                    let Some(h) = app.vault.hosts.get(i).cloned() else { continue };
+                    host_row(app, ui, &h, picked.as_deref() == Some(h.id.as_str()));
                 }
             } else {
                 let w = ui.available_width();
                 let cols = ((w + 10.0) / 280.0).floor().max(1.0);
                 let card_w = ((w - 10.0 * (cols - 1.0)) / cols).floor() - 1.0;
-                ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-                    for h in &list {
-                        let card = kit::host_card(ui, h, card_w, picked.as_deref() == Some(h.id.as_str()));
-                        host_menu(app, &card.open, h);
-                        more_menu(app, ui, &card.more, h);
-                        if card.files {
-                            app.open_sftp(Some(h));
-                        } else if card.open.clicked() {
-                            app.connect(h);
+                    for row in list.chunks(cols as usize) {
+                        if kit::far(ui, kit::CARD_HEIGHT) {
+                            continue;
                         }
+                        ui.horizontal(|ui| {
+                            for &i in row {
+                                let Some(h) = app.vault.hosts.get(i).cloned() else { continue };
+                                let card = kit::host_card(ui, &h, card_w, picked.as_deref() == Some(h.id.as_str()));
+                                host_menu(app, &card.open, &h);
+                                more_menu(app, ui, &card.more, &h);
+                                if card.files {
+                                    app.open_sftp(Some(&h));
+                                } else if card.open.clicked() {
+                                    app.connect(&h);
+                                }
+                            }
+                        });
                     }
                 });
             }
             ui.add_space(16.0);
         }
-        if hosts.is_empty() {
+        if hosts.is_empty() && !q.trim().is_empty() {
             ui.label(RichText::new("No saved server matches. Press Enter to connect to it directly.").color(pal::MUTED()));
         }
     });
@@ -263,6 +293,10 @@ pub(super) fn host_menu(app: &mut App, resp: &egui::Response, h: &Host) {
 
 pub(super) fn host_actions(app: &mut App, ui: &mut egui::Ui, h: &Host) {
     {
+        ui.spacing_mut().interact_size.y = 22.0;
+        ui.spacing_mut().button_padding.y = 2.0;
+        ui.spacing_mut().item_spacing.y = 2.0;
+        kit::menu_title(ui, "CONNECT");
         if ui.button(">_  Connect (terminal)").clicked() {
             app.connect(h);
             ui.close();
@@ -281,12 +315,8 @@ pub(super) fn host_actions(app: &mut App, ui: &mut egui::Ui, h: &Host) {
             app.open_sftp(Some(h));
             ui.close();
         }
-        if app.vault.settings.console.links && ui.button(format!("{}  Copy a link to this server", egui_phosphor::regular::LINK)).on_hover_text("Paste it in your notes. Clicking it opens this server in Burrow.").clicked() {
-            let link = crate::links::Link { kind: crate::links::Kind::Terminal, host: h.display_name(), path: None };
-            ui.ctx().copy_text(link.text());
-            app.toast("Link copied", true);
-            ui.close();
-        }
+        ui.add_space(4.0);
+        kit::menu_title(ui, "CHECK");
         if ui.button(format!("{}  Services (pm2, Docker, systemd)", egui_phosphor::regular::STACK)).clicked() {
             crate::services_page::open_for(app, &h.id, None);
             ui.close();
@@ -307,11 +337,8 @@ pub(super) fn host_actions(app: &mut App, ui: &mut egui::Ui, h: &Host) {
             crate::dbopen::open(app, h);
             ui.close();
         }
-        if crate::wol::parse_mac(&h.mac).is_some() && ui.button(format!("{}  Wake up", egui_phosphor::regular::POWER)).on_hover_text("Send a Wake-on-LAN signal on your network").clicked() {
-            crate::wol::wake_ui(app, h);
-            ui.close();
-        }
-        ui.separator();
+        ui.add_space(4.0);
+        kit::menu_title(ui, "MANAGE");
         if ui.button("\u{E3B4}  Edit").clicked() {
             app.edit_host(&h.id);
             ui.close();
@@ -333,6 +360,16 @@ pub(super) fn host_actions(app: &mut App, ui: &mut egui::Ui, h: &Host) {
         }
         if ui.button("\u{E198}  Copy address").clicked() {
             ui.ctx().copy_text(h.target());
+            ui.close();
+        }
+        if app.vault.settings.console.links && ui.button(format!("{}  Copy a link to this server", egui_phosphor::regular::LINK)).on_hover_text("Paste it in your notes. Clicking it opens this server in Burrow.").clicked() {
+            let link = crate::links::Link { kind: crate::links::Kind::Terminal, host: h.display_name(), path: None };
+            ui.ctx().copy_text(link.text());
+            app.toast("Link copied", true);
+            ui.close();
+        }
+        if crate::wol::parse_mac(&h.mac).is_some() && ui.button(format!("{}  Wake up", egui_phosphor::regular::POWER)).on_hover_text("Send a Wake-on-LAN signal on your network").clicked() {
+            crate::wol::wake_ui(app, h);
             ui.close();
         }
         ui.separator();

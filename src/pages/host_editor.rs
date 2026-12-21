@@ -19,16 +19,9 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
             if kit::ghost(ui, egui::Button::new(RichText::new("×").size(18.0)).frame(false)).on_hover_text("Close").clicked() {
                 close = true;
             }
-            crate::ui::menu_button(ui, RichText::new("\u{E2F0}").size(15.0), |ui| {
-                if ui.add_enabled(can_save, egui::Button::new("\u{E248}  Save without connecting")).clicked() {
-                    save = true;
-                    ui.close();
-                }
-                if !ed.is_new && ui.button(RichText::new("\u{E4A6}  Delete server").color(pal::DANGER())).clicked() {
-                    delete = true;
-                    ui.close();
-                }
-            }).response.on_hover_text("More actions");
+            if !ed.is_new && kit::ghost(ui, egui::Button::new(RichText::new("\u{E4A6}").size(15.0).color(pal::DANGER())).frame(false)).on_hover_text("Delete server").clicked() {
+                delete = true;
+            }
         });
     });
     ui.add_space(10.0);
@@ -147,6 +140,11 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
                     ui.label(RichText::new("Make or import one under Security > Keys").color(pal::MUTED()));
                 }
             }).response.on_hover_text("SSH key to log in with");
+        });
+        let d = Host::default();
+        let used = !h.jump_host.is_empty() || h.use_agent != d.use_agent || h.forward_agent || !h.startup_snippet.is_empty() || h.keepalive_secs != d.keepalive_secs || !h.mac.is_empty();
+        let advanced = egui::CollapsingHeader::new(RichText::new("Advanced").strong().color(pal::TEXT())).id_salt(("host-advanced", &h.id)).default_open(used).show(ui, |ui| {
+        section(ui, "", |ui| {
             let others: Vec<&(String, String)> = all_hosts.iter().filter(|(id, _)| *id != h.id).collect();
             if !others.is_empty() {
                 let cur = others.iter().find(|(id, _)| *id == h.jump_host).map(|(_, n)| format!("\u{E0A0}  Through {n}")).unwrap_or_else(|| "\u{E0A0}  Direct connection".into());
@@ -159,8 +157,6 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
                 .response
                 .on_hover_text("Reach this server through another saved server (a jump host, like ssh -J)");
             }
-            ui.add_space(4.0);
-            ui.separator();
             toggle_row(ui, "\u{E40C}", "Also try my SSH agent", &mut h.use_agent);
             toggle_row(ui, egui_phosphor::regular::SHARE_NETWORK, "Share my SSH agent with it", &mut h.forward_agent);
             if h.forward_agent {
@@ -207,6 +203,11 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new("Write it like 1c:2b:3a:4d:5e:6f").size(11.5).color(pal::DANGER()));
             }
         });
+        });
+        if advanced.header_response.clicked() && !advanced.fully_closed() {
+            advanced.header_response.scroll_to_me(Some(egui::Align::TOP));
+        }
+        ui.add_space(8.0);
         section(ui, "More", |ui| {
             toggle_row(ui, egui_phosphor::regular::SHIELD_WARNING, "Production server", &mut h.production);
             ui.label(RichText::new("Burrow marks its tabs in red and asks before risky commands like rm -rf or shutdown.").size(11.5).color(pal::MUTED()));
@@ -214,6 +215,8 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
             toggle_row(ui, "\u{EB5A}", "AI agents may use this server", &mut h.agent_access);
             if h.agent_access {
                 toggle_row(ui, "\u{E220}", "Read only for agents", &mut h.agent_read_only);
+            } else {
+                ui.label(RichText::new("Off: agents can't connect to this server. New servers start like this.").size(11.5).color(pal::MUTED()));
             }
             ui.add_space(4.0);
             ui.add(egui::TextEdit::multiline(&mut h.notes).hint_text("Notes").desired_rows(3).desired_width(f32::INFINITY));

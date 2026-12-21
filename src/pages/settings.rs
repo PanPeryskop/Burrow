@@ -107,6 +107,8 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     ui.end_row();
                 });
             });
+            ui.add_space(10.0);
+            changed |= menu_card(app, ui);
             }
             1 => {
             kit::card_frame().show(ui, |ui| {
@@ -160,6 +162,10 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     ui.label("Selection");
                     changed |= ui.checkbox(&mut s.copy_on_select, "Copy text as soon as it is selected").changed();
                     ui.end_row();
+                });
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(RichText::new("More terminal settings").color(pal::TEXT())).id_salt("term-more").show(ui, |ui| {
+                egui::Grid::new("term-more-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
                     ui.label("Persistence");
                     ui.vertical(|ui| {
                         changed |= ui.checkbox(&mut s.persistent_terminals, "Keep terminals running on the server (tmux)").changed();
@@ -215,6 +221,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     });
                     ui.end_row();
                 });
+                });
                 ui.add_space(10.0);
                 let theme = &app.themes[s.term_theme.min(app.themes.len() - 1)];
                 crate::term::preview(ui, theme, s.font_size);
@@ -254,6 +261,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.add_space(8.0);
                 changed |= ui.checkbox(&mut s.confirm_paste, "Ask before pasting several lines (they would run as commands)").changed();
                 changed |= ui.checkbox(&mut s.confirm_close, "Ask before closing a connected terminal or the whole window").changed();
+                ui.label(RichText::new("Production servers are always asked about, also with these turned off.").size(11.5).color(pal::MUTED()));
             });
             ui.add_space(10.0);
             changed |= crate::cli::settings(app, ui);
@@ -358,13 +366,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
             });
             }
             4 => {
-            crate::lan_sync_page::card(app, ui);
-            ui.add_space(10.0);
-            crate::folder_sync::card(app, ui);
-            ui.add_space(10.0);
-            crate::team::card(app, ui);
-            ui.add_space(10.0);
-            crate::bundle_page::card(app, ui);
+            share_page(app, ui);
             }
             _ => {
             kit::card_frame().show(ui, |ui| {
@@ -377,7 +379,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     use crate::update::State;
                     let st = app.updater.get();
-                    if ui.add_enabled(!matches!(st, State::Checking | State::Downloading { .. } | State::Installing), egui::Button::new("Check now")).clicked() {
+                    if ui.add_enabled(!matches!(st, State::Checking | State::Downloading { .. } | State::Ready { .. } | State::Installing), egui::Button::new("Check now")).clicked() {
                         app.updater.check(ui.ctx());
                     }
                     if ui.button("What's new").on_hover_text("Release notes of this version").clicked() {
@@ -397,6 +399,11 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                         }
                         State::Downloading { percent, .. } => {
                             ui.label(RichText::new(format!("Downloading {percent}%")).color(pal::ACCENT()));
+                        }
+                        State::Ready { version, .. } => {
+                            if ui.add(kit::primary_button(&format!("Restart to update to {version}"))).clicked() {
+                                app.restart_to_update(ui.ctx());
+                            }
                         }
                         State::Installing => {
                             ui.label(RichText::new("Installing, Burrow will restart").color(pal::ACCENT()));
@@ -430,5 +437,76 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
     if changed {
         app.dirty = true;
         app.pages.settings_saved_at = Some(Instant::now());
+    }
+}
+
+fn menu_card(app: &mut App, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
+    kit::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        kit::heading(ui, "Pages in the menu");
+        ui.label(RichText::new("Turn off what you don't use. A hidden page still opens from the search.").size(12.0).color(pal::MUTED()));
+        ui.add_space(4.0);
+        let list = &mut app.vault.settings.hidden_pages;
+        for (icon, group, pages) in MENU {
+            let pages: Vec<&str> = pages.iter().map(|p| p.1).filter(|p| !ALWAYS_SHOWN.contains(p)).collect();
+            if pages.is_empty() {
+                continue;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.allocate_ui(Vec2::new(110.0, 22.0), |ui| {
+                    ui.set_min_width(110.0);
+                    ui.label(RichText::new(format!("{icon}  {group}")).size(12.5).color(pal::MUTED()));
+                });
+                for p in pages {
+                    let mut on = !list.iter().any(|h| h == p);
+                    if ui.checkbox(&mut on, p).changed() {
+                        list.retain(|h| h != p);
+                        if !on {
+                            list.push(p.to_string());
+                        }
+                        changed = true;
+                    }
+                }
+            });
+        }
+    });
+    changed
+}
+
+const WAYS: [(&str, &str, &str); 4] = [
+    (egui_phosphor::regular::WIFI_HIGH, "Sync at home", "My computers are on the same network"),
+    (egui_phosphor::regular::FOLDER, "Sync through a folder", "My computers share OneDrive, Dropbox or Syncthing"),
+    (egui_phosphor::regular::USERS, "Share servers with a team", "Other people need the same servers"),
+    (egui_phosphor::regular::FILE_ARROW_DOWN, "Move with a file", "Copy everything once, or keep a backup"),
+];
+
+fn share_page(app: &mut App, ui: &mut egui::Ui) {
+    let s = &app.vault.settings;
+    let in_use = [s.sync.enabled, s.sync.folder_on, s.team.on, false];
+    ui.label(RichText::new("What do you want to do?").strong().size(15.0).color(pal::TEXT()));
+    ui.add_space(6.0);
+    let picked = app.pages.share_by.or(in_use.iter().position(|on| *on).map(|i| i as u8));
+    let cols = if ui.available_width() < 900.0 { 2 } else { 4 };
+    let w = (ui.available_width() - 10.0 * (cols as f32 - 1.0)) / cols as f32 - 1.0;
+    for row in [0, 1, 2, 3].chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for &i in row {
+                let (icon, title, text) = WAYS[i];
+                let text = if in_use[i] { format!("{text}. Turned on.") } else { text.to_string() };
+                if kit::tile(ui, Vec2::new(w, 74.0), icon, title, &text, picked == Some(i as u8)).clicked() {
+                    app.pages.share_by = Some(i as u8);
+                }
+            }
+        });
+    }
+    ui.add_space(10.0);
+    match picked {
+        Some(0) => crate::lan_sync_page::card(app, ui),
+        Some(1) => crate::folder_sync::card(app, ui),
+        Some(2) => crate::team::card(app, ui),
+        Some(_) => crate::bundle_page::card(app, ui),
+        None => {}
     }
 }

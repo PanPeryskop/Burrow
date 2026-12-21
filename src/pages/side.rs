@@ -82,26 +82,27 @@ pub fn terminal_side(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         crate::agent_page::agent_side(app, ui, s);
         return;
     }
-    ui.horizontal(|ui| {
-        let mut tabs: Vec<(u8, &str, &str)> = vec![
-            (0, "\u{E860}", "Snippets"),
-            (6, egui_phosphor::regular::CLOCK_COUNTER_CLOCKWISE, "History: commands you ran on this server"),
-            (1, "\u{E2CE}", "Session"),
-            (5, egui_phosphor::regular::STACK, "Running: pm2, Docker and failed services on this server"),
-            (2, "\u{E6C8}", "Look"),
-            (3, egui_phosphor::regular::ROBOT, "Agent: Claude Code or Codex that sees this terminal"),
-        ];
-        if app.vault.settings.ai.enabled {
-            tabs.push((4, egui_phosphor::regular::SPARKLE, "AI helper: explain errors, write commands (Ctrl+Shift+Space)"));
-        }
-        let running = crate::services_page::has_running(app, &s.host.id);
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let each = ((ui.available_width() - 4.0 * (tabs.len() as f32 - 1.0)) / tabs.len() as f32).clamp(26.0, 38.0);
-        for (id, icon, tip) in tabs {
+    let mut tabs: Vec<(u8, &str, &str)> = vec![
+        (0, "Snippets", "Your saved commands"),
+        (6, "History", "Commands you ran on this server"),
+        (1, "Session", "About this terminal, files and notes"),
+        (5, "Services", "pm2, Docker and failed services on this server"),
+        (2, "Look", "Font size and colors"),
+        (3, "Agent", "Claude Code or Codex that sees this terminal"),
+    ];
+    if app.vault.settings.ai.enabled {
+        tabs.push((4, "AI helper", "Explain errors, write commands (Ctrl+Shift+Space)"));
+    }
+    let running = crate::services_page::has_running(app, &s.host.id);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
+        ui.spacing_mut().interact_size.y = 24.0;
+        for (id, name, tip) in tabs {
             let sel = app.side_tab == id;
-            let r = kit::icon_toggle(ui, icon, sel, Vec2::new(each, 30.0)).on_hover_text(tip);
+            let r = ui.selectable_label(sel, RichText::new(name).size(12.5)).on_hover_text(tip);
             if id == 5 && running && !sel {
-                ui.painter().circle_filled(r.rect.right_top() + Vec2::new(-6.0, 6.0), 3.5, pal::OK());
+                ui.painter().circle_filled(r.rect.right_top() + Vec2::new(-3.0, 4.0), 3.0, pal::OK());
             }
             if r.clicked() {
                 app.side_tab = id;

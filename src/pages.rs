@@ -50,13 +50,15 @@ pub struct PageState {
     pub first_run: crate::first_run::State,
     pub folder_sync: crate::folder_sync::State,
     pub team: crate::team::State,
-    pub run_hosts: HashSet<String>,
+    pub run_from: String,
+    pub run_hosts: std::collections::HashMap<String, HashSet<String>>,
     pub run_results: Arc<Mutex<Vec<(String, String, bool)>>>,
     pub agent_log: Vec<model::AgentLogEntry>,
     pub agent_log_at: Option<Instant>,
     pub agent_log_job: crate::job::Job<Vec<model::AgentLogEntry>>,
     pub pick_agent_folder: crate::job::Job<Option<std::path::PathBuf>>,
     pub settings_tab: u8,
+    pub share_by: Option<u8>,
     pub fwd_restart: Option<PortForward>,
     pub key_job: crate::job::Job<model::SshKey>,
     pub key_import_job: crate::job::Job<Option<(model::SshKey, bool)>>,
@@ -164,12 +166,21 @@ fn group_of(page: Page) -> usize {
     MENU.iter().position(|g| g.2.iter().any(|(p, _)| *p == page)).unwrap_or(0)
 }
 
+pub const ALWAYS_SHOWN: [&str; 2] = ["Servers", "Settings"];
+
+fn hidden(app: &App, title: &str) -> bool {
+    !ALWAYS_SHOWN.contains(&title) && app.vault.settings.hidden_pages.iter().any(|h| h == title)
+}
+
 pub fn head(app: &mut App, ui: &mut egui::Ui, sub: &str, right: impl FnOnce(&mut App, &mut egui::Ui)) {
     let tabs = MENU[group_of(app.page)].2;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
         for (page, name) in tabs {
             let here = app.page == *page;
+            if !here && hidden(app, name) {
+                continue;
+            }
             if tabs.len() == 1 {
                 ui.label(RichText::new(*name).size(if kit::compact(ui.ctx()) { 18.0 } else { 20.0 }).color(pal::TEXT()));
             } else if kit::title_tab(ui, name, here).clicked() && !here {
@@ -189,6 +200,8 @@ pub fn head(app: &mut App, ui: &mut egui::Ui, sub: &str, right: impl FnOnce(&mut
 
 fn nav_item(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool) {
     let (icon, name, pages) = MENU[index];
+    let pages: Vec<&(Page, &str)> = pages.iter().filter(|p| !hidden(app, p.1)).collect();
+    let Some(first) = pages.first().map(|p| p.0) else { return };
     let here = group_of(app.page) == index;
     let height = if compact { 50.0 } else { 36.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
@@ -209,7 +222,7 @@ fn nav_item(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool) {
     }
     let resp = if pages.len() > 1 { resp.on_hover_text(pages.iter().map(|p| p.1).collect::<Vec<_>>().join(", ")) } else { resp };
     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !here {
-        app.page = pages[0].0;
+        app.page = first;
     }
 }
 

@@ -207,8 +207,8 @@ pub fn findings(r: &Report, h: &Host) -> Vec<Finding> {
 fn fix_cmd(fix: Fix, r: &Report) -> String {
     let apt = "$S env DEBIAN_FRONTEND=noninteractive apt-get";
     let body = match fix {
-        Fix::KeysOnly => "grep -qsE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config.d' /etc/ssh/sshd_config || { echo 'This server does not read /etc/ssh/sshd_config.d' >&2; exit 3; }; printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' | $S tee /etc/ssh/sshd_config.d/10-burrow-keys.conf >/dev/null && $S sshd -t && { $S systemctl reload ssh 2>/dev/null || $S systemctl reload sshd; }".to_string(),
-        Fix::NoRootPassword => "grep -qsE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config.d' /etc/ssh/sshd_config || { echo 'This server does not read /etc/ssh/sshd_config.d' >&2; exit 3; }; printf 'PermitRootLogin prohibit-password\\n' | $S tee /etc/ssh/sshd_config.d/10-burrow-root.conf >/dev/null && $S sshd -t && { $S systemctl reload ssh 2>/dev/null || $S systemctl reload sshd; }".to_string(),
+        Fix::KeysOnly => "grep -qsE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config.d' /etc/ssh/sshd_config || { echo 'This server does not read /etc/ssh/sshd_config.d' >&2; exit 3; }; printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' | $S tee /etc/ssh/sshd_config.d/10-burrow-keys.conf >/dev/null && $S sshd -t && { $S sshd -T 2>/dev/null | grep -qi '^passwordauthentication no' || { $S rm -f /etc/ssh/sshd_config.d/10-burrow-keys.conf; echo 'Another setting in /etc/ssh still allows passwords, so nothing was changed. Look for PasswordAuthentication yes in /etc/ssh/sshd_config and /etc/ssh/sshd_config.d' >&2; exit 4; }; } && { $S systemctl reload ssh 2>/dev/null || $S systemctl reload sshd; }".to_string(),
+        Fix::NoRootPassword => "grep -qsE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config.d' /etc/ssh/sshd_config || { echo 'This server does not read /etc/ssh/sshd_config.d' >&2; exit 3; }; printf 'PermitRootLogin prohibit-password\\n' | $S tee /etc/ssh/sshd_config.d/10-burrow-root.conf >/dev/null && $S sshd -t && { $S sshd -T 2>/dev/null | grep -qiE '^permitrootlogin (prohibit-password|without-password|no)' || { $S rm -f /etc/ssh/sshd_config.d/10-burrow-root.conf; echo 'Another setting in /etc/ssh still lets root use a password, so nothing was changed. Look for PermitRootLogin yes in /etc/ssh/sshd_config and /etc/ssh/sshd_config.d' >&2; exit 4; }; } && { $S systemctl reload ssh 2>/dev/null || $S systemctl reload sshd; }".to_string(),
         Fix::Firewall => {
             let mut rules: Vec<String> = r.ports.iter().filter(|p| p.open && (p.udp || p.number != r.ssh_port)).map(|p| format!("$S ufw allow {}/{} >/dev/null", p.number, if p.udp { "udp" } else { "tcp" })).collect();
             rules.push(format!("$S ufw allow {}/tcp >/dev/null && $S ufw --force enable", r.ssh_port));
@@ -402,6 +402,9 @@ pub async fn rotate(hosts: Vec<Host>, vault: Vault, old: SshKey) -> Result<Vec<R
 
 #[derive(Default)]
 pub struct SecurityState {
+    filter: String,
+    order: Option<(std::time::Instant, String, usize, Vec<usize>)>,
+    opened: std::collections::HashSet<String>,
     pub reports: HashMap<String, Job<Report>>,
     pub fixing: HashMap<String, (Fix, Job<String>)>,
     pub confirm: Option<(String, Fix, Report)>,
@@ -426,6 +429,32 @@ fn start_check(app: &mut App, id: &str) {
     job.start(&app.shared.rt, &app.shared.ctx, check(h, vault));
 }
 
+fn problems(app: &App, h: &Host) -> Option<(usize, bool)> {
+    let r = app.pages.security.reports.get(&h.id)?.result()?.ok()?;
+    let list = findings(&r, h);
+    Some((list.iter().filter(|f| !f.ok).count(), list.iter().any(|f| f.critical)))
+}
+
+fn in_order(app: &mut App) -> Vec<usize> {
+    let (filter, count) = (app.pages.security.filter.clone(), app.vault.hosts.len());
+    if let Some((at, f, n, list)) = &app.pages.security.order {
+        if at.elapsed() < Duration::from_secs(1) && *f == filter && *n == count {
+            return list.clone();
+        }
+    }
+    let rank = |h: &Host| match (problems(app, h), app.pages.security.reports.get(&h.id).and_then(|j| j.result())) {
+        (Some((n, critical)), _) if n > 0 => !critical as u8,
+        (_, Some(Err(_))) => 2,
+        (Some(_), _) => 4,
+        _ => 3,
+    };
+    let mut list: Vec<(u8, usize)> = app.vault.hosts.iter().enumerate().filter(|(_, h)| h.matches(&filter)).map(|(i, h)| (rank(h), i)).collect();
+    list.sort();
+    let list: Vec<usize> = list.into_iter().map(|x| x.1).collect();
+    app.pages.security.order = Some((std::time::Instant::now(), filter, count, list.clone()));
+    list
+}
+
 pub fn page(app: &mut App, ui: &mut egui::Ui) {
     {
         crate::pages::head(app, ui, "Checks how each server is protected and fixes what's missing in one click. Burrow makes sure it can still log in after every change.", |app, ui| {
@@ -442,7 +471,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     }
-    let hosts = app.vault.hosts.clone();
+    let count = app.vault.hosts.len();
     let mut check_ids = vec![];
     let mut read_keys_for = None;
     let mut manage = None;
@@ -450,8 +479,16 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         update_all_ui(app, ui);
         keys_card(app, ui);
         ui.add_space(8.0);
-        for h in &hosts {
+        if count > 5 {
+            ui.add(kit::field(&mut app.pages.security.filter).hint_text("\u{E30C} Find a server").desired_width(260.0));
+            ui.add_space(6.0);
+        }
+        for i in in_order(app) {
+            let Some(id) = app.vault.hosts.get(i).map(|h| egui::Id::unique(("security-card", &h.id))) else { continue };
+            kit::only_near(ui, id, |ui| {
+            let h = &app.vault.hosts[i].clone();
             let job = app.pages.security.reports.get(&h.id).cloned();
+            let mut fine = false;
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -462,7 +499,8 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                     }
                     let narrow = ui.available_width() < 700.0;
                     let named = |mark: &str, text: &str| if narrow { mark.to_string() } else { format!("{mark}  {text}") };
-                    let summary = job.as_ref().and_then(|j| j.result()).and_then(|r| r.ok()).map(|r| findings(&r, h).iter().filter(|f| !f.ok).count());
+                    let summary = problems(app, h).map(|p| p.0);
+                    fine = summary == Some(0);
                     match summary {
                         Some(0) => {
                             ui.label(RichText::new(format!("{}  All good", icon::CHECK_CIRCLE)).color(pal::OK()));
@@ -471,6 +509,12 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                             ui.label(RichText::new(format!("{}  {n} to look at", icon::WARNING)).color(pal::WARN()));
                         }
                         None => {}
+                    }
+                    if fine {
+                        let open = app.pages.security.opened.contains(&h.id);
+                        if ui.link(if open { "Hide details" } else { "Show details" }).clicked() && !app.pages.security.opened.remove(&h.id) {
+                            app.pages.security.opened.insert(h.id.clone());
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let running = job.as_ref().is_some_and(|j| j.running());
@@ -493,14 +537,15 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                 if let Some(Err(e)) = job.as_ref().and_then(|j| j.result()) {
                     ui.label(RichText::new(e).size(12.5).color(pal::DANGER()));
                 }
-                if let Some(Ok(r)) = job.as_ref().and_then(|j| j.result()) {
+                if let Some(Ok(r)) = job.as_ref().and_then(|j| j.result()).filter(|_| !fine || app.pages.security.opened.contains(&h.id)) {
                     findings_ui(app, ui, h, &r);
                 }
                 authorized_ui(app, ui, h);
             });
+            });
             ui.add_space(6.0);
         }
-        if hosts.is_empty() {
+        if count == 0 {
             ui.label(RichText::new("Add a server first.").color(pal::MUTED()));
         }
     });
@@ -941,5 +986,33 @@ mod tests {
         assert_eq!(upgraded("Reading...\n7 upgraded, 0 newly installed, 0 to remove and 2 not upgraded.\n"), Some(7));
         assert_eq!(upgraded("Nothing to do.\nComplete!"), Some(0));
         assert_eq!(upgraded("whatever"), None);
+    }
+
+    #[test]
+    fn turning_passwords_off_is_checked() {
+        for (fix, word) in [(Fix::KeysOnly, "passwordauthentication no"), (Fix::NoRootPassword, "permitrootlogin")] {
+            let c = fix_cmd(fix, &Report::default());
+            assert!(c.contains("sshd -T") && c.contains(word), "{c}");
+        }
+    }
+
+    #[test]
+    fn servers_with_problems_come_first() {
+        let mut s = crate::ui_tests::Screen::new(crate::ui_tests::SIZES[1], &crate::ui_tests::vault(), App::new);
+        s.app.page = crate::app::Page::Security;
+        let bad = Report { password_login: Some(true), ..Default::default() };
+        let job: Job<Report> = Job::default();
+        job.start(&s.app.shared.rt, &s.app.shared.ctx, async move { Ok(bad) });
+        while job.running() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.app.pages.security.reports.insert("h7".into(), job);
+        s.settle();
+        let y = |s: &crate::ui_tests::Screen<App>, t: &str| s.need(t).y;
+        assert!(y(&s, "server-7") < y(&s, "server-1"));
+        s.app.pages.security.filter = "server-11".into();
+        s.settle();
+        s.need("server-11");
+        assert!(s.find("server-7").is_none());
     }
 }

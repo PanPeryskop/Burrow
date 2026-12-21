@@ -120,9 +120,9 @@ pub fn restore_cmd(j: &BackupJob) -> Result<String> {
             Ok(format!("{SUDO}$S tar -xzf - -C {}", shell_quote(&parent)))
         }
         _ if !safe_name(&j.target) || (!j.container.is_empty() && !safe_name(&j.container)) => bail!("Bad database or container name"),
-        BackupKind::Postgres if !j.container.is_empty() => Ok(format!("{SUDO}$S docker exec -i {} sh -c \"pg_restore -U \\\"\\${{POSTGRES_USER:-postgres}}\\\" --clean --if-exists -d '{}'\"", j.container, j.target)),
+        BackupKind::Postgres if !j.container.is_empty() => Ok(format!("{SUDO}$S docker exec -i {} sh -c \"pg_restore -U \\\"\\${{POSTGRES_USER:-postgres}}\\\" --clean --if-exists --single-transaction --exit-on-error -d '{}'\"", j.container, j.target)),
         BackupKind::Postgres => Ok(format!(
-            "if [ \"$(id -u)\" = 0 ]; then runuser -u postgres -- pg_restore --clean --if-exists -d '{0}'; elif sudo -n true 2>/dev/null; then sudo -n -u postgres pg_restore --clean --if-exists -d '{0}'; else pg_restore --clean --if-exists -d '{0}'; fi",
+            "if [ \"$(id -u)\" = 0 ]; then runuser -u postgres -- pg_restore --clean --if-exists --single-transaction --exit-on-error -d '{0}'; elif sudo -n true 2>/dev/null; then sudo -n -u postgres pg_restore --clean --if-exists --single-transaction --exit-on-error -d '{0}'; else pg_restore --clean --if-exists --single-transaction --exit-on-error -d '{0}'; fi",
             j.target
         )),
         BackupKind::Mysql if !j.container.is_empty() => Ok(format!(
@@ -613,7 +613,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                     let ic = if j.kind == BackupKind::Folder { icon::FOLDER } else { icon::DATABASE };
                     kit::avatar(ui, ic, pal::ACCENT(), 32.0);
                     ui.vertical(|ui| {
-                        ui.set_max_width((ui.available_width() - 430.0).max(140.0));
+                        ui.set_max_width((ui.available_width() - 300.0).max(140.0));
                         ui.label(RichText::new(&j.name).strong().color(pal::TEXT()));
                         let place = if j.container.is_empty() { String::new() } else { format!(" in container {}", j.container) };
                         ui.label(RichText::new(format!("{} {}{place} on {host} · {} · keeps {}", j.kind.label(), j.target, every_label(j.every_hours).to_lowercase(), j.keep)).size(12.0).color(pal::MUTED()));
@@ -631,17 +631,23 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(icon::TRASH).on_hover_text("Delete this backup plan (the saved files stay)").clicked() {
-                            app.pages.backups.delete = Some(j.id.clone());
-                        }
-                        if ui.button("\u{E3B4}").on_hover_text("Edit").clicked() {
-                            app.pages.backups.edit = Some(j.clone());
-                        }
-                        if ui.button(format!("{}  Files", icon::FOLDER_OPEN)).clicked() {
-                            let d = folder(&app.vault, &j);
-                            let _ = std::fs::create_dir_all(&d);
-                            crate::files::open_with_system(&d.to_string_lossy());
-                        }
+                        crate::ui::menu_button(ui, icon::DOTS_THREE_VERTICAL, |ui| {
+                            if ui.button(format!("{}  Open the folder with copies", icon::FOLDER_OPEN)).clicked() {
+                                let d = folder(&app.vault, &j);
+                                let _ = std::fs::create_dir_all(&d);
+                                crate::files::open_with_system(&d.to_string_lossy());
+                                ui.close();
+                            }
+                            if ui.button("\u{E3B4}  Edit").clicked() {
+                                app.pages.backups.edit = Some(j.clone());
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(RichText::new(format!("{}  Delete this plan", icon::TRASH)).color(pal::DANGER())).on_hover_text("The saved files stay").clicked() {
+                                app.pages.backups.delete = Some(j.id.clone());
+                                ui.close();
+                            }
+                        }).response.on_hover_text("More actions");
                         if ui.button(format!("{}  Restore...", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
                             restore_of = Some(j.clone());
                         }
@@ -801,15 +807,9 @@ fn editor(app: &mut App, ui: &mut egui::Ui) {
         ui.set_width(ui.available_width());
         egui::Grid::new("backup-edit").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
             ui.label("Server");
-            let current = app.vault.host_by_id(&j.host_id).map(|h| h.display_name()).unwrap_or_else(|| "Pick a server".into());
-            egui::ComboBox::from_id_salt("backup-host").width(260.0).selected_text(current).show_ui(ui, |ui| {
-                for h in &app.vault.hosts {
-                    if ui.selectable_label(h.id == j.host_id, h.display_name()).clicked() {
-                        j.host_id = h.id.clone();
-                        app.pages.backups.found.reset();
-                    }
-                }
-            });
+            if kit::server_pick(ui, "backup-host", 260.0, &app.vault.hosts, &mut j.host_id).changed() {
+                app.pages.backups.found.reset();
+            }
             ui.end_row();
             ui.label("What");
             ui.horizontal(|ui| {
@@ -1074,5 +1074,13 @@ mod tests {
         assert_eq!(left, ["2026-01-03_000000.dump", "2026-01-02_000000.dump"]);
         assert!(dir.join("notes.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_postgres_restore_changes_nothing() {
+        for container in ["", "db"] {
+            let c = restore_cmd(&BackupJob { kind: BackupKind::Postgres, target: "shop".into(), container: container.into(), ..Default::default() }).unwrap();
+            assert_eq!(c.matches("pg_restore").count(), c.matches("--single-transaction --exit-on-error").count(), "{c}");
+        }
     }
 }
