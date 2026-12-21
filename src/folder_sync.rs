@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use egui::RichText;
 use egui_phosphor::regular as icon;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,12 +25,60 @@ pub struct Stamp {
     pub at: i64,
     pub by: String,
     pub hash: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: Fields,
 }
+
+pub type Fields = BTreeMap<String, (i64, String)>;
 
 impl Stamp {
     fn newer(&self, than: &Stamp) -> bool {
         (self.at, &self.by) > (than.at, &than.by)
     }
+}
+
+fn fields_of(c: &str, v: &Value, old: &Fields, at: i64) -> Fields {
+    lan_sync::shared_fields(c, v)
+        .map(|(k, v)| {
+            let hash = lan_sync::field_hash(v);
+            let kept = old.get(k).filter(|o| o.1 == hash).cloned();
+            (k.clone(), kept.unwrap_or((at, hash)))
+        })
+        .collect()
+}
+
+fn join(c: &str, a: (&Stamp, &Value), b: (&Stamp, &Value)) -> (Stamp, Value) {
+    let newer = if b.0.newer(a.0) { b } else { a };
+    if a.0.fields.is_empty() || b.0.fields.is_empty() {
+        return (newer.0.clone(), newer.1.clone());
+    }
+    let (mut stamp, mut out) = (newer.0.clone(), newer.1.clone());
+    for (k, f) in a.0.fields.iter().chain(&b.0.fields) {
+        if stamp.fields.get(k).is_none_or(|s| f > s) {
+            stamp.fields.insert(k.clone(), f.clone());
+        }
+    }
+    for (k, f) in &stamp.fields {
+        let from = if a.0.fields.get(k) == Some(f) { a.1 } else { b.1 };
+        if out[k.as_str()] != from[k.as_str()] {
+            out[k.as_str()] = from[k.as_str()].clone();
+        }
+    }
+    stamp.hash = Some(hash_value(c, &out));
+    (stamp, out)
+}
+
+fn clashes(c: &str, id: &str, old: Option<&Stamps>, ours: (&Stamp, &Value), theirs: (&Stamp, &Value)) -> Vec<String> {
+    let Some(old) = old.and_then(|o| o.get(c)).and_then(|m| m.get(id)) else { return vec![] };
+    let mut out = vec![];
+    for (k, was) in &old.fields {
+        if let (Some(o), Some(t)) = (ours.0.fields.get(k), theirs.0.fields.get(k)) {
+            if o.1 != was.1 && t.1 != was.1 && o.1 != t.1 {
+                out.push(format!("{}: {k}", lan_sync::name_of(if t > o { ours.1 } else { theirs.1 })));
+            }
+        }
+    }
+    out
 }
 
 pub type Stamps = BTreeMap<String, BTreeMap<String, Stamp>>;
@@ -58,12 +107,20 @@ pub fn observe(stamps: &mut Stamps, items: &Items, by: &str, now: i64, first: Op
         let known = stamps.entry(c.clone()).or_default();
         for (id, v) in list {
             let hash = Some(hash_value(c, v));
-            if known.get(id).is_none_or(|s| s.hash != hash) {
-                known.insert(id.clone(), Stamp { at, by: by.into(), hash });
+            match known.get_mut(id) {
+                Some(s) if s.hash == hash => {
+                    if s.fields.is_empty() {
+                        s.fields = fields_of(c, v, &s.fields, s.at);
+                    }
+                }
+                old => {
+                    let fields = fields_of(c, v, &old.map(|s| s.fields.clone()).unwrap_or_default(), at);
+                    known.insert(id.clone(), Stamp { at, by: by.into(), hash, fields });
+                }
             }
         }
         for (_, s) in known.iter_mut().filter(|(id, s)| s.hash.is_some() && !list.contains_key(*id)) {
-            *s = Stamp { at, by: by.into(), hash: None };
+            *s = Stamp { at, by: by.into(), ..Default::default() };
         }
     }
 }
@@ -74,7 +131,17 @@ pub fn latest(copies: &[Copy]) -> Copy {
         for (c, list) in copy.stamps.iter().filter(|(c, _)| lan_sync::COLLECTIONS.contains(&c.as_str())) {
             for (id, s) in list {
                 let item = copy.items.get(c).and_then(|m| m.get(id));
-                if item.is_some() != s.hash.is_some() || out.stamps.get(c).and_then(|m| m.get(id)).is_some_and(|o| !s.newer(o)) {
+                if item.is_some() != s.hash.is_some() {
+                    continue;
+                }
+                let have = out.stamps.get(c).and_then(|m| m.get(id)).cloned();
+                if let (Some(o), Some(own), Some(v)) = (&have, out.items.get(c).and_then(|m| m.get(id)), item) {
+                    let (stamp, v) = join(c, (o, own), (s, v));
+                    out.stamps.entry(c.clone()).or_default().insert(id.clone(), stamp);
+                    out.items.entry(c.clone()).or_default().insert(id.clone(), v);
+                    continue;
+                }
+                if have.is_some_and(|o| !s.newer(&o)) {
                     continue;
                 }
                 out.stamps.entry(c.clone()).or_default().insert(id.clone(), s.clone());
@@ -94,6 +161,13 @@ pub fn merge(items: &mut Items, stamps: &mut Stamps, theirs: &Copy) -> Summary {
     for (c, list) in &theirs.stamps {
         let (items, known) = (items.entry(c.clone()).or_default(), stamps.entry(c.clone()).or_default());
         for (id, s) in list {
+            if let (Some(k), Some(own), Some(v)) = (known.get(id), items.get(id), theirs.items.get(c).and_then(|m| m.get(id))) {
+                let (stamp, v) = join(c, (k, own), (s, v));
+                sum.updated += (hash_value(c, own) != hash_value(c, &v)) as usize;
+                items.insert(id.clone(), v);
+                known.insert(id.clone(), stamp);
+                continue;
+            }
             if known.get(id).is_some_and(|k| !s.newer(k)) {
                 continue;
             }
@@ -115,6 +189,9 @@ fn settle(stamps: &mut Stamps, items: &Items) {
         list.retain(|id, s| match items.get(c).and_then(|m| m.get(id)) {
             Some(v) => {
                 s.hash = Some(hash_value(c, v));
+                for (k, f) in s.fields.iter_mut() {
+                    f.1 = lan_sync::field_hash(&v[k.as_str()]);
+                }
                 true
             }
             None => s.hash.is_none(),
@@ -146,8 +223,9 @@ pub fn round(vault: &Vault, old: Option<&Stamps>, others: &[Copy], me: &str, now
                     let Some(own) = items.get_mut(c).and_then(|m| m.get_mut(id)) else { continue };
                     let filled = lan_sync::fill_blanks(v, own);
                     if hash_value(c, &filled) != hash_value(c, v) {
-                        let top = theirs.stamps[c][id].at;
-                        stamps.entry(c.clone()).or_default().insert(id.clone(), Stamp { at: now.max(top.saturating_add(1)), by: me.into(), hash: Some(hash_value(c, &filled)) });
+                        let top = &theirs.stamps[c][id];
+                        let at = now.max(top.at.saturating_add(1));
+                        stamps.entry(c.clone()).or_default().insert(id.clone(), Stamp { at, by: me.into(), hash: Some(hash_value(c, &filled)), fields: fields_of(c, &filled, &top.fields, at) });
                         *own = filled;
                     }
                 }
@@ -157,6 +235,14 @@ pub fn round(vault: &Vault, old: Option<&Stamps>, others: &[Copy], me: &str, now
     let before = items.clone();
     let (mut tried, mut tried_stamps) = (items.clone(), stamps.clone());
     let mut summary = merge(&mut tried, &mut tried_stamps, &theirs);
+    for (c, list) in &theirs.stamps {
+        for (id, s) in list {
+            if let (Some(o), Some(own), Some(v)) = (stamps.get(c).and_then(|m| m.get(id)), items.get(c).and_then(|m| m.get(id)), theirs.items.get(c).and_then(|m| m.get(id))) {
+                summary.lost.extend(clashes(c, id, old, (o, own), (s, v)));
+            }
+        }
+    }
+    summary.conflicts = summary.lost.len();
     let mut held = 0;
     if lan_sync::wipes_out(&before, &theirs.items, &tried, &summary) {
         held = summary.removed;
@@ -167,7 +253,7 @@ pub fn round(vault: &Vault, old: Option<&Stamps>, others: &[Copy], me: &str, now
                 let kept = tried.entry(c.clone()).or_default();
                 if !kept.contains_key(id) {
                     kept.insert(id.clone(), v.clone());
-                    tried_stamps.entry(c.clone()).or_default().insert(id.clone(), Stamp { at, by: me.into(), hash: None });
+                    tried_stamps.entry(c.clone()).or_default().insert(id.clone(), Stamp { at, by: me.into(), ..Default::default() });
                 }
             }
         }
@@ -301,9 +387,10 @@ pub struct State {
     looked: Option<Instant>,
     seen: Option<Seen>,
     vault_at: Option<std::time::SystemTime>,
-    reading: Job<Arc<Read>>,
-    writing: Job<Keys>,
-    pending: String,
+    reading: Job<Arc<Fresh>>,
+    writing: Job<(Keys, String)>,
+    to_write: bool,
+    own_exists: bool,
     changed: Job<bool>,
     pub others: Vec<String>,
     pub problems: Vec<String>,
@@ -317,11 +404,15 @@ fn config(app: &App) -> Option<(String, String, String)> {
     (s.folder_on && !s.folder.trim().is_empty() && !s.folder_id.is_empty() && s.folder_password.chars().count() >= MIN_PASSWORD).then(|| (s.folder.trim().to_string(), s.folder_password.clone(), s.folder_id.clone()))
 }
 
-fn take_in(app: &mut App, read: &Read) {
-    let me = lan_sync::device_id();
+struct Fresh {
+    read: Read,
+    round: Option<Round>,
+    vault: Vault,
+}
+
+fn take_in(app: &mut App, r: &Round) {
     let st = &app.pages.folder_sync;
     let Some((_, _, id)) = st.config.clone() else { return };
-    let r = round(&app.vault, st.memory.as_ref().map(|m| &m.stamps), &read.copies, &me, crate::clock::unix());
     if r.held > 0 {
         app.toast(format!("The shared folder would have removed {} things here, so Burrow kept them. If you really deleted them, delete them here too.", r.held), false);
     }
@@ -336,14 +427,16 @@ fn take_in(app: &mut App, read: &Read) {
             crate::inventory::rename(from, to);
             app.commands.rename_host(from, to);
         }
-        app.vault = r.vault;
+        app.vault = r.vault.clone();
         app.save();
         if r.summary.total() > 0 {
             app.toast(format!("Taken from the shared folder: {}", r.summary.describe()), true);
+        } else if !r.summary.lost.is_empty() {
+            app.toast(format!("Changed on two computers at once, the later change was kept. Replaced: {}", r.summary.lost_text()), true);
         }
     }
     let written = app.pages.folder_sync.memory.as_ref().map(|m| m.written.clone()).unwrap_or_default();
-    let memory = Memory { id, stamps: r.stamps, written };
+    let memory = Memory { id, stamps: r.stamps.clone(), written };
     save_memory(&memory);
     app.pages.folder_sync.memory = Some(memory);
 }
@@ -358,11 +451,10 @@ pub fn tick(app: &mut App) {
     let dir = PathBuf::from(dir);
     let me = lan_sync::device_id();
     match app.pages.folder_sync.writing.take() {
-        Some(Ok(keys)) => {
+        Some(Ok((keys, digest))) => {
             let st = &mut app.pages.folder_sync;
             st.keys = keys;
             st.done_at = Some(crate::clock::text("%H:%M"));
-            let digest = std::mem::take(&mut st.pending);
             if let Some(m) = st.memory.as_mut() {
                 m.written = digest;
                 save_memory(m);
@@ -372,7 +464,8 @@ pub fn tick(app: &mut App) {
         None => {}
     }
     match app.pages.folder_sync.reading.take() {
-        Some(Ok(read)) => {
+        Some(Ok(fresh)) => {
+            let read = &fresh.read;
             let st = &mut app.pages.folder_sync;
             st.keys = read.keys.clone();
             st.others = read.copies.iter().map(|c| c.name.clone()).collect();
@@ -381,20 +474,14 @@ pub fn tick(app: &mut App) {
             if st.memory.is_none() && !read.problems.is_empty() {
                 return;
             }
-            take_in(app, &read);
-            app.save_now();
-            let st = &mut app.pages.folder_sync;
-            st.vault_at = model::vault_mtime();
-            let Some(memory) = &st.memory else { return };
-            let copy = Copy { by: me.clone(), name: lan_sync::computer_name(), items: items_of(&app.vault), stamps: memory.stamps.clone() };
-            let digest = digest(&copy);
-            if digest == memory.written && read.own_exists {
-                st.done_at = Some(crate::clock::text("%H:%M"));
+            let Some(round) = &fresh.round else { return };
+            if app.vault != fresh.vault {
+                app.pages.folder_sync.vault_at = None;
                 return;
             }
-            st.pending = digest;
-            let keys = st.keys.clone();
-            st.writing.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || write_own(&dir, &password, &copy, keys)).await? });
+            app.pages.folder_sync.own_exists = read.own_exists;
+            take_in(app, round);
+            app.pages.folder_sync.to_write = true;
         }
         Some(Err(e)) => app.pages.folder_sync.problems = vec![e],
         None => {
@@ -402,12 +489,36 @@ pub fn tick(app: &mut App) {
             if st.reading.running() || st.writing.running() || st.changed.running() {
                 return;
             }
+            if st.to_write {
+                if !app.saved() {
+                    return;
+                }
+                let st = &mut app.pages.folder_sync;
+                st.to_write = false;
+                st.vault_at = model::vault_mtime();
+                let Some(memory) = &st.memory else { return };
+                let (vault, stamps, written, own_exists, keys) = (app.vault.clone(), memory.stamps.clone(), memory.written.clone(), st.own_exists, st.keys.clone());
+                st.writing.start(&app.shared.rt, &app.shared.ctx, async move {
+                    tokio::task::spawn_blocking(move || {
+                        let copy = Copy { by: me, name: lan_sync::computer_name(), items: items_of(&vault), stamps };
+                        let digest = digest(&copy);
+                        let keys = if digest == written && own_exists { keys } else { write_own(&dir, &password, &copy, keys)? };
+                        Ok((keys, digest))
+                    })
+                    .await?
+                });
+                return;
+            }
             let changed = matches!(st.changed.take(), Some(Ok(true)));
             let saved = st.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) && st.vault_at != model::vault_mtime();
             if changed || saved {
                 st.looked = Some(Instant::now());
-                let keys = st.keys.clone();
-                st.reading.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || read_all(&dir, &file_of(&me), &me, &password, keys).map(Arc::new)).await? });
+                let (keys, vault, old) = (st.keys.clone(), app.vault.clone(), st.memory.as_ref().map(|m| m.stamps.clone()));
+                st.reading.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || {
+                    let read = read_all(&dir, &file_of(&me), &me, &password, keys)?;
+                    let round = (old.is_some() || read.problems.is_empty()).then(|| round(&vault, old.as_ref(), &read.copies, &me, crate::clock::unix()));
+                    Ok(Arc::new(Fresh { read, round, vault }))
+                }).await? });
             } else if st.looked.is_none_or(|t| t.elapsed() > LOOK_EVERY) {
                 st.looked = Some(Instant::now());
                 let seen = st.seen.clone();
@@ -527,7 +638,7 @@ mod tests {
     }
 
     fn host(id: &str, label: &str, address: &str) -> Host {
-        Host { id: id.into(), label: label.into(), address: address.into(), ..Default::default() }
+        Host { id: id.into(), label: label.into(), address: address.into(), agent_access: true, ..Default::default() }
     }
 
     impl Computer {
@@ -695,8 +806,95 @@ mod tests {
     }
 
     #[test]
+    fn the_window_does_not_freeze_while_the_vault_is_locked() {
+        let dir = std::env::temp_dir().join(format!("burrow-folder-{}", model::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut v = Vault { hosts: vec![host("1", "web", "10.0.0.1")], ..Default::default() };
+        v.settings.check_updates = false;
+        v.settings.last_seen_version = env!("CARGO_PKG_VERSION").into();
+        v.settings.sync = model::SyncSettings { folder_on: true, folder: dir.to_string_lossy().to_string(), folder_id: model::new_id(), folder_password: "a long password".into(), ..Default::default() };
+        let mut s = crate::ui_tests::Screen::new(crate::ui_tests::SIZES[1], &v, App::new);
+        let start = Instant::now();
+        while s.app.pages.folder_sync.done_at.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", s.app.pages.folder_sync.problems);
+            s.pass(vec![]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut other = Computer::new("other", vec![host("2", "theirs", "10.0.0.2")]);
+        other.sync(&[], 100);
+        write_own(&dir, "a long password", &other.copy, Keys::new()).unwrap();
+        let held = std::thread::spawn(|| {
+            let lock = model::lock_vault();
+            std::thread::sleep(Duration::from_millis(4000));
+            drop(lock);
+        });
+        let (start, mut slowest) = (Instant::now(), Duration::ZERO);
+        while start.elapsed() < Duration::from_secs(8) && s.app.vault.hosts.len() < 2 {
+            let one = Instant::now();
+            s.pass(vec![]);
+            slowest = slowest.max(one.elapsed());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        held.join().unwrap();
+        assert_eq!(s.app.vault.hosts.len(), 2);
+        assert!(slowest < Duration::from_millis(700), "one frame took {slowest:?}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn made_passwords_are_long_enough() {
         assert_eq!(good_password().len(), 29);
         assert_ne!(good_password(), good_password());
+    }
+
+    #[test]
+    fn different_fields_changed_on_two_computers_are_both_kept() {
+        let mut a = Computer::new("a", vec![host("1", "web", "10.0.0.1")]);
+        let mut b = Computer::new("b", vec![]);
+        let mut c = Computer::new("c", vec![]);
+        a.sync(&[], 100);
+        b.sync(&[&a], 110);
+        c.sync(&[&a, &b], 115);
+        a.vault.hosts[0].label = "shop".into();
+        b.vault.hosts[0].password = "new".into();
+        a.sync(&[&b, &c], 120);
+        b.sync(&[&a, &c], 130);
+        c.sync(&[&a, &b], 135);
+        a.sync(&[&b, &c], 140);
+        for v in [&a.vault, &b.vault, &c.vault] {
+            assert_eq!((v.hosts[0].label.as_str(), v.hosts[0].password.as_str()), ("shop", "new"));
+        }
+        assert_eq!(a.sync(&[&b, &c], 150).total() + b.sync(&[&a, &c], 160).total() + c.sync(&[&a, &b], 170).total(), 0);
+        a.vault.hosts[0].label = "from a".into();
+        b.vault.hosts[0].label = "from b".into();
+        a.sync(&[&b, &c], 200);
+        let lost = b.sync(&[&a, &c], 210).lost;
+        assert_eq!(lost, ["from a: label"]);
+        a.sync(&[&b, &c], 220);
+        assert_eq!((a.labels(), b.labels()), (vec!["from b"], vec!["from b"]));
+    }
+
+    #[test]
+    fn copies_made_by_an_older_burrow_still_sync() {
+        let mut a = Computer::new("a", vec![host("1", "web", "10.0.0.1")]);
+        let mut b = Computer::new("b", vec![]);
+        let forget = |c: &mut Computer| {
+            for s in c.copy.stamps.values_mut().chain(c.stamps.as_mut().unwrap().values_mut()).flat_map(|m| m.values_mut()) {
+                *s = serde_json::from_value(serde_json::json!({"at": s.at, "by": s.by, "hash": s.hash})).unwrap();
+            }
+        };
+        a.sync(&[], 100);
+        forget(&mut a);
+        b.sync(&[&a], 110);
+        a.vault.hosts[0].label = "newer".into();
+        a.sync(&[&b], 120);
+        forget(&mut a);
+        b.sync(&[&a], 130);
+        assert_eq!(b.labels(), ["newer"]);
+        b.vault.hosts[0].password = "p".into();
+        b.sync(&[&a], 140);
+        a.sync(&[&b], 150);
+        assert_eq!((a.labels(), a.vault.hosts[0].password.as_str()), (vec!["newer"], "p"));
     }
 }

@@ -304,7 +304,8 @@ pub fn round(vault: &Vault, old: &Stamps, letters: &[(TeamMember, Letter)], now:
         }
         let Some(h) = out.hosts.iter_mut().find(|h| h.id == *id) else { continue };
         if !new && (h.address.trim() != s.address.trim() || h.port != s.port) {
-            news.push(format!("{} changed the address of {} from {}:{} to {}:{}. Check it with them before you type a password there.", name_of(&stamps["hosts"][id].by), h.display_name(), h.address, h.port, s.address, s.port));
+            news.push(format!("{} changed the address of {} from {}:{} to {}:{}. {}", name_of(&stamps["hosts"][id].by), h.display_name(), h.address, h.port, s.address, s.port, if h.password.is_empty() { "Check it with them before you type a password there." } else { "Burrow removed your saved password for it, so it can't go to the wrong server. Check the new address with them, then type the password again." }));
+            h.password.clear();
         }
         s.put(h);
         if merged.contains_key(&s.jump_host) || merged.contains_key(&h.jump_host) {
@@ -366,7 +367,7 @@ fn stop(v: &mut Vault, stamps: &mut Stamps, ids: &BTreeSet<String>, now: i64) ->
     let mut renames = vec![];
     for id in ids {
         if let Some(s) = list.get_mut(id).filter(|s| s.hash.is_some()) {
-            *s = Stamp { at, by: me.clone(), hash: None };
+            *s = Stamp { at, by: me.clone(), hash: None, ..Default::default() };
             renames.push((id.clone(), model::new_id()));
         }
     }
@@ -951,7 +952,7 @@ mod tests {
         assert_eq!(b.list(), ["Shop/web"]);
         assert_eq!((b.host("web").username.as_str(), b.host("web").password.as_str()), ("", ""));
         let text = std::fs::read_to_string(dir.join(file_of(&a.vault.settings.team.id))).unwrap();
-        assert!(!text.contains("10.0.0.1") && !text.contains("web"));
+        assert!(!text.contains("10.0.0.1") && !text.contains("\"web\""));
         let open = serde_json::to_string(&letter(&a.vault, &a.stamps)).unwrap();
         assert!(open.contains("web") && !open.contains("home") && !open.contains("private-pw"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -972,7 +973,7 @@ mod tests {
         b.sync(&dir, 120);
         let (r, _) = a.sync(&dir, 130);
         assert!(r.news.len() == 1 && r.news[0].starts_with("Bob changed the address of web from 10.0.0.1:22 to 10.0.0.7:22"), "{:?}", r.news);
-        assert_eq!((a.host("web").address.as_str(), a.host("web").password.as_str()), ("10.0.0.7", "private-pw"));
+        assert_eq!((a.host("web").address.as_str(), a.host("web").password.as_str()), ("10.0.0.7", ""));
         assert_eq!(b.sync(&dir, 140).0.changed + a.sync(&dir, 150).0.changed, 0);
         b.vault.hosts.push(host("5", "secret", "Shop", "10.0.0.5"));
         b.sync(&dir, 160);

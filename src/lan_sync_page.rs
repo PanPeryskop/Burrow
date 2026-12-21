@@ -28,6 +28,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
     let mut sync_one: Option<Peer> = None;
     let mut sync_all = false;
     let mut scan = false;
+    let mut wider = false;
     kit::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         kit::heading(ui, "Sync with your other computers");
@@ -42,7 +43,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         egui::Grid::new("sync-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
             ui.label("Sync password");
             ui.horizontal(|ui| {
-                changed |= ui.add(kit::field(&mut s.password).password(!app.pages.sync_ui.show_password).hint_text(format!("at least {} characters", crate::bundle::MIN_PASSWORD)).desired_width(240.0)).changed();
+                changed |= ui.add(kit::field(&mut s.password).password(!app.pages.sync_ui.show_password).hint_text(format!("at least {} characters", crate::lan_sync::MIN_PASSWORD)).desired_width(240.0)).changed();
                 let eye = if app.pages.sync_ui.show_password { icon::EYE_SLASH } else { icon::EYE };
                 if ui.button(eye).on_hover_text("Show or hide").clicked() {
                     app.pages.sync_ui.show_password = !app.pages.sync_ui.show_password;
@@ -50,8 +51,8 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
             });
             ui.end_row();
             ui.label("");
-            let short = s.password.chars().count() < crate::bundle::MIN_PASSWORD;
-            ui.label(RichText::new(if short { format!("Use at least {} characters. Every computer needs the same password.", crate::bundle::MIN_PASSWORD) } else { "Every computer needs this same password.".to_string() }).size(12.0).color(if short { pal::WARN() } else { pal::MUTED() }));
+            let short = s.password.chars().count() < crate::lan_sync::MIN_PASSWORD;
+            ui.label(RichText::new(if short { format!("Use at least {} characters. Every computer needs the same password.", crate::lan_sync::MIN_PASSWORD) } else { "Every computer needs this same password.".to_string() }).size(12.0).color(if short { pal::WARN() } else { pal::MUTED() }));
             ui.end_row();
             ui.label("This computer");
             ui.vertical(|ui| {
@@ -106,7 +107,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
                 if ui.add_enabled(ready && usable > 0 && busy.is_empty(), kit::primary_button(&format!("{}  Sync now", icon::ARROWS_CLOCKWISE))).clicked() {
                     sync_all = true;
                 }
-                if ui.add_enabled(ready && !scanning, egui::Button::new(format!("{}  Look again", icon::MAGNIFYING_GLASS))).on_hover_text("Checks every address on this network. When nothing is found, also other home networks behind your router").clicked() {
+                if ui.add_enabled(ready && !scanning, egui::Button::new(format!("{}  Look again", icon::MAGNIFYING_GLASS))).on_hover_text("Checks every address on this network").clicked() {
                     scan = true;
                 }
             });
@@ -165,7 +166,10 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.add_space(8.0);
         ui.collapsing(RichText::new("Computers behind another router").size(12.5), |ui| {
-            ui.label(RichText::new("Burrow finds computers connected to the same router by itself. When it finds none and you click Look again, it also looks behind the routers between this computer and the internet and on common home networks, and adds what it finds here. A computer behind a second router can reach your main network, but not the other way around, so let that computer do the looking. If a computer still does not show up, add its address, or a whole network like 192.168.1.0/24.").size(12.0).color(pal::MUTED()));
+            ui.label(RichText::new("Burrow finds computers connected to the same router by itself. The button below also looks behind the routers between this computer and the internet and on common home networks, and adds what it finds here. A computer behind a second router can reach your main network, but not the other way around, so let that computer do the looking. If a computer still does not show up, add its address, or a whole network like 192.168.1.0/24.").size(12.0).color(pal::MUTED()));
+            if ui.add_enabled(ready && !scanning && peers.is_empty(), egui::Button::new("Search other networks too")).on_hover_text("Asks up to 19 common home networks for Burrow and sends a ping to 1.1.1.1 to find the routers. In a company network this can set off an alarm, so ask first.").clicked() {
+                wider = true;
+            }
             if let Some(ip) = local_ip {
                 ui.label(RichText::new(format!("This computer is {ip}, listening on port {}.", if port == 0 { lan_sync::PORT } else { port })).size(12.0).color(pal::MUTED()));
             }
@@ -212,9 +216,9 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         app.dirty = true;
         app.pages.settings_saved_at = Some(std::time::Instant::now());
     }
-    if scan {
+    if scan || wider {
         let addrs = app.vault.settings.sync.addresses.clone();
-        app.sync.scan(&app.shared.rt, &app.shared.ctx, &addrs, true, true);
+        app.sync.scan(&app.shared.rt, &app.shared.ctx, &addrs, true, wider);
     }
     if sync_all {
         let n = lan_sync::sync_all(app);
