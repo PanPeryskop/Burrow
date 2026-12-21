@@ -1,3 +1,5 @@
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use parking_lot::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
