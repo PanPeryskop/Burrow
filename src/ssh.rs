@@ -1,6 +1,3 @@
-//! SSH plumbing shared by the window and the MCP server: connecting and
-//! authenticating, running commands, interactive shells, SFTP and port forwarding.
-
 use crate::model::{now, ForwardKind, Host, KnownHost, PortForward, SshKey, Vault};
 use anyhow::{anyhow, bail, Context, Result};
 use russh::client::{self, Handle};
@@ -13,8 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-// ---------- Connecting ----------
-
 #[derive(Clone, Debug)]
 pub struct SeenKey {
     pub key_type: String,
@@ -26,9 +21,6 @@ pub struct ClientHandler {
     seen: Arc<Mutex<Option<SeenKey>>>,
     banner: Arc<Mutex<String>>,
     open_login: bool,
-    /// The jump host session this connection is tunnelled through. The handler
-    /// lives exactly as long as this session, so the jump connection stays open
-    /// while needed and closes with it.
     _jump: Option<Handle<ClientHandler>>,
     reverse: Option<Arc<Reverse>>,
     agent: bool,
@@ -228,7 +220,6 @@ pub type SshHandle = Handle<ClientHandler>;
 
 pub struct Conn {
     pub handle: SshHandle,
-    /// Set when this server was seen for the first time (trust on first use).
     pub new_known: Option<KnownHost>,
 }
 
@@ -255,7 +246,6 @@ pub fn key_from_pem(name: &str, pem: &str, passphrase: &str) -> Result<SshKey> {
         bail!("This key lives on a security key (FIDO2). Add it to your SSH agent with ssh-add, then turn on \"Also try my SSH agent\" in the server's settings.");
     }
     let mut out = key_from_private(name, &k, passphrase)?;
-    // keep the original (possibly encrypted) text exactly as given
     out.private_key = pem.to_string();
     Ok(out)
 }
@@ -465,7 +455,6 @@ pub async fn connect(host: &Host, vault: &Vault) -> Result<Conn> {
 
 type ConnFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Conn>> + Send + 'a>>;
 
-/// Connect, going through the host's jump host first when it has one (ProxyJump).
 fn connect_via<'a>(host: &'a Host, vault: &'a Vault, depth: u8) -> ConnFuture<'a> {
     Box::pin(connect_inner(host, vault, depth))
 }
@@ -486,8 +475,6 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     if host.address.trim().is_empty() {
         bail!("This server has no address yet");
     }
-    // Known hosts are saved with the trimmed address, so look them up the same way;
-    // otherwise an address with stray spaces would skip the identity check every time.
     let address = host.address.trim();
     let expected = vault
         .known_hosts
@@ -538,7 +525,6 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     let res = tokio::time::timeout(Duration::from_secs(15), async move {
         match jump {
             Some(jump) => {
-                // Tunnel to the target through the jump host (like ssh -J).
                 let ch = jump
                     .channel_open_direct_tcpip(addr.0.clone(), addr.1 as u32, "127.0.0.1", 0)
                     .await?;
@@ -547,9 +533,6 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
                 client::connect_stream(Arc::new(config), ch.into_stream(), handler).await
             }
             None => {
-                // russh's own `connect` leaves Nagle's algorithm on, which holds back
-                // each keystroke until the previous packet is ACKed (tens to hundreds
-                // of ms of typing lag). Interactive SSH needs TCP_NODELAY, as OpenSSH sets.
                 let sock = tokio::net::TcpStream::connect(addr).await.map_err(russh::Error::from)?;
                 let _ = sock.set_nodelay(true);
                 let ts = sock.peer_addr().is_ok_and(|a| tailscale_ip(a.ip()));
@@ -684,8 +667,6 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     Ok(Conn { handle, new_known })
 }
 
-// ---------- Running commands ----------
-
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct ExecResult {
     pub stdout: String,
@@ -770,8 +751,6 @@ pub async fn install_public_key(handle: &SshHandle, public_key: &str) -> Result<
     exec(handle, &cmd, Duration::from_secs(20), None).await
 }
 
-// ---------- Interactive terminal sessions ----------
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessState {
     Connecting,
@@ -785,7 +764,6 @@ pub enum TermCmd {
     Close,
 }
 
-/// Events sessions and forwards send back to the window (so it can save them).
 pub enum AppEvent {
     Connected { host: Host, known: Option<KnownHost>, kind: &'static str, by_agent: bool },
     Toast(String, bool),
@@ -851,13 +829,11 @@ impl TermSession {
         let lines: Vec<String> = screen.rows(0, cols).take(row as usize + 1).collect();
         lines.iter().rev().find_map(|l| crate::term::prompt_cwd(l)).or(osc)
     }
-    /// Screen text including up to `extra` lines of scrollback above it.
     pub fn text_with_scrollback(&self, extra: usize) -> String {
         let mut p = self.parser.lock();
         let rows = p.screen().size().0.get();
         let keep = p.screen().scrollback();
         let mut lines: Vec<String> = vec![];
-        // walk scrollback pages from oldest to newest
         let mut off = extra;
         while off > 0 {
             p.screen_mut().set_scrollback(off);
@@ -1047,8 +1023,6 @@ pub fn spawn_session(
     sess
 }
 
-// ---------- SFTP ----------
-
 pub struct SftpConn {
     pub host: Host,
     pub handle: SshHandle,
@@ -1171,10 +1145,8 @@ fn upload_children(dir: &std::path::Path) -> Result<Vec<std::fs::DirEntry>> {
     Ok(out)
 }
 
-/// Upload a local file or whole folder.
 pub async fn upload(sftp: &russh_sftp::client::SftpSession, local: &std::path::Path, remote: &str, prog: &Progress) -> Result<()> {
     let mut stack = vec![(local.to_path_buf(), remote.to_string())];
-    // count size first for a meaningful progress bar
     let mut total = 0u64;
     let mut scan = vec![local.to_path_buf()];
     while let Some(p) = scan.pop() {
@@ -1204,9 +1176,6 @@ pub async fn upload(sftp: &russh_sftp::client::SftpSession, local: &std::path::P
     Ok(())
 }
 
-/// A file name that came from the server, checked before it is used on this computer.
-/// A hostile server could otherwise send names like `..\..\Startup\x.bat` or `C:\x`
-/// and make a folder download write files outside the destination folder.
 pub fn safe_local_name(name: &str) -> Result<&str> {
     let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -1222,7 +1191,6 @@ pub fn safe_local_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-/// Download a remote file or whole folder.
 pub async fn download(sftp: &russh_sftp::client::SftpSession, remote: &str, local: &std::path::Path, prog: &Progress) -> Result<()> {
     let mut stack = vec![(remote.to_string(), local.to_path_buf())];
     while let Some((r, l)) = stack.pop() {
@@ -1334,8 +1302,6 @@ pub async fn remove_recursive(sftp: &russh_sftp::client::SftpSession, path: &str
     }
     Ok(())
 }
-
-// ---------- Port forwarding ----------
 
 pub struct ActiveForward {
     pub forward: PortForward,

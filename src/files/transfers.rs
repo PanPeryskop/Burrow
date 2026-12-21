@@ -36,63 +36,63 @@ pub fn transfer_list(ui: &mut egui::Ui, id: u64, list: &mut Vec<Transfer>) -> Op
     let area = Rect::from_min_max(Pos2::new(inner.left(), head.bottom()), Pos2::new(inner.right(), rect.bottom() - 4.0));
     let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
     egui::ScrollArea::vertical().id_salt(("transfer-list", id)).auto_shrink([false, false]).stick_to_bottom(true).show_rows(&mut list_ui, TRANSFER_ROW, list.len(), |ui, range| {
-    ui.spacing_mut().item_spacing.y = 0.0;
-    for k in range {
-        let t = &list[k];
-        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TRANSFER_ROW), Sense::hover());
-        let painter = ui.painter().clone();
-        let done = t.prog.done.load(Ordering::Relaxed);
-        let total = t.prog.total.load(Ordering::Relaxed);
-        let state = t.state.lock().clone();
-        let (icon, color) = match &state {
-            None => ("\u{E2B2}", pal::ACCENT()),
-            Some(Ok(())) => ("\u{E182}", pal::OK()),
-            Some(Err(_)) => ("\u{E4F6}", pal::DANGER()),
-        };
-        let frac = match &state {
-            Some(Ok(())) => 1.0,
-            _ if total > 0 => (done as f32 / total as f32).clamp(0.0, 1.0),
-            _ => 0.0,
-        };
-        let secs = t.finished_at.unwrap_or_else(Instant::now).duration_since(t.started).as_secs_f32().max(0.1);
-        let txt = match &state {
-            Some(Err(e)) => e.clone(),
-            Some(Ok(())) => format!("{} · {} files · {:.0}s", human_size(done), t.prog.files.load(Ordering::Relaxed), secs),
-            None if total > 0 => format!("{} of {} · {}/s", human_size(done), human_size(total), human_size((done as f32 / secs) as u64)),
-            None => format!("{} · {}/s", human_size(done), human_size((done as f32 / secs) as u64)),
-        };
-        painter.text(Pos2::new(row.left() + 8.0, row.center().y), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(14.0), color);
-        let name_w = (row.width() * 0.3).clamp(140.0, 380.0);
-        let name_rect = Rect::from_min_max(Pos2::new(row.left() + 24.0, row.top()), Pos2::new(row.left() + 24.0 + name_w, row.bottom()));
-        painter.with_clip_rect(name_rect.intersect(ui.clip_rect())).text(name_rect.left_center(), egui::Align2::LEFT_CENTER, &t.label, egui::FontId::proportional(13.0), pal::TEXT());
-        let buttons_w = 64.0;
-        let status_w = (row.width() * 0.24).clamp(150.0, 320.0);
-        let status_rect = Rect::from_min_max(Pos2::new(row.right() - buttons_w - status_w, row.top()), Pos2::new(row.right() - buttons_w - 8.0, row.bottom()));
-        let status_color = if matches!(state, Some(Err(_))) { pal::DANGER() } else { pal::MUTED() };
-        painter.with_clip_rect(status_rect.intersect(ui.clip_rect())).text(status_rect.right_center(), egui::Align2::RIGHT_CENTER, &txt, egui::FontId::proportional(11.5), status_color);
-        let bar = Rect::from_min_max(Pos2::new(name_rect.right() + 14.0, row.center().y - 3.0), Pos2::new(status_rect.left() - 14.0, row.center().y + 3.0));
-        if bar.width() > 24.0 {
-            painter.rect_filled(bar, 3.0, pal::CARD_HOVER());
-            if frac > 0.0 {
-                painter.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height())), 3.0, color);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for k in range {
+            let t = &list[k];
+            let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TRANSFER_ROW), Sense::hover());
+            let painter = ui.painter().clone();
+            let done = t.prog.done.load(Ordering::Relaxed);
+            let total = t.prog.total.load(Ordering::Relaxed);
+            let state = t.state.lock().clone();
+            let (icon, color) = match &state {
+                None => ("\u{E2B2}", pal::ACCENT()),
+                Some(Ok(())) => ("\u{E182}", pal::OK()),
+                Some(Err(_)) => ("\u{E4F6}", pal::DANGER()),
+            };
+            let frac = match &state {
+                Some(Ok(())) => 1.0,
+                _ if total > 0 => (done as f32 / total as f32).clamp(0.0, 1.0),
+                _ => 0.0,
+            };
+            let secs = t.finished_at.unwrap_or_else(Instant::now).duration_since(t.started).as_secs_f32().max(0.1);
+            let txt = match &state {
+                Some(Err(e)) => e.clone(),
+                Some(Ok(())) => format!("{} · {} files · {:.0}s", human_size(done), t.prog.files.load(Ordering::Relaxed), secs),
+                None if total > 0 => format!("{} of {} · {}/s", human_size(done), human_size(total), human_size((done as f32 / secs) as u64)),
+                None => format!("{} · {}/s", human_size(done), human_size((done as f32 / secs) as u64)),
+            };
+            painter.text(Pos2::new(row.left() + 8.0, row.center().y), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(14.0), color);
+            let name_w = (row.width() * 0.3).clamp(140.0, 380.0);
+            let name_rect = Rect::from_min_max(Pos2::new(row.left() + 24.0, row.top()), Pos2::new(row.left() + 24.0 + name_w, row.bottom()));
+            painter.with_clip_rect(name_rect.intersect(ui.clip_rect())).text(name_rect.left_center(), egui::Align2::LEFT_CENTER, &t.label, egui::FontId::proportional(13.0), pal::TEXT());
+            let buttons_w = 64.0;
+            let status_w = (row.width() * 0.24).clamp(150.0, 320.0);
+            let status_rect = Rect::from_min_max(Pos2::new(row.right() - buttons_w - status_w, row.top()), Pos2::new(row.right() - buttons_w - 8.0, row.bottom()));
+            let status_color = if matches!(state, Some(Err(_))) { pal::DANGER() } else { pal::MUTED() };
+            painter.with_clip_rect(status_rect.intersect(ui.clip_rect())).text(status_rect.right_center(), egui::Align2::RIGHT_CENTER, &txt, egui::FontId::proportional(11.5), status_color);
+            let bar = Rect::from_min_max(Pos2::new(name_rect.right() + 14.0, row.center().y - 3.0), Pos2::new(status_rect.left() - 14.0, row.center().y + 3.0));
+            if bar.width() > 24.0 {
+                painter.rect_filled(bar, 3.0, pal::CARD_HOVER());
+                if frac > 0.0 {
+                    painter.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height())), 3.0, color);
+                }
+            }
+            ui.interact(Rect::from_min_max(row.min, Pos2::new(status_rect.right(), row.bottom())), ui.scope_id().with(("transfer-row", k)), Sense::hover()).on_hover_text(format!("{}\n{txt}", t.label));
+            let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(row.right() - buttons_w, row.top()), row.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            let size = Vec2::new(26.0, 24.0);
+            if state.is_none() {
+                if kit::icon_toggle(&mut buttons, "×", false, size).on_hover_text("Cancel").clicked() {
+                    t.prog.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                if kit::icon_toggle(&mut buttons, "×", false, size).on_hover_text("Remove from the list").clicked() {
+                    remove = Some(k);
+                }
+                if matches!(state, Some(Err(_))) && t.retry.is_some() && kit::icon_toggle(&mut buttons, "\u{E036}", false, size).on_hover_text("Try again, continuing where it stopped").clicked() {
+                    retry = Some(k);
+                }
             }
         }
-        ui.interact(Rect::from_min_max(row.min, Pos2::new(status_rect.right(), row.bottom())), ui.scope_id().with(("transfer-row", k)), Sense::hover()).on_hover_text(format!("{}\n{txt}", t.label));
-        let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(row.right() - buttons_w, row.top()), row.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        let size = Vec2::new(26.0, 24.0);
-        if state.is_none() {
-            if kit::icon_toggle(&mut buttons, "×", false, size).on_hover_text("Cancel").clicked() {
-                t.prog.cancel.store(true, Ordering::Relaxed);
-            }
-        } else {
-            if kit::icon_toggle(&mut buttons, "×", false, size).on_hover_text("Remove from the list").clicked() {
-                remove = Some(k);
-            }
-            if matches!(state, Some(Err(_))) && t.retry.is_some() && kit::icon_toggle(&mut buttons, "\u{E036}", false, size).on_hover_text("Try again, continuing where it stopped").clicked() {
-                retry = Some(k);
-            }
-        }
-    }
     });
     if clear {
         list.retain(|t| t.finished_at.is_none());

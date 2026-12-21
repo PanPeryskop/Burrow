@@ -194,11 +194,11 @@ fn json_line(line: &str, font: FontId) -> egui::text::LayoutJob {
         let end = if c == '"' {
             let mut escaped = false;
             rest.char_indices().skip(1).find(|(_, c)| {
-                let stop = *c == '"' && !escaped;
-                escaped = *c == '\\' && !escaped;
-                stop
-            })
-            .map_or(rest.len(), |(i, _)| i + 1)
+                    let stop = *c == '"' && !escaped;
+                    escaped = *c == '\\' && !escaped;
+                    stop
+                })
+                .map_or(rest.len(), |(i, _)| i + 1)
         } else if c.is_alphanumeric() || c == '-' {
             rest.find(|c: char| !c.is_alphanumeric() && !"-+.".contains(c)).unwrap_or(rest.len())
         } else {

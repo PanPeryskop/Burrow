@@ -93,7 +93,6 @@ pub struct PageState {
     pub custom_editor: bool,
 }
 
-/// One-click MCP setup state, filled in by a background thread.
 #[derive(Default)]
 pub struct McpUi {
     pub statuses: Option<Vec<(Client, Status)>>,
@@ -294,7 +293,6 @@ fn field(ui: &mut egui::Ui, label: &str) {
     ui.label(RichText::new(label).size(12.0).color(pal::MUTED()));
 }
 
-/// A rounded card with an optional bold title, like the original's editor groups.
 fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new().fill(pal::PANEL2()).corner_radius(10.0).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -308,7 +306,6 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(12.0);
 }
 
-/// A bordered input with a small icon and the hint inside it.
 fn boxed(ui: &mut egui::Ui, icon: &str, hint: &str, value: &mut String, password: bool, accent: bool) -> egui::Response {
     let id = ui.next_auto_id();
     let focused = ui.memory(|m| m.has_focus(id));

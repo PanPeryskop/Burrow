@@ -486,62 +486,62 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         for i in in_order(app) {
             let Some(id) = app.vault.hosts.get(i).map(|h| egui::Id::unique(("security-card", &h.id))) else { continue };
             kit::only_near(ui, id, |ui| {
-            let h = &app.vault.hosts[i].clone();
-            let job = app.pages.security.reports.get(&h.id).cloned();
-            let mut fine = false;
-            kit::card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    kit::avatar(ui, &h.initials(), kit::host_color(h), 28.0);
-                    ui.label(RichText::new(h.display_name()).strong().color(pal::TEXT()));
-                    if h.production {
-                        kit::prod_badge(ui);
-                    }
-                    let narrow = ui.available_width() < 700.0;
-                    let named = |mark: &str, text: &str| if narrow { mark.to_string() } else { format!("{mark}  {text}") };
-                    let summary = problems(app, h).map(|p| p.0);
-                    fine = summary == Some(0);
-                    match summary {
-                        Some(0) => {
-                            ui.label(RichText::new(format!("{}  All good", icon::CHECK_CIRCLE)).color(pal::OK()));
+                let h = &app.vault.hosts[i].clone();
+                let job = app.pages.security.reports.get(&h.id).cloned();
+                let mut fine = false;
+                kit::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        kit::avatar(ui, &h.initials(), kit::host_color(h), 28.0);
+                        ui.label(RichText::new(h.display_name()).strong().color(pal::TEXT()));
+                        if h.production {
+                            kit::prod_badge(ui);
                         }
-                        Some(n) => {
-                            ui.label(RichText::new(format!("{}  {n} to look at", icon::WARNING)).color(pal::WARN()));
+                        let narrow = ui.available_width() < 700.0;
+                        let named = |mark: &str, text: &str| if narrow { mark.to_string() } else { format!("{mark}  {text}") };
+                        let summary = problems(app, h).map(|p| p.0);
+                        fine = summary == Some(0);
+                        match summary {
+                            Some(0) => {
+                                ui.label(RichText::new(format!("{}  All good", icon::CHECK_CIRCLE)).color(pal::OK()));
+                            }
+                            Some(n) => {
+                                ui.label(RichText::new(format!("{}  {n} to look at", icon::WARNING)).color(pal::WARN()));
+                            }
+                            None => {}
                         }
-                        None => {}
-                    }
-                    if fine {
-                        let open = app.pages.security.opened.contains(&h.id);
-                        if ui.link(if open { "Hide details" } else { "Show details" }).clicked() && !app.pages.security.opened.remove(&h.id) {
-                            app.pages.security.opened.insert(h.id.clone());
+                        if fine {
+                            let open = app.pages.security.opened.contains(&h.id);
+                            if ui.link(if open { "Hide details" } else { "Show details" }).clicked() && !app.pages.security.opened.remove(&h.id) {
+                                app.pages.security.opened.insert(h.id.clone());
+                            }
                         }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let running = job.as_ref().is_some_and(|j| j.running());
-                        if running {
-                            ui.spinner();
-                        } else if ui.button(if job.is_some() { "Check again" } else { "Check" }).clicked() {
-                            check_ids.push(h.id.clone());
-                        }
-                        if ui.button(named(icon::USERS, "Users")).on_hover_text("Users, sudo and SSH keys on this server").clicked() {
-                            manage = Some((h.clone(), crate::access::Tab::Users));
-                        }
-                        if ui.button(named(icon::WALL, "Firewall")).on_hover_text("See, add and remove firewall rules").clicked() {
-                            manage = Some((h.clone(), crate::access::Tab::Firewall));
-                        }
-                        if ui.button(named(icon::KEY, "My keys")).on_hover_text("Keys that can log in as the user Burrow uses. Works without sudo.").clicked() {
-                            read_keys_for = Some(h.id.clone());
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let running = job.as_ref().is_some_and(|j| j.running());
+                            if running {
+                                ui.spinner();
+                            } else if ui.button(if job.is_some() { "Check again" } else { "Check" }).clicked() {
+                                check_ids.push(h.id.clone());
+                            }
+                            if ui.button(named(icon::USERS, "Users")).on_hover_text("Users, sudo and SSH keys on this server").clicked() {
+                                manage = Some((h.clone(), crate::access::Tab::Users));
+                            }
+                            if ui.button(named(icon::WALL, "Firewall")).on_hover_text("See, add and remove firewall rules").clicked() {
+                                manage = Some((h.clone(), crate::access::Tab::Firewall));
+                            }
+                            if ui.button(named(icon::KEY, "My keys")).on_hover_text("Keys that can log in as the user Burrow uses. Works without sudo.").clicked() {
+                                read_keys_for = Some(h.id.clone());
+                            }
+                        });
                     });
+                    if let Some(Err(e)) = job.as_ref().and_then(|j| j.result()) {
+                        ui.label(RichText::new(e).size(12.5).color(pal::DANGER()));
+                    }
+                    if let Some(Ok(r)) = job.as_ref().and_then(|j| j.result()).filter(|_| !fine || app.pages.security.opened.contains(&h.id)) {
+                        findings_ui(app, ui, h, &r);
+                    }
+                    authorized_ui(app, ui, h);
                 });
-                if let Some(Err(e)) = job.as_ref().and_then(|j| j.result()) {
-                    ui.label(RichText::new(e).size(12.5).color(pal::DANGER()));
-                }
-                if let Some(Ok(r)) = job.as_ref().and_then(|j| j.result()).filter(|_| !fine || app.pages.security.opened.contains(&h.id)) {
-                    findings_ui(app, ui, h, &r);
-                }
-                authorized_ui(app, ui, h);
-            });
             });
             ui.add_space(6.0);
         }

@@ -1,6 +1,3 @@
-//! MCP server (`burrow --mcp`): JSON-RPC over stdin/stdout so AI agents can
-//! do everything the app does: vault, commands, files, keys, tunnels, terminals.
-
 use crate::deploy::{self, Job};
 use crate::model::{self, AppDef, AppKind, ConfirmLevel, ForwardKind, Host, PortForward, Snippet, Vault};
 use crate::shared::bridge_call;
@@ -70,7 +67,6 @@ fn defs() -> Vec<ToolDef> {
     let mut update = host_fields(false);
     update["host"] = s(HOST);
     vec![
-        // ---- vault ----
         ToolDef { name: "list_hosts", desc: "List saved servers (hosts) with id, label, address, user, group and tags. production=true means the user approves every change there. Passwords are never shown.", props: json!({"query": s("Optional text to filter by name, address, group or tag"), "group": s("Only this group")}), required: &[], need: Read },
         ToolDef { name: "get_host", desc: "Show one saved host's settings.", props: json!({"host": s(HOST)}), required: &["host"], need: Read },
         ToolDef { name: "add_host", desc: "Save a new server in the vault.", props: host_fields(true), required: &["address"], need: VaultEdit },
@@ -90,7 +86,6 @@ fn defs() -> Vec<ToolDef> {
         ToolDef { name: "list_known_hosts", desc: "List remembered server identities (fingerprints).", props: json!({}), required: &[], need: Read },
         ToolDef { name: "forget_known_host", desc: "Forget a server identity so the next connection trusts its new key.", props: json!({"address": s("Server address"), "port": n("Port (default 22)")}), required: &["address"], need: VaultEdit },
         ToolDef { name: "connection_history", desc: "Recent connections (who, when, terminal/SFTP/agent).", props: json!({"limit": n("How many (default 30)")}), required: &[], need: Read },
-        // ---- remote ----
         ToolDef { name: "test_connection", desc: "Check that a host is reachable and the login works.", props: json!({"host": s(HOST)}), required: &["host"], need: Read },
         ToolDef { name: "run_command", desc: "Run a shell command on a server and return stdout, stderr and exit code. Non-interactive (no TTY); use app_run_in_terminal for interactive programs.", props: json!({"host": s(HOST), "command": s("Shell command line"), "cwd": s("Folder to run in"), "timeout_secs": n("Give up after this many seconds (default 120)"), "stdin": s("Text to feed to the command's input")}), required: &["host", "command"], need: Exec },
         ToolDef { name: "run_command_on_many", desc: "Run the same command on several servers in parallel.", props: json!({"hosts": arr("Host labels/addresses/ids"), "group": s("Or: every host in this group"), "command": s("Shell command line"), "timeout_secs": n("Per host, default 120")}), required: &["command"], need: Exec },
@@ -113,7 +108,6 @@ fn defs() -> Vec<ToolDef> {
         ToolDef { name: "set_permissions", desc: "chmod a file/folder on a server.", props: json!({"host": s(HOST), "path": s("Path"), "mode": s("Octal mode like 755 or 644"), "recursive": b("Apply inside folders too")}), required: &["host", "path", "mode"], need: FileWrite },
         ToolDef { name: "file_info", desc: "Size, type, dates and permissions of a path on a server (folders include total size).", props: json!({"host": s(HOST), "path": s("Path")}), required: &["host", "path"], need: Read },
         ToolDef { name: "search_files", desc: "Find files by name pattern and/or containing text under a folder on a server.", props: json!({"host": s(HOST), "folder": s("Where to search"), "name_pattern": s("Like *.log"), "contains": s("Text the file must contain"), "max_results": n("Default 200")}), required: &["host", "folder"], need: Read },
-        // ---- live app ----
         ToolDef { name: "app_window_status", desc: "Whether the Burrow window is open, and how many terminals and tunnels it has.", props: json!({}), required: &[], need: Read },
         ToolDef { name: "app_list_terminals", desc: "Terminal tabs open in the app (session ids, host, state).", props: json!({}), required: &[], need: Read },
         ToolDef { name: "app_open_terminal", desc: "Open a visible terminal tab in the app for a host (the user can watch). Returns session_id and the first screen.", props: json!({"host": s(HOST), "command": s("Optional command to type right away")}), required: &["host"], need: App },
@@ -125,7 +119,6 @@ fn defs() -> Vec<ToolDef> {
         ToolDef { name: "app_start_tunnel", desc: "Start a saved port-forwarding rule in the app.", props: json!({"forward": s("Rule name or id")}), required: &["forward"], need: App },
         ToolDef { name: "app_stop_tunnel", desc: "Stop a running tunnel.", props: json!({"forward": s("Rule name or id")}), required: &["forward"], need: App },
         ToolDef { name: "app_open_file_browser", desc: "Open the SFTP file browser tab for a host so the user can see the files.", props: json!({"host": s(HOST)}), required: &["host"], need: App },
-        // ---- deploy ----
         ToolDef { name: "deploy_app", desc: "Deploy a project folder from this computer to a server and keep it running. Detects Node.js (pm2), Python (pm2 + venv), static sites (Caddy) and Docker/Compose. Each deploy is a new release; if the app doesn't answer on its port it is rolled back automatically. Creates or updates the app by name, so later deploys only need the name. Use plan=true first to see what will happen. Long deploys continue in the background: follow them with job_status.", props: json!({"name": s("App name, e.g. my-api"), "host": s("Saved host to deploy to (needed the first time)"), "local_path": s("Project folder on this computer (needed the first time)"), "port": n("Port the app listens on; it gets $PORT (default 3000)"), "kind": s("auto (default), node, python, static or compose"), "install_command": s("Override, e.g. npm ci"), "build_command": s("Override, e.g. npm run build"), "start_command": s("Override, e.g. node dist/server.js (gets $PORT)"), "before_command": s("Runs on the server in the new release, after the build and before it starts, with the app's variables, e.g. a database migration. If it fails, the old version stays. Empty removes it"), "after_command": s("Runs when the new version answers, e.g. to warm up a cache. Empty removes it"), "domain": s("Optional domain served over HTTPS by Caddy, e.g. api.example.com"), "remote_dir": s("Folder on the server (default ~/apps/<name>)"), "health_path": s("Path checked after deploy, default / (e.g. /healthz)"), "env": obj("Environment variables to set, e.g. {\"DATABASE_URL\": \"...\"}"), "plan": b("Only show the plan and which files would change, change nothing"), "wait_secs": n("How long to wait for the result before returning a job_id (default 120)")}), required: &["name"], need: Deploy },
         ToolDef { name: "job_status", desc: "Progress and log of a background job (deploy, rollback, prepare_server, expose_app).", props: json!({"job_id": s("From the tool that started it"), "lines": n("Log lines to show (default 60)")}), required: &["job_id"], need: Read },
         ToolDef { name: "list_apps", desc: "Apps deployed with Burrow: host, kind, port, domain, current release and last deploy result.", props: json!({}), required: &[], need: Read },
@@ -1120,8 +1113,6 @@ impl Mcp {
                 if h.address.is_empty() {
                     bail!("address is required");
                 }
-                // Pointing a host that has a saved password at a different server would
-                // hand that password to whoever runs the new server on the next login.
                 if name == "update_host" && !secrets && !h.password.is_empty() && (h.address.clone(), h.port, h.username.clone()) != old_target {
                     bail!("This host has a saved password and the user does not allow agents to handle secrets, so an agent can't change its address, port or user.");
                 }
@@ -1181,10 +1172,10 @@ impl Mcp {
                 Ok(json!({"deleted": s.name}))
             }
             "list_keys" => Ok(json!(v.keys.iter().map(|k| {
-                let mut j = json!({"id": k.id, "name": k.name, "public_key": k.public_key, "fingerprint": k.fingerprint, "created": k.created,
+                    let mut j = json!({"id": k.id, "name": k.name, "public_key": k.public_key, "fingerprint": k.fingerprint, "created": k.created,
                     "used_by": v.hosts.iter().filter(|h| h.key_id == k.id).map(|h| h.display_name()).collect::<Vec<_>>()});
                 if secrets { j["private_key"] = json!(k.private_key); }
-                j
+                    j
             }).collect::<Vec<_>>())),
             "generate_key" => {
                 let k = ssh::generate_key(arg(a, "name")?, &opt(a, "type").unwrap_or_else(|| "ed25519".into()))?;
@@ -1312,7 +1303,6 @@ fn check_session_access(v: &Vault, a: &Value, need: Need, call: &dyn Fn(&'static
     }
 }
 
-/// Wait up to `secs` for a background job, then report where it is.
 async fn wait_job(job: &Arc<Job>, secs: u64) -> Value {
     let start = std::time::Instant::now();
     while !job.is_done() && start.elapsed() < Duration::from_secs(secs) {
@@ -1335,7 +1325,6 @@ fn app_json(app: &AppDef, v: &Vault, secrets: bool) -> Value {
 }
 
 impl Mcp {
-    /// The app and its host, checking the user still lets agents use that host.
     fn app_and_host(&self, v: &Vault, a: &Value) -> Result<(AppDef, Host)> {
         let r = arg(a, "app")?;
         let app = v.find_app(r).cloned().ok_or_else(|| {
@@ -1819,7 +1808,6 @@ impl Mcp {
                 self.no_hidden_secret(v, &path, &real)?;
                 let max = a["max_bytes"].as_u64().unwrap_or(200_000) as usize;
                 use tokio::io::AsyncReadExt;
-                // Read at most max_bytes: a multi-GB log must not be pulled into memory.
                 let f = c.sftp.open(path.clone()).await.map_err(|e| anyhow!("Cannot read {path}: {e}"))?;
                 let mut data = Vec::new();
                 f.take(max as u64 + 1).read_to_end(&mut data).await.map_err(|e| anyhow!("Cannot read {path}: {e}"))?;
@@ -1838,8 +1826,6 @@ impl Mcp {
                 let content = a["content"].as_str().unwrap_or("").to_string();
                 let mut data = Vec::new();
                 if a["append"].as_bool().unwrap_or(false) && c.sftp.try_exists(path.clone()).await.unwrap_or(true) {
-                    // If the existing file can't be read, stop: overwriting it with only
-                    // the new text would destroy its contents.
                     data = c.sftp.read(path.clone()).await.map_err(|e| anyhow!("Cannot append to {path}: {e}"))?;
                 }
                 data.extend_from_slice(content.as_bytes());

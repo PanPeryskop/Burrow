@@ -1,7 +1,3 @@
-//! The vault: everything the user saves (hosts, keys, snippets, forwards...).
-//! Stored as JSON in the user's app-data folder and shared by the window and the
-//! MCP server, so agents and the user always see the same data.
-
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -32,17 +28,14 @@ pub struct Host {
     pub tags: Vec<String>,
     pub color: [u8; 3],
     pub notes: String,
-    /// Snippet run automatically after the terminal opens.
     pub startup_snippet: String,
     pub favorite: bool,
-    /// Whether AI agents (MCP) may use this host.
     #[serde(default = "yes")]
     pub agent_access: bool,
     pub agent_read_only: bool,
     pub agent_full_until: i64,
     pub agent_confirm: Option<ConfirmLevel>,
     pub keepalive_secs: u32,
-    /// Saved host to tunnel through (ProxyJump), by id. Empty: connect directly.
     pub jump_host: String,
     pub last_connected: String,
     pub connect_count: u32,
@@ -116,7 +109,6 @@ impl Host {
         }
         s.to_uppercase()
     }
-    /// Parse "user@host:port" into a throwaway host for quick connect.
     pub fn parse_quick(s: &str) -> Option<Host> {
         let s = s.trim().trim_start_matches("ssh ").trim();
         if s.is_empty() || s.contains(' ') {
@@ -278,9 +270,7 @@ impl Default for Snippet {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ForwardKind {
-    /// Local port -> (through server) -> destination host:port
     Local,
-    /// Local SOCKS5 proxy that tunnels everything through the server.
     Dynamic,
     Remote,
 }
@@ -852,11 +842,8 @@ impl Default for BackupJob {
     }
 }
 
-/// Worked out once: this used to call `create_dir_all` every time, and it runs
-/// from per-frame code (vault mtime checks, log reads).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum AppKind {
-    /// Detect from the project files on deploy.
     #[default]
     Auto,
     Node,
@@ -886,7 +873,6 @@ impl AppKind {
     }
 }
 
-/// An app deployed to a server with `deploy_app` (or the Apps page).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppDef {
@@ -894,9 +880,7 @@ pub struct AppDef {
     pub name: String,
     pub host_id: String,
     pub kind: AppKind,
-    /// Project folder on this computer.
     pub local_path: String,
-    /// Folder on the server; empty means ~/apps/<name>.
     pub remote_dir: String,
     pub port: u16,
     pub health_path: String,
@@ -906,7 +890,6 @@ pub struct AppDef {
     pub domain: String,
     pub env: Vec<(String, String)>,
     pub keep_releases: u32,
-    /// What the last deploy actually used (resolved from Auto).
     pub detected_kind: AppKind,
     pub current_release: String,
     pub last_deploy: String,
@@ -953,7 +936,6 @@ impl Default for AppDef {
 }
 
 impl AppDef {
-    /// A name safe for folders, pm2 and Docker: lowercase letters, digits, dashes.
     pub fn slug(&self) -> String {
         let s: String = self.name.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         let s = s.trim_matches('-').to_string();
@@ -985,8 +967,6 @@ pub fn data_dir() -> PathBuf {
     .clone()
 }
 
-/// The app used to be called Shellport. Copy its vault and logs into the new
-/// folder once, so nothing is lost. The old folder is left in place as a backup.
 fn migrate_old_data(old: &std::path::Path, new: &std::path::Path) {
     if new.join("vault.json").exists() || !old.join("vault.json").exists() {
         return;
@@ -1145,7 +1125,6 @@ impl Vault {
         }
     }
 
-    /// First-run content: a couple of handy snippets, no hosts.
     pub fn starter() -> Vault {
         let mut v = Vault::default();
         for (name, cmd, desc) in [
@@ -1298,8 +1277,6 @@ impl Vault {
     }
 }
 
-// ---------- Encrypted backup (export / import) ----------
-
 #[derive(Serialize, Deserialize)]
 struct Backup {
     format: String,
@@ -1362,7 +1339,6 @@ pub fn import_encrypted(text: &str, password: &str) -> Result<Vault> {
     Ok(serde_json::from_slice(&plain)?)
 }
 
-/// Merge another vault into this one (by id; newer entries are added, existing kept).
 pub fn merge(into: &mut Vault, other: Vault) -> usize {
     let mut n = 0;
     for h in other.hosts {
@@ -1631,8 +1607,6 @@ pub fn local_access(p: &std::path::Path, folders: &[PathBuf], home: Option<&std:
     }
 }
 
-// ---------- Agent activity log ----------
-
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AgentLogEntry {
@@ -1650,7 +1624,6 @@ pub fn agent_log(tool: &str, summary: &str, ok: bool) {
         summary: crate::ai::redact(summary).chars().take(300).collect(),
         ok,
     };
-    // Keep the log small: the Agents page re-reads it every couple of seconds.
     let path = agent_log_path();
     if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
         let _ = std::fs::rename(&path, path.with_extension("old.jsonl"));

@@ -1,9 +1,3 @@
-//! Checking GitHub Releases for a newer Burrow and installing it.
-//!
-//! Windows: download the setup .exe and run it in passive mode with restart
-//! (`/P /R`); the installer closes this window, upgrades in place and starts the
-//! new version. macOS and Linux: open the release page to download.
-
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -32,7 +26,6 @@ impl Default for Updater {
     }
 }
 
-/// "1.2.10" > "1.2.9"; ignores a leading "v" and anything after "-".
 pub fn newer(remote: &str, local: &str) -> bool {
     let parse = |s: &str| -> Vec<u64> { s.trim().trim_start_matches('v').split('-').next().unwrap_or("").split('.').map(|p| p.parse().unwrap_or(0)).collect() };
     let (r, l) = (parse(remote), parse(local));
@@ -164,7 +157,6 @@ impl Updater {
         ctx.request_repaint();
     }
 
-    /// Ask GitHub for the latest release in the background.
     pub fn check(&self, ctx: &egui::Context) {
         if matches!(self.get(), State::Checking | State::Downloading { .. } | State::Ready { .. } | State::Installing) {
             return;
@@ -188,7 +180,6 @@ impl Updater {
         });
     }
 
-    /// Download and start the installer (Windows), or open the release page.
     pub fn install(&self, ctx: &egui::Context) {
         let State::Available { version, page, asset, checksum, signature } = self.get() else { return };
         if std::env::current_exe().is_ok_and(|p| from_scoop(&p)) {

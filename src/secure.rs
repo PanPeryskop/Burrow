@@ -60,7 +60,6 @@ pub fn open(text: &str) -> Result<String> {
     }
 }
 
-/// Owner-only permissions on Unix; no-op elsewhere.
 pub fn restrict_permissions(path: &std::path::Path) {
     #[cfg(unix)]
     {
@@ -129,8 +128,6 @@ fn dpapi(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
     let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
-    // SAFETY: input points at `data` for the duration of the call; on success the
-    // OS allocates `out`, which we copy and then release with LocalFree.
     let ok = unsafe {
         if encrypt {
             CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
@@ -141,7 +138,6 @@ fn dpapi(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     if ok == 0 {
         bail!("Windows could not {} the vault (DPAPI error {})", if encrypt { "encrypt" } else { "decrypt" }, std::io::Error::last_os_error());
     }
-    // SAFETY: on success out.pbData points at out.cbData bytes owned by us.
     let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
     unsafe { LocalFree(out.pbData as _) };
     Ok(bytes)
@@ -157,7 +153,6 @@ mod tests {
             assert!(!sealed.contains("secret"));
         }
         assert_eq!(super::open(&sealed).unwrap(), json);
-        // plain vaults from older versions still open
         assert_eq!(super::open(json).unwrap(), json);
     }
 }

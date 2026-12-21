@@ -196,8 +196,8 @@ pub fn run(state: &Arc<Mutex<Watch>>, ctx: &egui::Context, domains: Vec<String>)
             .map(|d| {
                 std::thread::spawn(move || {
                     match check(&d) {
-                        Ok((expires, problem)) => CertInfo { domain: d, expires: Some(expires), problem, error: None },
-                        Err(e) => CertInfo { domain: d, expires: None, problem: None, error: Some(e.to_string()) },
+                    Ok((expires, problem)) => CertInfo { domain: d, expires: Some(expires), problem, error: None },
+                    Err(e) => CertInfo { domain: d, expires: None, problem: None, error: Some(e.to_string()) },
                     }
                 })
             })

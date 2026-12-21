@@ -54,9 +54,7 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
             app.open_sftp(None);
         }
     });
-    // search / quick connect bar
     let mut go = false;
-    // The bar's hover/focus look uses last frame's rect (a Frame paints before its content).
     let bar_id = ui.scope_id().with("search-bar");
     let (prev_rect, focused): (Option<egui::Rect>, bool) = ui.ctx().data(|d| (d.get_temp(bar_id), d.get_temp(bar_id.with("f")).unwrap_or(false)));
     let hovered = prev_rect.is_some_and(|r| ui.rect_contains_pointer(r));

@@ -296,8 +296,8 @@ pub async fn fetch(h: &SshHandle, kinds: &[Kind]) -> Listing {
                 let (list, rest) = r.stdout.split_once("__ports__").unwrap_or((&r.stdout, ""));
                 let (ss, ps) = rest.split_once("__ps__").unwrap_or((rest, ""));
                 parse_pm2(list).map(|mut v| {
-                    attach_ports(&mut v, ss, ps);
-                    v
+                        attach_ports(&mut v, ss, ps);
+                        v
                 }).map_err(|e| e.to_string())
             }
             Err(e) => Err(e.to_string()),

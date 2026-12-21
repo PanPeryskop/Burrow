@@ -116,7 +116,6 @@ impl App {
         }
     }
 
-    /// Terminals opened by agents get their own tab automatically.
     pub(super) fn sync_tabs(&mut self) {
         let ids: Vec<u64> = self.shared.sessions.lock().iter().map(|s| s.id).collect();
         let side: std::collections::HashSet<u64> = self.side_agents.values().copied().collect();
@@ -321,7 +320,7 @@ impl App {
                             let selected = self.active == i;
                             let width = if matches!(self.tabs[i], Tab::Vault) { home } else { each };
                             let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), if i == 0 { Sense::click() } else { Sense::click_and_drag() });
-                                rects.push(rect);
+                            rects.push(rect);
                             let resp = resp.choice(egui::accesskit::Role::Tab, &name, selected);
                             if selected && std::mem::take(&mut self.focus_tab) {
                                 resp.request_focus();

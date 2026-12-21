@@ -324,31 +324,31 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
             .default_size(def_h)
             .frame(egui::Frame::new().fill(pal::BG()).inner_margin(egui::Margin { left: 0, right: 0, top: 12, bottom: 0 }))
             .show(ui, |ui| {
-                ui.set_min_height(ui.max_rect().height());
-                let top = ui.max_rect().top() - 6.0;
-                let grip = egui::Rect::from_center_size(egui::pos2(ui.max_rect().center().x, top), Vec2::new(44.0, 4.0));
-                ui.painter().rect_filled(grip, 2.0, pal::MUTED().gamma_multiply(0.6));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}  {} logs: {n}", icon::SCROLL, k.label())).strong().color(pal::TEXT()));
-                    if logs_loading {
-                        ui.spinner();
-                    }
-                    ui.label(RichText::new("drag the line above to resize").size(11.0).color(pal::MUTED()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            close_logs = true;
-                        }
-                        ui.checkbox(&mut app.pages.services.follow, "Follow");
-                    });
-                });
-                ui.add_space(4.0);
-                match text {
-                    Ok(t) => logs_box(ui, (&host.id, *k as u8, n), t, (ui.available_height() - 22.0).max(60.0), true),
-                    Err(e) => {
-                        ui.label(RichText::new(e).color(pal::DANGER()));
-                    }
+            ui.set_min_height(ui.max_rect().height());
+            let top = ui.max_rect().top() - 6.0;
+            let grip = egui::Rect::from_center_size(egui::pos2(ui.max_rect().center().x, top), Vec2::new(44.0, 4.0));
+            ui.painter().rect_filled(grip, 2.0, pal::MUTED().gamma_multiply(0.6));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}  {} logs: {n}", icon::SCROLL, k.label())).strong().color(pal::TEXT()));
+                if logs_loading {
+                    ui.spinner();
                 }
+                ui.label(RichText::new("drag the line above to resize").size(11.0).color(pal::MUTED()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close_logs = true;
+                    }
+                    ui.checkbox(&mut app.pages.services.follow, "Follow");
+                });
             });
+            ui.add_space(4.0);
+            match text {
+                Ok(t) => logs_box(ui, (&host.id, *k as u8, n), t, (ui.available_height() - 22.0).max(60.0), true),
+                Err(e) => {
+                    ui.label(RichText::new(e).color(pal::DANGER()));
+                }
+            }
+        });
     }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match list {
         None => {
@@ -374,9 +374,9 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
             let open_logs = logs.as_ref().filter(|(k, _, _)| *k == kind).map(|(_, n, _)| n.clone());
             if shown.is_empty() {
                 ui.label(RichText::new(match kind {
-                    Kind::Pm2 => "pm2 is installed but runs nothing.",
-                    Kind::Docker => "No containers.",
-                    Kind::Systemd => "No services match.",
+                        Kind::Pm2 => "pm2 is installed but runs nothing.",
+                        Kind::Docker => "No containers.",
+                        Kind::Systemd => "No services match.",
                 }).color(pal::MUTED()));
                 return;
             }

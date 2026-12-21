@@ -515,9 +515,9 @@ pub fn tick(app: &mut App) {
                 st.looked = Some(Instant::now());
                 let (keys, vault, old) = (st.keys.clone(), app.vault.clone(), st.memory.as_ref().map(|m| m.stamps.clone()));
                 st.reading.start(&app.shared.rt, &app.shared.ctx, async move { tokio::task::spawn_blocking(move || {
-                    let read = read_all(&dir, &file_of(&me), &me, &password, keys)?;
-                    let round = (old.is_some() || read.problems.is_empty()).then(|| round(&vault, old.as_ref(), &read.copies, &me, crate::clock::unix()));
-                    Ok(Arc::new(Fresh { read, round, vault }))
+                        let read = read_all(&dir, &file_of(&me), &me, &password, keys)?;
+                        let round = (old.is_some() || read.problems.is_empty()).then(|| round(&vault, old.as_ref(), &read.copies, &me, crate::clock::unix()));
+                        Ok(Arc::new(Fresh { read, round, vault }))
                 }).await? });
             } else if st.looked.is_none_or(|t| t.elapsed() > LOOK_EVERY) {
                 st.looked = Some(Instant::now());

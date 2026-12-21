@@ -28,134 +28,134 @@ impl FilesTab {
         let focus_id = egui::Id::unique(("files-dialog-focus", self.id));
         let need_focus = !ctx.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
         crate::changes_page::modal(ctx, "files-dialog", |ui| {
-                kit::heading(ui, title);
-                ui.add_space(4.0);
-                match &mut d {
-                    Dialog::NewFolder(_, name) | Dialog::NewFile(_, name) | Dialog::GoTo(_, name) => {
-                        let r = ui.add(kit::field(name).desired_width(f32::INFINITY));
-                        if need_focus {
-                            r.request_focus();
-                            ctx.data_mut(|d| d.insert_temp(focus_id, true));
-                        }
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            ok = true;
-                        }
+            kit::heading(ui, title);
+            ui.add_space(4.0);
+            match &mut d {
+                Dialog::NewFolder(_, name) | Dialog::NewFile(_, name) | Dialog::GoTo(_, name) => {
+                    let r = ui.add(kit::field(name).desired_width(f32::INFINITY));
+                    if need_focus {
+                        r.request_focus();
+                        ctx.data_mut(|d| d.insert_temp(focus_id, true));
                     }
-                    Dialog::Delete(i, names) => {
-                        ui.set_max_width(460.0);
-                        let p = &self.panes[*i];
-                        let what = if names.len() == 1 { "this item".to_string() } else { format!("these {} items", names.len()) };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("Delete {what} from {}?", if p.mode == Mode::Local { "this computer".to_string() } else { p.title() }));
-                            if p.remote.as_ref().is_some_and(|r| r.host.production) {
-                                kit::prod_badge(ui);
-                            }
-                        });
-                        ui.add_space(4.0);
-                        name_list(ui, names);
-                        ui.label(RichText::new(format!("in {}", p.path)).size(12.0).color(pal::MUTED()));
-                        ui.add_space(4.0);
-                        if p.mode == Mode::Local {
-                            ui.label(RichText::new(format!("They go to the {}.", trash_name())).color(pal::MUTED()));
-                        } else {
-                            egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.14)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(format!("{}  Servers have no trash. Files are gone for good, folders with everything inside.", egui_phosphor::regular::WARNING)).color(pal::DANGER()));
-                            });
-                        }
-                    }
-                    Dialog::Replace(names, _) => {
-                        ui.set_max_width(460.0);
-                        ui.label(if names.len() == 1 { "This is already there and would be replaced:".to_string() } else { format!("These {} are already there and would be replaced:", names.len()) });
-                        ui.add_space(4.0);
-                        name_list(ui, names);
-                    }
-                    Dialog::Unsaved => {
-                        ui.set_max_width(460.0);
-                        let path = self.editor.as_ref().map(|e| e.path.clone()).unwrap_or_default();
-                        ui.label(format!("{path} has changes that are not saved."));
-                    }
-                    Dialog::Compress(_, names, archive, zip) => {
-                        ui.label(format!("Pack {} item(s) into one archive.", names.len()));
-                        ui.horizontal(|ui| {
-                            if ui.radio(*zip, ".zip").clicked() {
-                                *zip = true;
-                                *archive = swap_ext(archive, ".zip");
-                            }
-                            if ui.radio(!*zip, ".tar.gz").clicked() {
-                                *zip = false;
-                                *archive = swap_ext(archive, ".tar.gz");
-                            }
-                        });
-                        ui.add(kit::field(archive).desired_width(f32::INFINITY));
-                    }
-                    Dialog::Chmod(_, names, mode, rec) => {
-                        ui.label(format!("{} item(s)", names.len()));
-                        let valid = u32::from_str_radix(mode, 8).is_ok();
-                        let mut bits = u32::from_str_radix(mode, 8).unwrap_or(0o644);
-                        let mut changed = false;
-                        egui::Grid::new("chmod").show(ui, |ui| {
-                            ui.label("");
-                            for h in ["Read", "Write", "Run"] {
-                                ui.label(h);
-                            }
-                            ui.end_row();
-                            for (row, who) in ["Owner", "Group", "Everyone"].iter().enumerate() {
-                                ui.label(*who);
-                                for col in 0..3 {
-                                    let bit = 1 << (8 - (row * 3 + col));
-                                    let mut on = bits & bit != 0;
-                                    if ui.checkbox(&mut on, "").changed() {
-                                        changed = true;
-                                        if on {
-                                            bits |= bit;
-                                        } else {
-                                            bits &= !bit;
-                                        }
-                                    }
-                                }
-                                ui.end_row();
-                            }
-                        });
-                        if changed || !valid && mode.is_empty() {
-                            *mode = format!("{:o}", bits);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Numeric:");
-                            ui.add(kit::field(mode).desired_width(60.0));
-                        });
-                        ui.checkbox(rec, "Apply to everything inside folders too");
-                    }
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let label = match &d {
-                        Dialog::Delete(i, _) => delete_words(self.panes[*i].mode == Mode::Local).0,
-                        Dialog::GoTo(..) => "Go",
-                        Dialog::Replace(..) => "Replace",
-                        Dialog::Unsaved => "Save",
-                        _ => "OK",
-                    };
-                    let danger = match &d {
-                        Dialog::Delete(i, _) => delete_words(self.panes[*i].mode == Mode::Local).1,
-                        Dialog::Replace(..) => true,
-                        _ => false,
-                    };
-                    let b = if danger { kit::danger_button(label) } else { kit::primary_button(label) };
-                    if ui.add(b).clicked() {
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         ok = true;
                     }
-                    if matches!(d, Dialog::Unsaved) && ui.button("Don't save").clicked() {
-                        discard = true;
+                }
+                Dialog::Delete(i, names) => {
+                    ui.set_max_width(460.0);
+                    let p = &self.panes[*i];
+                    let what = if names.len() == 1 { "this item".to_string() } else { format!("these {} items", names.len()) };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("Delete {what} from {}?", if p.mode == Mode::Local { "this computer".to_string() } else { p.title() }));
+                        if p.remote.as_ref().is_some_and(|r| r.host.production) {
+                            kit::prod_badge(ui);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    name_list(ui, names);
+                    ui.label(RichText::new(format!("in {}", p.path)).size(12.0).color(pal::MUTED()));
+                    ui.add_space(4.0);
+                    if p.mode == Mode::Local {
+                        ui.label(RichText::new(format!("They go to the {}.", trash_name())).color(pal::MUTED()));
+                    } else {
+                        egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.14)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(format!("{}  Servers have no trash. Files are gone for good, folders with everything inside.", egui_phosphor::regular::WARNING)).color(pal::DANGER()));
+                        });
                     }
-                    if ui.button("Cancel").clicked() {
-                        keep = false;
+                }
+                Dialog::Replace(names, _) => {
+                    ui.set_max_width(460.0);
+                    ui.label(if names.len() == 1 { "This is already there and would be replaced:".to_string() } else { format!("These {} are already there and would be replaced:", names.len()) });
+                    ui.add_space(4.0);
+                    name_list(ui, names);
+                }
+                Dialog::Unsaved => {
+                    ui.set_max_width(460.0);
+                    let path = self.editor.as_ref().map(|e| e.path.clone()).unwrap_or_default();
+                    ui.label(format!("{path} has changes that are not saved."));
+                }
+                Dialog::Compress(_, names, archive, zip) => {
+                    ui.label(format!("Pack {} item(s) into one archive.", names.len()));
+                    ui.horizontal(|ui| {
+                        if ui.radio(*zip, ".zip").clicked() {
+                            *zip = true;
+                            *archive = swap_ext(archive, ".zip");
+                        }
+                        if ui.radio(!*zip, ".tar.gz").clicked() {
+                            *zip = false;
+                            *archive = swap_ext(archive, ".tar.gz");
+                        }
+                    });
+                    ui.add(kit::field(archive).desired_width(f32::INFINITY));
+                }
+                Dialog::Chmod(_, names, mode, rec) => {
+                    ui.label(format!("{} item(s)", names.len()));
+                    let valid = u32::from_str_radix(mode, 8).is_ok();
+                    let mut bits = u32::from_str_radix(mode, 8).unwrap_or(0o644);
+                    let mut changed = false;
+                    egui::Grid::new("chmod").show(ui, |ui| {
+                        ui.label("");
+                        for h in ["Read", "Write", "Run"] {
+                            ui.label(h);
+                        }
+                        ui.end_row();
+                        for (row, who) in ["Owner", "Group", "Everyone"].iter().enumerate() {
+                            ui.label(*who);
+                            for col in 0..3 {
+                                let bit = 1 << (8 - (row * 3 + col));
+                                let mut on = bits & bit != 0;
+                                if ui.checkbox(&mut on, "").changed() {
+                                    changed = true;
+                                    if on {
+                                        bits |= bit;
+                                    } else {
+                                        bits &= !bit;
+                                    }
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    if changed || !valid && mode.is_empty() {
+                        *mode = format!("{:o}", bits);
                     }
-                });
-                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    ui.horizontal(|ui| {
+                        ui.label("Numeric:");
+                        ui.add(kit::field(mode).desired_width(60.0));
+                    });
+                    ui.checkbox(rec, "Apply to everything inside folders too");
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label = match &d {
+                    Dialog::Delete(i, _) => delete_words(self.panes[*i].mode == Mode::Local).0,
+                    Dialog::GoTo(..) => "Go",
+                    Dialog::Replace(..) => "Replace",
+                    Dialog::Unsaved => "Save",
+                    _ => "OK",
+                };
+                let danger = match &d {
+                    Dialog::Delete(i, _) => delete_words(self.panes[*i].mode == Mode::Local).1,
+                    Dialog::Replace(..) => true,
+                    _ => false,
+                };
+                let b = if danger { kit::danger_button(label) } else { kit::primary_button(label) };
+                if ui.add(b).clicked() {
+                    ok = true;
+                }
+                if matches!(d, Dialog::Unsaved) && ui.button("Don't save").clicked() {
+                    discard = true;
+                }
+                if ui.button("Cancel").clicked() {
                     keep = false;
                 }
             });
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                keep = false;
+            }
+        });
         if discard || ok || !keep {
             ctx.data_mut(|d| d.remove::<bool>(focus_id));
         }

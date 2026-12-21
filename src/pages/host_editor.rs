@@ -25,49 +25,48 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
         });
     });
     ui.add_space(10.0);
-    // the big button stays pinned to the bottom, like the original
     egui::Panel::bottom("host-editor-bottom")
         .frame(egui::Frame::new().fill(pal::PANEL()).inner_margin(egui::Margin { left: 0, right: 0, top: 10, bottom: 0 }))
         .show_separator_line(false)
         .show(ui, |ui| {
-            if let Some(r) = ed.check_job.take() {
-                let of = ed.checked.take().map(|(h, _)| h).unwrap_or_default();
-                ed.checked = Some((of, r));
+        if let Some(r) = ed.check_job.take() {
+            let of = ed.checked.take().map(|(h, _)| h).unwrap_or_default();
+            ed.checked = Some((of, r));
+        }
+        let checking = ed.check_job.running();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(can_save && !checking, egui::Button::new(format!("{}  Check connection", egui_phosphor::regular::PLUGS_CONNECTED)).min_size(Vec2::new(0.0, 28.0))).on_hover_text("Log in once and log out again. Nothing is saved.").clicked() {
+                check = true;
             }
-            let checking = ed.check_job.running();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(can_save && !checking, egui::Button::new(format!("{}  Check connection", egui_phosphor::regular::PLUGS_CONNECTED)).min_size(Vec2::new(0.0, 28.0))).on_hover_text("Log in once and log out again. Nothing is saved.").clicked() {
-                    check = true;
+            if checking {
+                ui.spinner();
+                if ui.link("Stop").clicked() {
+                    ed.check_job.cancel();
                 }
-                if checking {
-                    ui.spinner();
-                    if ui.link("Stop").clicked() {
-                        ed.check_job.cancel();
-                    }
-                }
-            });
-            if let Some((_, r)) = ed.checked.as_ref().filter(|(h, _)| !checking && *h == ed.host) {
-                let (text, color) = match r {
-                    Ok(t) => (t, pal::OK()),
-                    Err(t) => (t, pal::WARN()),
-                };
-                egui::ScrollArea::vertical().id_salt("checked").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
-                });
             }
-            ui.horizontal(|ui| {
-                let w = ui.available_width();
-                if ui.add_enabled(can_save, egui::Button::new(RichText::new("Save").strong()).min_size(Vec2::new(w * 0.3, 38.0))).clicked() {
-                    save = true;
-                }
-                let fill = if can_save { pal::ACCENT() } else { pal::CARD() };
-                let label = RichText::new("Connect").strong().size(14.5).color(if can_save { pal::on(fill) } else { pal::MUTED() });
-                if ui.add_enabled(can_save, egui::Button::new(label).fill(fill).min_size(Vec2::new(ui.available_width(), 38.0))).on_hover_text("Save and open a terminal").clicked() {
-                    save = true;
-                    connect = true;
-                }
-            });
         });
+        if let Some((_, r)) = ed.checked.as_ref().filter(|(h, _)| !checking && *h == ed.host) {
+            let (text, color) = match r {
+                Ok(t) => (t, pal::OK()),
+                Err(t) => (t, pal::WARN()),
+            };
+            egui::ScrollArea::vertical().id_salt("checked").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+            });
+        }
+        ui.horizontal(|ui| {
+            let w = ui.available_width();
+            if ui.add_enabled(can_save, egui::Button::new(RichText::new("Save").strong()).min_size(Vec2::new(w * 0.3, 38.0))).clicked() {
+                save = true;
+            }
+            let fill = if can_save { pal::ACCENT() } else { pal::CARD() };
+            let label = RichText::new("Connect").strong().size(14.5).color(if can_save { pal::on(fill) } else { pal::MUTED() });
+            if ui.add_enabled(can_save, egui::Button::new(label).fill(fill).min_size(Vec2::new(ui.available_width(), 38.0))).on_hover_text("Save and open a terminal").clicked() {
+                save = true;
+                connect = true;
+            }
+        });
+    });
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let h = &mut ed.host;
         section(ui, "Address", |ui| {
@@ -132,77 +131,77 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
             });
             let current = keys.iter().find(|(id, _)| *id == h.key_id).map(|(_, n)| format!("\u{E2D6}  {n}")).unwrap_or_else(|| "+  SSH key".into());
             egui::ComboBox::from_id_salt("key").width(ui.available_width()).selected_text(RichText::new(current).color(pal::TEXT())).show_ui(ui, |ui| {
-                ui.selectable_value(&mut h.key_id, String::new(), "No key");
-                for (id, name) in &keys {
-                    ui.selectable_value(&mut h.key_id, id.clone(), name);
-                }
-                if keys.is_empty() {
-                    ui.label(RichText::new("Make or import one under Security > Keys").color(pal::MUTED()));
-                }
+                    ui.selectable_value(&mut h.key_id, String::new(), "No key");
+                    for (id, name) in &keys {
+                        ui.selectable_value(&mut h.key_id, id.clone(), name);
+                    }
+                    if keys.is_empty() {
+                        ui.label(RichText::new("Make or import one under Security > Keys").color(pal::MUTED()));
+                    }
             }).response.on_hover_text("SSH key to log in with");
         });
         let d = Host::default();
         let used = !h.jump_host.is_empty() || h.use_agent != d.use_agent || h.forward_agent || !h.startup_snippet.is_empty() || h.keepalive_secs != d.keepalive_secs || !h.mac.is_empty();
         let advanced = egui::CollapsingHeader::new(RichText::new("Advanced").strong().color(pal::TEXT())).id_salt(("host-advanced", &h.id)).default_open(used).show(ui, |ui| {
-        section(ui, "", |ui| {
-            let others: Vec<&(String, String)> = all_hosts.iter().filter(|(id, _)| *id != h.id).collect();
-            if !others.is_empty() {
-                let cur = others.iter().find(|(id, _)| *id == h.jump_host).map(|(_, n)| format!("\u{E0A0}  Through {n}")).unwrap_or_else(|| "\u{E0A0}  Direct connection".into());
+            section(ui, "", |ui| {
+                let others: Vec<&(String, String)> = all_hosts.iter().filter(|(id, _)| *id != h.id).collect();
+                if !others.is_empty() {
+                    let cur = others.iter().find(|(id, _)| *id == h.jump_host).map(|(_, n)| format!("\u{E0A0}  Through {n}")).unwrap_or_else(|| "\u{E0A0}  Direct connection".into());
                 egui::ComboBox::from_id_salt("jump").width(ui.available_width()).selected_text(RichText::new(cur).color(pal::TEXT())).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut h.jump_host, String::new(), "Direct connection");
-                    for (id, n) in &others {
-                        ui.selectable_value(&mut h.jump_host, id.clone(), format!("Through {n}"));
-                    }
-                })
-                .response
-                .on_hover_text("Reach this server through another saved server (a jump host, like ssh -J)");
-            }
-            toggle_row(ui, "\u{E40C}", "Also try my SSH agent", &mut h.use_agent);
-            toggle_row(ui, egui_phosphor::regular::SHARE_NETWORK, "Share my SSH agent with it", &mut h.forward_agent);
-            if h.forward_agent {
-                ui.label(RichText::new("In your terminals, this server can log in further with your keys. Anyone with root there can use them too while you are connected, so turn it on only for servers you trust. Terminals opened by AI agents never share it.").size(11.5).color(pal::WARN()));
-            }
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("\u{E860}").color(pal::MUTED()));
-                egui::ComboBox::from_id_salt("startup")
-                    .width(ui.available_width())
-                    .selected_text(if h.startup_snippet.is_empty() { RichText::new("Startup snippet").color(pal::MUTED()) } else { RichText::new(h.startup_snippet.clone()).color(pal::TEXT()) })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut h.startup_snippet, String::new(), "Nothing");
-                        for s in &snippets {
-                            ui.selectable_value(&mut h.startup_snippet, s.clone(), s);
-                        }
+                            ui.selectable_value(&mut h.jump_host, String::new(), "Direct connection");
+                            for (id, n) in &others {
+                                ui.selectable_value(&mut h.jump_host, id.clone(), format!("Through {n}"));
+                            }
+                        })
+                        .response
+                        .on_hover_text("Reach this server through another saved server (a jump host, like ssh -J)");
+                }
+                toggle_row(ui, "\u{E40C}", "Also try my SSH agent", &mut h.use_agent);
+                toggle_row(ui, egui_phosphor::regular::SHARE_NETWORK, "Share my SSH agent with it", &mut h.forward_agent);
+                if h.forward_agent {
+                    ui.label(RichText::new("In your terminals, this server can log in further with your keys. Anyone with root there can use them too while you are connected, so turn it on only for servers you trust. Terminals opened by AI agents never share it.").size(11.5).color(pal::WARN()));
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("\u{E860}").color(pal::MUTED()));
+                    egui::ComboBox::from_id_salt("startup")
+                        .width(ui.available_width())
+                        .selected_text(if h.startup_snippet.is_empty() { RichText::new("Startup snippet").color(pal::MUTED()) } else { RichText::new(h.startup_snippet.clone()).color(pal::TEXT()) })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut h.startup_snippet, String::new(), "Nothing");
+                            for s in &snippets {
+                                ui.selectable_value(&mut h.startup_snippet, s.clone(), s);
+                            }
                     }).response.on_hover_text("What to run after connecting");
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("\u{E492}").color(pal::MUTED()));
-                ui.label(RichText::new("Keep-alive").color(pal::TEXT()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("sec").color(pal::MUTED()));
-                    ui.add(egui::DragValue::new(&mut h.keepalive_secs).range(0..=600));
                 });
-            });
-            if let Some(r) = ed.mac_job.result() {
-                match r {
-                    Ok(m) if crate::wol::parse_mac(&m).is_some() => h.mac = m,
-                    _ => {}
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("\u{E492}").color(pal::MUTED()));
+                    ui.label(RichText::new("Keep-alive").color(pal::TEXT()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("sec").color(pal::MUTED()));
+                        ui.add(egui::DragValue::new(&mut h.keepalive_secs).range(0..=600));
+                    });
+                });
+                if let Some(r) = ed.mac_job.result() {
+                    match r {
+                        Ok(m) if crate::wol::parse_mac(&m).is_some() => h.mac = m,
+                        _ => {}
+                    }
+                    ed.mac_job.reset();
                 }
-                ed.mac_job.reset();
-            }
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(egui_phosphor::regular::POWER).color(pal::MUTED()));
-                let w = ui.available_width();
-                ui.add(kit::field(&mut h.mac).hint_text("MAC address, to wake it up").desired_width((w - 60.0).max(80.0)));
-                if ed.mac_job.running() {
-                    ui.spinner();
-                } else if ui.small_button("Find").on_hover_text("Ask the server for its network card address. Wake-on-LAN works for computers on your own network.").clicked() {
-                    find_mac = true;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(egui_phosphor::regular::POWER).color(pal::MUTED()));
+                    let w = ui.available_width();
+                    ui.add(kit::field(&mut h.mac).hint_text("MAC address, to wake it up").desired_width((w - 60.0).max(80.0)));
+                    if ed.mac_job.running() {
+                        ui.spinner();
+                    } else if ui.small_button("Find").on_hover_text("Ask the server for its network card address. Wake-on-LAN works for computers on your own network.").clicked() {
+                        find_mac = true;
+                    }
+                });
+                if !h.mac.trim().is_empty() && crate::wol::parse_mac(&h.mac).is_none() {
+                    ui.label(RichText::new("Write it like 1c:2b:3a:4d:5e:6f").size(11.5).color(pal::DANGER()));
                 }
             });
-            if !h.mac.trim().is_empty() && crate::wol::parse_mac(&h.mac).is_none() {
-                ui.label(RichText::new("Write it like 1c:2b:3a:4d:5e:6f").size(11.5).color(pal::DANGER()));
-            }
-        });
         });
         if advanced.header_response.clicked() && !advanced.fully_closed() {
             advanced.header_response.scroll_to_me(Some(egui::Align::TOP));

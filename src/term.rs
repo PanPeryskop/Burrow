@@ -1,5 +1,3 @@
-//! Terminal view: draws a vt100 screen with egui and turns keys/mouse into bytes.
-
 use crate::ssh::TermSession;
 use egui::{Color32, FontId, Key, Pos2, Rect, Sense, Vec2};
 
@@ -201,7 +199,6 @@ fn to_color(col: vt100::Color, t: &Theme, fg: bool, bold: bool) -> Color32 {
     }
 }
 
-/// A small fake terminal drawn with `theme` and `font_size`, for the settings page.
 pub fn preview(ui: &mut egui::Ui, theme: &Theme, font_size: f32) {
     let font = FontId::monospace(font_size);
     let line_h = ui.fonts_mut(|f| f.row_height(&font));
@@ -285,7 +282,6 @@ impl TermView {
 }
 
 pub struct TermResult {
-    /// Bytes the user typed (the caller sends them, possibly to many sessions).
     pub input: Vec<u8>,
     pub copied: Option<String>,
     pub paste_to_confirm: Option<String>,
@@ -373,7 +369,6 @@ pub fn input_line(screen: &vt100::Screen) -> String {
     }
     s
 }
-
 
 fn key_bytes(key: Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     let arrow = |ch: char| {
@@ -972,7 +967,6 @@ impl Sheet<'_> {
                         run_style = style;
                         run.push_str(txt);
                     } else {
-                        // wide or unusual glyph: draw it alone, centred in its cells
                         painter.text(cell_rect.center(), egui::Align2::CENTER_CENTER, txt, font.clone(), fg);
                         run_start = c + width;
                     }
@@ -1375,7 +1369,6 @@ pub fn show(
         }
     }
 
-    // cursor
     if view.scroll == 0 && !screen.hide_cursor() {
         let (cr, cc) = screen.cursor_position();
         let x = inner.left() + cc as f32 * cell_w;
@@ -1452,7 +1445,6 @@ pub fn show(
         }
     }
 
-    // ----- context menu -----
     let menu = |ui: &mut egui::Ui| {
         if ui.add_enabled(selected_text.is_some(), egui::Button::new("Copy")).clicked() {
             out.copied = selected_text.clone();

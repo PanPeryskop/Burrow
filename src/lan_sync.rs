@@ -1456,8 +1456,8 @@ pub fn tick(app: &mut crate::app::App) {
                 save_base(&id, h);
                 let prev = hub.inner.lock().last.get(&id).filter(|l| l.1 && l.2 > crate::clock::unix() - 30).map(|l| l.0.clone());
                 note(&hub, &id, match prev {
-                    Some(p) => format!("{p}; sent my data"),
-                    None => "sent my data".into(),
+                        Some(p) => format!("{p}; sent my data"),
+                        None => "sent my data".into(),
                 }, true);
                 let _ = name;
             }
@@ -1751,14 +1751,14 @@ mod tests {
         let ctx = egui::Context::default();
         let key = [9u8; 32];
         let hubs: Vec<Hub> = ["one", "two"].iter().map(|id| {
-            let h = Hub::default();
-            {
-                let mut g = h.inner.lock();
-                g.me = Some(Me { key, id: id.to_string(), name: id.to_string(), mode: SyncMode::TwoWay });
-                g.started = true;
-            }
-            rt.block_on(h.start(rt.handle(), &ctx));
-            h
+                let h = Hub::default();
+                {
+                    let mut g = h.inner.lock();
+                    g.me = Some(Me { key, id: id.to_string(), name: id.to_string(), mode: SyncMode::TwoWay });
+                    g.started = true;
+                }
+                rt.block_on(h.start(rt.handle(), &ctx));
+                h
         }).collect();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && hubs.iter().any(|h| h.peers().is_empty()) {
@@ -1783,14 +1783,14 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let ctx = egui::Context::default();
         let hubs: Vec<Hub> = [("one", 3u8), ("two", 4u8)].iter().map(|(id, k)| {
-            let h = Hub::default();
-            {
-                let mut g = h.inner.lock();
-                g.me = Some(Me { key: [*k; 32], id: id.to_string(), name: id.to_string(), mode: SyncMode::TwoWay });
-                g.started = true;
-            }
-            rt.block_on(h.start(rt.handle(), &ctx));
-            h
+                let h = Hub::default();
+                {
+                    let mut g = h.inner.lock();
+                    g.me = Some(Me { key: [*k; 32], id: id.to_string(), name: id.to_string(), mode: SyncMode::TwoWay });
+                    g.started = true;
+                }
+                rt.block_on(h.start(rt.handle(), &ctx));
+                h
         }).collect();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && hubs[0].inner.lock().refused.is_empty() {

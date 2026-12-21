@@ -25,55 +25,55 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(egui::Frame::window(&ctx.global_style()).inner_margin(24.0).corner_radius(12.0))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(egui_phosphor::regular::GIFT).size(26.0).color(pal::ACCENT()));
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(format!("What's new in Burrow {}", env!("CARGO_PKG_VERSION"))).strong().size(17.0).color(pal::TEXT()));
-                        ui.label(RichText::new("Burrow was updated. Here is what changed.").size(12.5).color(pal::MUTED()));
-                    });
-                });
-                ui.add_space(12.0);
-                let list_h = (ctx.content_rect().height() * 0.58).min((ctx.content_rect().height() - 160.0).max(100.0)).max(100.0);
-                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if loading {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new("Loading release notes").color(pal::MUTED()));
-                        });
-                    }
-                    if let Some(e) = &error {
-                        ui.label(RichText::new(e).color(pal::DANGER()));
-                    }
-                    for (i, r) in releases.iter().enumerate() {
-                        if i > 0 {
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Burrow {}", r.version)).strong().size(15.0).color(pal::TEXT()));
-                            ui.label(RichText::new(&r.date).size(12.0).color(pal::MUTED()));
-                        });
-                        ui.add_space(4.0);
-                        if r.body.is_empty() {
-                            ui.label(RichText::new("No notes were written for this version.").color(pal::MUTED()));
-                        } else {
-                            kit::markdown(ui, &r.body);
-                        }
-                        if !r.page.is_empty() {
-                            ui.add_space(2.0);
-                            ui.hyperlink_to(RichText::new("Open on GitHub").size(12.0), &r.page);
-                        }
-                    }
-                });
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if ui.add(kit::primary_button("Got it").min_size(Vec2::new(110.0, 34.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        close = true;
-                    }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(egui_phosphor::regular::GIFT).size(26.0).color(pal::ACCENT()));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(format!("What's new in Burrow {}", env!("CARGO_PKG_VERSION"))).strong().size(17.0).color(pal::TEXT()));
+                    ui.label(RichText::new("Burrow was updated. Here is what changed.").size(12.5).color(pal::MUTED()));
                 });
             });
+            ui.add_space(12.0);
+            let list_h = (ctx.content_rect().height() * 0.58).min((ctx.content_rect().height() - 160.0).max(100.0)).max(100.0);
+            egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Loading release notes").color(pal::MUTED()));
+                    });
+                }
+                if let Some(e) = &error {
+                    ui.label(RichText::new(e).color(pal::DANGER()));
+                }
+                for (i, r) in releases.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Burrow {}", r.version)).strong().size(15.0).color(pal::TEXT()));
+                        ui.label(RichText::new(&r.date).size(12.0).color(pal::MUTED()));
+                    });
+                    ui.add_space(4.0);
+                    if r.body.is_empty() {
+                        ui.label(RichText::new("No notes were written for this version.").color(pal::MUTED()));
+                    } else {
+                        kit::markdown(ui, &r.body);
+                    }
+                    if !r.page.is_empty() {
+                        ui.add_space(2.0);
+                        ui.hyperlink_to(RichText::new("Open on GitHub").size(12.0), &r.page);
+                    }
+                }
+            });
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.add(kit::primary_button("Got it").min_size(Vec2::new(110.0, 34.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            });
+        });
         if close {
             self.notes.state.lock().open = false;
         }
@@ -385,62 +385,62 @@ impl App {
             .fixed_size([600.0_f32.min(screen.width() - 40.0), 0.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(egui_phosphor::regular::ROBOT).size(22.0).color(pal::ACCENT()));
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("An AI agent wants to do something").strong().size(16.0).color(pal::TEXT()));
-                        let more = if count > 1 { format!("{count} requests are waiting. ") } else { String::new() };
-                        ui.label(RichText::new(format!("{more}No answer in {}:{:02} means no.", left / 60, left % 60)).size(12.0).color(if left < 30 { pal::WARN() } else { pal::MUTED() }));
-                    });
-                });
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&ask.tool).monospace().size(14.0).color(pal::ACCENT()));
-                    if !ask.hosts.is_empty() {
-                        ui.label(RichText::new("on").color(pal::MUTED()));
-                        ui.label(RichText::new(&ask.hosts).strong().color(pal::TEXT()));
-                    }
-                    if ask.production {
-                        kit::prod_badge(ui);
-                    }
-                });
-                if !ask.summary.is_empty() && ask.summary != ask.tool {
-                    ui.add(egui::Label::new(RichText::new(&ask.summary).size(12.5).color(pal::MUTED())).wrap());
-                }
-                if !ask.warning.is_empty() {
-                    ui.add_space(4.0);
-                    egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.14)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(format!("{}  {}", egui_phosphor::regular::WARNING, ask.warning)).color(pal::DANGER())).wrap());
-                    });
-                }
-                ui.add_space(6.0);
-                egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height((screen.height() * 0.4).min(320.0)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(&ask.details).monospace().size(12.0).color(pal::TEXT())).wrap());
-                    });
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let allow_fill = if ask.production || !ask.warning.is_empty() { pal::DANGER() } else { pal::ACCENT() };
-                    if ui.add_enabled(settled, egui::Button::new(RichText::new("Allow").strong().color(pal::on(allow_fill))).fill(allow_fill).min_size(Vec2::new(110.0, 32.0))).clicked() {
-                        answer = Some(crate::shared::Answer::Once);
-                    }
-                    if ui.add(egui::Button::new("Deny (Esc)").min_size(Vec2::new(90.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        answer = Some(crate::shared::Answer::No);
-                    }
-                    if ask.repeat {
-                        let text = format!("Allow for {} min", crate::shared::REPEAT_MINUTES);
-                        if ui.add_enabled(settled, egui::Button::new(text).min_size(Vec2::new(0.0, 32.0))).on_hover_text(format!("Burrow will not ask again about {} here for a while. Risky commands are still asked about.", ask.tool)).clicked() {
-                            answer = Some(crate::shared::Answer::Repeat);
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        settings = ui.link(RichText::new("When to ask").size(12.0)).on_hover_text("Open the settings that decide when Burrow asks").clicked();
-                    });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(egui_phosphor::regular::ROBOT).size(22.0).color(pal::ACCENT()));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("An AI agent wants to do something").strong().size(16.0).color(pal::TEXT()));
+                    let more = if count > 1 { format!("{count} requests are waiting. ") } else { String::new() };
+                    ui.label(RichText::new(format!("{more}No answer in {}:{:02} means no.", left / 60, left % 60)).size(12.0).color(if left < 30 { pal::WARN() } else { pal::MUTED() }));
                 });
             });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&ask.tool).monospace().size(14.0).color(pal::ACCENT()));
+                if !ask.hosts.is_empty() {
+                    ui.label(RichText::new("on").color(pal::MUTED()));
+                    ui.label(RichText::new(&ask.hosts).strong().color(pal::TEXT()));
+                }
+                if ask.production {
+                    kit::prod_badge(ui);
+                }
+            });
+            if !ask.summary.is_empty() && ask.summary != ask.tool {
+                ui.add(egui::Label::new(RichText::new(&ask.summary).size(12.5).color(pal::MUTED())).wrap());
+            }
+            if !ask.warning.is_empty() {
+                ui.add_space(4.0);
+                egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.14)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(format!("{}  {}", egui_phosphor::regular::WARNING, ask.warning)).color(pal::DANGER())).wrap());
+                });
+            }
+            ui.add_space(6.0);
+            egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height((screen.height() * 0.4).min(320.0)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(&ask.details).monospace().size(12.0).color(pal::TEXT())).wrap());
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let allow_fill = if ask.production || !ask.warning.is_empty() { pal::DANGER() } else { pal::ACCENT() };
+                if ui.add_enabled(settled, egui::Button::new(RichText::new("Allow").strong().color(pal::on(allow_fill))).fill(allow_fill).min_size(Vec2::new(110.0, 32.0))).clicked() {
+                    answer = Some(crate::shared::Answer::Once);
+                }
+                if ui.add(egui::Button::new("Deny (Esc)").min_size(Vec2::new(90.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    answer = Some(crate::shared::Answer::No);
+                }
+                if ask.repeat {
+                    let text = format!("Allow for {} min", crate::shared::REPEAT_MINUTES);
+                    if ui.add_enabled(settled, egui::Button::new(text).min_size(Vec2::new(0.0, 32.0))).on_hover_text(format!("Burrow will not ask again about {} here for a while. Risky commands are still asked about.", ask.tool)).clicked() {
+                        answer = Some(crate::shared::Answer::Repeat);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    settings = ui.link(RichText::new("When to ask").size(12.0)).on_hover_text("Open the settings that decide when Burrow asks").clicked();
+                });
+            });
+        });
         if settings {
             self.active = 0;
             self.page = Page::Agents;

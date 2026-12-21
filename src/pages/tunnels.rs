@@ -113,9 +113,9 @@ fn tunnel_form(app: &mut App, ui: &mut egui::Ui) {
             });
             let here = if matches!(f.bind_address.trim(), "0.0.0.0" | "::" | "[::]") { "localhost" } else { f.bind_address.trim() };
             ui.label(RichText::new(match f.kind {
-                ForwardKind::Local => format!("Open http://{}:{} on this computer to reach {}:{} from the server.", here, f.bind_port, f.dest_host, f.dest_port),
-                ForwardKind::Remote => format!("Programs on the server that open {}:{} reach {}:{} seen from this computer.", here, f.bind_port, f.dest_host, f.dest_port),
-                ForwardKind::Dynamic => format!("Set your browser's SOCKS5 proxy to {}:{} to browse through the server.", here, f.bind_port),
+                    ForwardKind::Local => format!("Open http://{}:{} on this computer to reach {}:{} from the server.", here, f.bind_port, f.dest_host, f.dest_port),
+                    ForwardKind::Remote => format!("Programs on the server that open {}:{} reach {}:{} seen from this computer.", here, f.bind_port, f.dest_host, f.dest_port),
+                    ForwardKind::Dynamic => format!("Set your browser's SOCKS5 proxy to {}:{} to browse through the server.", here, f.bind_port),
             }).size(12.0).color(pal::MUTED()));
             if f.kind == ForwardKind::Remote && open_to_network(&f.bind_address) {
                 ui.label(RichText::new(format!("{}  Anyone who can reach the server can use this. Most servers allow it only with GatewayPorts in their SSH settings.", egui_phosphor::regular::WARNING)).color(pal::DANGER()));

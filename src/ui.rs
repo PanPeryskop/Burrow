@@ -1,5 +1,3 @@
-//! Shared look: colours, buttons, host cards, icons and the connecting card.
-
 use crate::a11y::Named;
 use crate::model::Host;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
@@ -150,9 +148,6 @@ pub fn theme_palette(theme: usize, accent: [u8; 3]) -> pal::Palette {
     p
 }
 
-/// Fonts are bundled: egui rasterizes without hinting, which makes hint-reliant
-/// system fonts (Segoe UI, Cascadia, Consolas) look soft. Inter and JetBrains Mono
-/// are designed to stay sharp unhinted. Phosphor provides every icon in the UI.
 fn install_fonts(ctx: &egui::Context) {
     use egui::FontFamily::{Monospace, Proportional};
     let mut fonts = egui::FontDefinitions::default();
@@ -160,12 +155,6 @@ fn install_fonts(ctx: &egui::Context) {
     fonts.font_data.insert("inter".into(), data(include_bytes!("../assets/fonts/Inter-Regular.ttf")));
     fonts.font_data.insert("jetbrains-mono".into(), data(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")));
     fonts.font_data.insert("phosphor".into(), egui_phosphor::Variant::Regular.font_data().into());
-    // Font order matters. Phosphor can't go first: it maps a-z to empty glyphs (for
-    // its ligatures), which would erase lowercase text. Inter goes first instead;
-    // its own private-use glyphs, which sat on Phosphor's icon codepoints, were
-    // stripped from the bundled copy (fontTools: drop U+E000..U+F8FF from the
-    // cmap). In the terminal JetBrains Mono goes first so powerline prompt symbols
-    // still render.
     let prop = fonts.families.entry(Proportional).or_default();
     prop.insert(0, "phosphor".into());
     prop.insert(0, "inter".into());
@@ -175,7 +164,6 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// The window/taskbar icon, decoded from the same artwork as the .exe icon.
 pub fn app_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
@@ -271,9 +259,6 @@ pub fn field(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text).margin(Vec2::new(9.0, 6.0))
 }
 
-/// A frameless (icon/toolbar) button that still shows a hover background.
-/// egui draws nothing behind `Button::frame(false)` on hover, so these buttons
-/// felt dead without this.
 pub fn ghost(ui: &mut egui::Ui, button: egui::Button<'_>) -> egui::Response {
     ghost_enabled(ui, true, button)
 }
@@ -476,7 +461,6 @@ pub struct CardOut {
     pub edit: bool,
 }
 
-/// The "connecting…" card with progress line, logs and Retry/Close buttons.
 #[allow(clippy::too_many_arguments)]
 pub fn connect_card(
     ui: &mut egui::Ui,
@@ -505,7 +489,6 @@ pub fn connect_card(
         });
     });
     ui.add_space(14.0);
-    // progress line between a plug and a prompt
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
     let y = rect.center().y;
     let a = Pos2::new(rect.left() + 12.0, y);
@@ -628,7 +611,6 @@ pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).strong().size(15.0).color(pal::TEXT()));
 }
 
-/// Rounded card frame.
 pub fn card_frame() -> egui::Frame {
     let (edge, margin) = if pal::STRONG() { (Stroke::new(1.0_f32, pal::LINE()), 13.0) } else { (Stroke::NONE, 14.0) };
     egui::Frame::new().fill(pal::CARD()).stroke(edge).corner_radius(10.0).inner_margin(margin)

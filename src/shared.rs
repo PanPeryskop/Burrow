@@ -1,6 +1,3 @@
-//! State shared between the window and the local "app bridge" that lets the MCP
-//! server (agents) see and drive the terminals and tunnels open in the window.
-
 use crate::model::{self, Host, Vault};
 use crate::ssh::{self, ActiveForward, AppEvent, SessState, TermSession};
 use anyhow::{anyhow, bail, Result};
@@ -155,8 +152,6 @@ impl Shared {
     }
 }
 
-// ---------- the bridge ----------
-
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct BridgeInfo {
     pub port: u16,
@@ -289,7 +284,6 @@ fn key_seq(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Wait until the terminal has been quiet for `idle` (after some output), or `timeout`.
 pub fn wait_idle(s: &TermSession, before: u64, idle: Duration, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
@@ -364,7 +358,6 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
             let initial = p["command"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
             let s = shared.open_session(host, vault, true, initial, None);
             shared.requests.lock().push(UiRequest::FocusSession(s.id));
-            // give it a moment to connect so the agent gets a useful answer
             let start = Instant::now();
             while matches!(s.state(), SessState::Connecting) && start.elapsed() < Duration::from_secs(20) {
                 std::thread::sleep(Duration::from_millis(100));
@@ -520,7 +513,6 @@ pub fn refuse_when_locked() -> Result<()> {
     Ok(())
 }
 
-/// Client side, used by the MCP server process.
 pub fn bridge_call(method: &str, params: Value) -> Result<Value> {
     bridge_call_for(method, params, Duration::from_secs(600))
 }

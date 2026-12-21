@@ -1,15 +1,3 @@
-//! Deploying apps to servers, shared by the MCP tools and the Apps page.
-//!
-//! Layout on the server (base defaults to ~/apps/<name>):
-//!   base/releases/<timestamp>/   one folder per deploy
-//!   base/current -> releases/..  what is running
-//!   base/shared/.env             environment, linked into every release
-//!   base/shared/ecosystem.config.cjs, base/shared/venv
-//!
-//! Node and Python apps run under pm2, static sites are served by Caddy, and
-//! Docker projects run with `docker compose`. A deploy that fails its health
-//! check is rolled back to the previous release automatically.
-
 use crate::model::{self, now, AppDef, AppKind, Host, Vault};
 use crate::ssh::{self, shell_quote as q, SshHandle};
 use anyhow::{anyhow, bail, Context, Result};
@@ -20,9 +8,6 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-// ---------- background jobs ----------
-
-/// A long-running operation (deploy, server setup) with a live log.
 pub struct Job {
     pub id: String,
     pub title: String,
@@ -95,7 +80,6 @@ impl Job {
     }
 }
 
-/// Run `work` in the background on `rt`; the returned job shows its progress.
 pub fn spawn<F, Fut>(rt: &tokio::runtime::Handle, title: &str, work: F) -> Arc<Job>
 where
     F: FnOnce(Arc<Job>) -> Fut,
@@ -115,14 +99,10 @@ where
     job
 }
 
-// ---------- remote helpers ----------
-
-/// Run through a login shell so PATH includes nvm, ~/.local/bin, etc.
 pub async fn run(h: &SshHandle, cmd: &str, secs: u64) -> Result<ssh::ExecResult> {
     ssh::exec(h, &format!("bash -lc {}", q(cmd)), Duration::from_secs(secs), None).await
 }
 
-/// Run a step, log it, and fail with the command's error output if it fails.
 async fn step(h: &SshHandle, job: &Job, label: &str, cmd: &str, secs: u64) -> Result<String> {
     job.log(format!("> {label}"));
     let r = tokio::select! {
@@ -144,7 +124,6 @@ async fn step(h: &SshHandle, job: &Job, label: &str, cmd: &str, secs: u64) -> Re
     Ok(r.stdout)
 }
 
-/// `sudo -n` unless already root. Used for Caddy, apt and firewall changes.
 const SUDO: &str = "S=$([ \"$(id -u)\" = 0 ] || echo 'sudo -n');";
 
 async fn sftp_on(h: &SshHandle) -> Result<russh_sftp::client::SftpSession> {
@@ -237,8 +216,6 @@ pub fn base_dir(app: &AppDef, home: &str) -> String {
     }
 }
 
-// ---------- local files: ignore rules, detection, packing ----------
-
 const DEFAULT_IGNORES: &[&str] = &[
     ".git", "node_modules", ".venv", "venv", "__pycache__", "*.pyc", "target", ".env", ".env.*", "!.env.example", "!.env.sample", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa", "id_ed25519", "id_ecdsa", ".aws", ".ssh", ".DS_Store", "Thumbs.db", ".burrow", ".idea", ".vscode",
 ];
@@ -282,7 +259,6 @@ impl Ignore {
         rel.match_indices('/').any(|(i, _)| self.ignored(&rel[..i], true)) || self.ignored(rel, false)
     }
 
-    /// `rel` uses forward slashes, relative to the project root.
     pub fn ignored(&self, rel: &str, is_dir: bool) -> bool {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         let mut out = false;
@@ -299,7 +275,6 @@ impl Ignore {
     }
 }
 
-/// Glob match with `*` (within a segment), `**` (across segments) and `?`.
 fn wildcard(p: &str, t: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (p.chars().collect(), t.chars().collect());
     fn m(p: &[char], t: &[char]) -> bool {
@@ -319,7 +294,6 @@ fn wildcard(p: &str, t: &str) -> bool {
     m(&p, &t)
 }
 
-/// Files to ship, as (relative path with '/', absolute path).
 pub fn collect_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     if !root.is_dir() {
         bail!("{} is not a folder on this computer", root.display());
@@ -429,15 +403,11 @@ fn human(n: u64) -> String {
     crate::files::human_size(n)
 }
 
-// ---------- the deploy itself ----------
-
 struct Plan {
     kind: AppKind,
     install: Option<String>,
     build: Option<String>,
-    /// Command pm2 runs (Node/Python).
     start: Option<String>,
-    /// Folder Caddy serves (Static), relative to the release.
     static_root: String,
     compose_file: Option<String>,
 }
@@ -600,7 +570,6 @@ fn ecosystem(app: &AppDef, base: &str, start: &str, python: bool) -> String {
     format!("module.exports = {};\n", serde_json::to_string_pretty(&cfg).unwrap_or_default())
 }
 
-/// Where Burrow keeps its Caddy sites; the main Caddyfile imports this folder.
 const CADDY_DIR: &str = "/etc/caddy/burrow";
 
 fn caddy_site(app: &AppDef, kind: AppKind, base: &str, static_root: &str) -> String {
@@ -728,7 +697,6 @@ async fn app_logs_raw(s: &Session, app: &AppDef, kind: AppKind, lines: u32) -> S
     run(&s.h, &cmd, 30).await.map(|r| r.stdout + &r.stderr).unwrap_or_default()
 }
 
-/// What a deploy would do, without touching the server.
 pub fn plan(app: &AppDef) -> Result<Value> {
     check_domain(&app.domain)?;
     check_remote_dir(&app.remote_dir)?;
@@ -878,7 +846,6 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) ->
         job.log(format!("Using the free port {port}"));
     }
 
-    // what the server needs for this kind of app
     let mut need: Vec<&str> = match p.kind {
         AppKind::Node => vec!["node", "npm", "pm2"],
         AppKind::Python => vec!["python3", "pm2"],
@@ -940,7 +907,6 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) ->
         Ok(())
     }
     .await;
-    // static sites behind a domain are served on 443 by Caddy, not on the port
     let check_port = !(p.kind == AppKind::Static && !app.domain.trim().is_empty());
     let (ok, code) = if started.is_err() {
         (false, "start failed".to_string())
@@ -1044,8 +1010,6 @@ fn kind_of(app: &AppDef) -> AppKind {
         app.detected_kind
     }
 }
-
-// ---------- managing deployed apps ----------
 
 pub async fn status(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
     let s = open(host, vault).await?;
@@ -1180,7 +1144,6 @@ pub async fn remove(host: &Host, vault: &Vault, app: &AppDef, delete_files: bool
     Ok(json!({"removed": app.name, "files_deleted": delete_files, "folder": base}))
 }
 
-/// Rewrite .env (and the pm2 config) after env changes and restart the app.
 pub async fn apply_env(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
     check_env(&app.env)?;
     let s = open(host, vault).await?;
@@ -1194,7 +1157,6 @@ pub async fn apply_env(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value
         AppKind::Node | AppKind::Python => {
             let eco_path = format!("{base}/shared/ecosystem.config.cjs");
             let old = run(&s.h, &format!("cat {}", q(&eco_path)), 20).await?.stdout;
-            // keep the start command the last deploy used
             let start = old
                 .split("module.exports = ")
                 .nth(1)
@@ -1267,8 +1229,6 @@ pub async fn expose(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, open_p
     Ok(json!({"app": app.name, "done": done}))
 }
 
-// ---------- server setup ----------
-
 pub const COMPONENTS: [&str; 4] = ["node", "pm2", "caddy", "docker"];
 
 pub fn components_for(kind: AppKind, domain: bool) -> Vec<&'static str> {
@@ -1315,7 +1275,6 @@ pub async fn prepare_server(job: Arc<Job>, host: Host, vault: Vault, components:
         bail!("Automatic setup supports Debian and Ubuntu. On {os}, install these yourself: {}", missing.join(", "));
     }
     let pre = format!("{SUDO} export DEBIAN_FRONTEND=noninteractive; set -e;");
-    // node before pm2: pm2 is installed with npm
     let mut order: Vec<String> = missing.clone();
     order.sort_by_key(|c| COMPONENTS.iter().position(|x| x == c).unwrap_or(9));
     for c in &order {
@@ -1336,14 +1295,10 @@ pub async fn prepare_server(job: Arc<Job>, host: Host, vault: Vault, components:
     Ok(json!({"installed_now": order, "os": os}))
 }
 
-// ---------- sync a folder (incremental) ----------
-
 fn listing_cmd(folder: &str) -> String {
     format!("cd {} && {{ if stat -c %s . >/dev/null 2>&1; then find . -type f -exec stat -c '%n\t%s\t%Y' {{}} +; else find . -type f -exec stat -f '%N%t%z%t%m' {{}} +; fi; }} | sed 's|^\\./||'", q(folder))
 }
 
-/// Upload only new or changed files (by size and modification time), optionally
-/// deleting remote files that no longer exist locally.
 pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str, delete: bool) -> Result<Value> {
     let files = collect_files(local)?;
     let count = files.len();
@@ -1383,7 +1338,6 @@ pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str,
     }
     let mut bytes = 0u64;
     if !changed.is_empty() {
-        // one archive for all changed files is far faster than file-by-file SFTP
         let archive = pack(changed.clone()).await?;
         bytes = archive.len() as u64;
         write_remote(&s.sftp, &format!("{remote}/.burrow-sync.tgz"), &archive).await?;

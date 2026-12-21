@@ -28,7 +28,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
     let mut changed = false;
     egui::ScrollArea::vertical().id_salt(("settings", app.pages.settings_tab)).auto_shrink([false, false]).show(ui, |ui| {
         match app.pages.settings_tab {
-            0 => {
+        0 => {
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 kit::heading(ui, "Appearance");
@@ -109,8 +109,8 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
             });
             ui.add_space(10.0);
             changed |= menu_card(app, ui);
-            }
-            1 => {
+        }
+        1 => {
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 kit::heading(ui, "Terminal");
@@ -165,62 +165,62 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                 });
                 ui.add_space(4.0);
                 egui::CollapsingHeader::new(RichText::new("More terminal settings").color(pal::TEXT())).id_salt("term-more").show(ui, |ui| {
-                egui::Grid::new("term-more-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                    ui.label("Persistence");
-                    ui.vertical(|ui| {
-                        changed |= ui.checkbox(&mut s.persistent_terminals, "Keep terminals running on the server (tmux)").changed();
-                        ui.label(RichText::new("Your work survives dropped connections, sleep and closing Burrow. Reattach from the server's menu > Persistent terminals. Without this you can still open one from that menu.").size(11.5).color(pal::MUTED()));
-                    });
-                    ui.end_row();
-                    ui.label("History");
-                    ui.vertical(|ui| {
-                        changed |= ui.checkbox(&mut s.remember_commands, "Remember the commands I run on each server").changed();
-                        ui.label(RichText::new("Kept on this computer only, encrypted, with passwords and tokens hidden. Find them in the terminal side panel and in Ctrl+K.").size(11.5).color(pal::MUTED()));
-                    });
-                    ui.end_row();
-                    ui.label("Suggestions");
-                    ui.add_enabled_ui(s.remember_commands, |ui| {
-                        changed |= ui.checkbox(&mut s.suggest_commands, "Suggest commands I used before, in gray after the cursor (Right arrow accepts)").changed();
-                    });
-                    ui.end_row();
-                    ui.label("Commands");
-                    ui.vertical(|ui| {
-                        changed |= ui.checkbox(&mut s.command_blocks, "Mark where each command starts and ends").changed();
-                        ui.label(RichText::new("Shows how long it took and a red bar when it failed, copies its output with one click, jumps between commands with Ctrl+Shift+Up and Down. Burrow adds a few lines to the bash, zsh or fish it starts, only for that terminal; nothing is saved on the server. New terminals only, not in tmux.").size(11.5).color(pal::MUTED()));
-                    });
-                    ui.end_row();
-                    ui.label("Recording");
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            changed |= ui.checkbox(&mut s.record_terminals, "Let me record terminals").changed();
-                            show_recordings = ui.link("Recordings").clicked();
+                    egui::Grid::new("term-more-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+                        ui.label("Persistence");
+                        ui.vertical(|ui| {
+                            changed |= ui.checkbox(&mut s.persistent_terminals, "Keep terminals running on the server (tmux)").changed();
+                            ui.label(RichText::new("Your work survives dropped connections, sleep and closing Burrow. Reattach from the server's menu > Persistent terminals. Without this you can still open one from that menu.").size(11.5).color(pal::MUTED()));
                         });
-                        if s.record_terminals {
-                            changed |= ui.checkbox(&mut s.record_production, "Start by itself on production servers").changed();
-                        }
-                        ui.label(RichText::new("Adds a round button above terminals. Recordings are plain .cast files on this computer; passwords and tokens Burrow recognises are hidden, anything else you see on the screen is in them.").size(11.5).color(pal::MUTED()));
+                        ui.end_row();
+                        ui.label("History");
+                        ui.vertical(|ui| {
+                            changed |= ui.checkbox(&mut s.remember_commands, "Remember the commands I run on each server").changed();
+                            ui.label(RichText::new("Kept on this computer only, encrypted, with passwords and tokens hidden. Find them in the terminal side panel and in Ctrl+K.").size(11.5).color(pal::MUTED()));
+                        });
+                        ui.end_row();
+                        ui.label("Suggestions");
+                        ui.add_enabled_ui(s.remember_commands, |ui| {
+                            changed |= ui.checkbox(&mut s.suggest_commands, "Suggest commands I used before, in gray after the cursor (Right arrow accepts)").changed();
+                        });
+                        ui.end_row();
+                        ui.label("Commands");
+                        ui.vertical(|ui| {
+                            changed |= ui.checkbox(&mut s.command_blocks, "Mark where each command starts and ends").changed();
+                            ui.label(RichText::new("Shows how long it took and a red bar when it failed, copies its output with one click, jumps between commands with Ctrl+Shift+Up and Down. Burrow adds a few lines to the bash, zsh or fish it starts, only for that terminal; nothing is saved on the server. New terminals only, not in tmux.").size(11.5).color(pal::MUTED()));
+                        });
+                        ui.end_row();
+                        ui.label("Recording");
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                changed |= ui.checkbox(&mut s.record_terminals, "Let me record terminals").changed();
+                                show_recordings = ui.link("Recordings").clicked();
+                            });
+                            if s.record_terminals {
+                                changed |= ui.checkbox(&mut s.record_production, "Start by itself on production servers").changed();
+                            }
+                            ui.label(RichText::new("Adds a round button above terminals. Recordings are plain .cast files on this computer; passwords and tokens Burrow recognises are hidden, anything else you see on the screen is in them.").size(11.5).color(pal::MUTED()));
+                        });
+                        ui.end_row();
+                        ui.label("At start");
+                        egui::ComboBox::from_id_salt("start-tabs").width(230.0).selected_text(s.start_tabs.label()).show_ui(ui, |ui| {
+                            for t in [model::StartTabs::Offer, model::StartTabs::Reopen, model::StartTabs::Nothing] {
+                                changed |= ui.selectable_value(&mut s.start_tabs, t, t.label()).changed();
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Long commands");
+                        ui.horizontal(|ui| {
+                            changed |= ui.checkbox(&mut s.tell_when_done, "Tell me when a command in another tab ends, if it ran over").changed();
+                            changed |= ui.add_enabled(s.tell_when_done, egui::DragValue::new(&mut s.done_after_secs).range(5..=3600).suffix(" s")).changed();
+                        });
+                        ui.end_row();
+                        ui.label("Ports");
+                        ui.vertical(|ui| {
+                            changed |= ui.checkbox(&mut s.offer_forwards, "Offer to open ports a server starts listening on").changed();
+                            ui.label(RichText::new("When a command prints something like \"Listening on port 3000\", Burrow offers to open it in your browser through SSH. Ctrl+click any link in a terminal to open it.").size(11.5).color(pal::MUTED()));
+                        });
+                        ui.end_row();
                     });
-                    ui.end_row();
-                    ui.label("At start");
-                    egui::ComboBox::from_id_salt("start-tabs").width(230.0).selected_text(s.start_tabs.label()).show_ui(ui, |ui| {
-                        for t in [model::StartTabs::Offer, model::StartTabs::Reopen, model::StartTabs::Nothing] {
-                            changed |= ui.selectable_value(&mut s.start_tabs, t, t.label()).changed();
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Long commands");
-                    ui.horizontal(|ui| {
-                        changed |= ui.checkbox(&mut s.tell_when_done, "Tell me when a command in another tab ends, if it ran over").changed();
-                        changed |= ui.add_enabled(s.tell_when_done, egui::DragValue::new(&mut s.done_after_secs).range(5..=3600).suffix(" s")).changed();
-                    });
-                    ui.end_row();
-                    ui.label("Ports");
-                    ui.vertical(|ui| {
-                        changed |= ui.checkbox(&mut s.offer_forwards, "Offer to open ports a server starts listening on").changed();
-                        ui.label(RichText::new("When a command prints something like \"Listening on port 3000\", Burrow offers to open it in your browser through SSH. Ctrl+click any link in a terminal to open it.").size(11.5).color(pal::MUTED()));
-                    });
-                    ui.end_row();
-                });
                 });
                 ui.add_space(10.0);
                 let theme = &app.themes[s.term_theme.min(app.themes.len() - 1)];
@@ -241,8 +241,8 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                 }
                 crate::keys::card(app, ui);
             });
-            }
-            2 => {
+        }
+        2 => {
             changed |= crate::lock::card(app, ui);
             ui.add_space(10.0);
             kit::card_frame().show(ui, |ui| {
@@ -287,24 +287,24 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                         ui.horizontal(|ui| {
                             let shown = if app.pages.custom_editor { "Other command…".to_string() } else { crate::remote_edit::editor_name(&current) };
                             egui::ComboBox::from_id_salt("editor-pick").width(260.0).selected_text(format!("{}  {shown}", egui_phosphor::regular::CODE)).show_ui(ui, |ui| {
-                                if found.is_empty() {
-                                    ui.label(RichText::new("No editors found on this computer").size(12.0).color(pal::MUTED()));
-                                }
-                                for e in &found {
-                                    let selected = !app.pages.custom_editor && (e.command == current || (current.is_empty() && e.command == "code"));
-                                    let label = if e.command == "code" { format!("{}   (default)", e.name) } else { e.name.to_string() };
-                                    let r = ui.selectable_label(selected, label);
-                                    let r = if e.command.contains(['/', '\\']) { r.on_hover_text(format!("Found at {}", e.command.trim_matches('\''))) } else { r.on_hover_text(format!("Runs: {}", e.command)) };
-                                    if r.clicked() {
-                                        s.external_editor = if e.command == "code" { String::new() } else { e.command.clone() };
-                                        app.pages.custom_editor = false;
-                                        changed = true;
+                                    if found.is_empty() {
+                                        ui.label(RichText::new("No editors found on this computer").size(12.0).color(pal::MUTED()));
                                     }
-                                }
-                                ui.separator();
-                                if ui.selectable_label(app.pages.custom_editor, "Other command…").clicked() {
-                                    app.pages.custom_editor = true;
-                                }
+                                    for e in &found {
+                                        let selected = !app.pages.custom_editor && (e.command == current || (current.is_empty() && e.command == "code"));
+                                        let label = if e.command == "code" { format!("{}   (default)", e.name) } else { e.name.to_string() };
+                                        let r = ui.selectable_label(selected, label);
+                                        let r = if e.command.contains(['/', '\\']) { r.on_hover_text(format!("Found at {}", e.command.trim_matches('\''))) } else { r.on_hover_text(format!("Runs: {}", e.command)) };
+                                        if r.clicked() {
+                                            s.external_editor = if e.command == "code" { String::new() } else { e.command.clone() };
+                                            app.pages.custom_editor = false;
+                                            changed = true;
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.selectable_label(app.pages.custom_editor, "Other command…").clicked() {
+                                        app.pages.custom_editor = true;
+                                    }
                             }).response.on_hover_text("Program that opens files from servers");
                             if kit::ghost(ui, egui::Button::new(RichText::new(egui_phosphor::regular::ARROW_CLOCKWISE).size(14.0)).frame(false)).on_hover_text("Look for installed editors again").clicked() {
                                 rescan = true;
@@ -321,8 +321,8 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     app.pages.editors = None;
                 }
             });
-            }
-            3 => {
+        }
+        3 => {
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 kit::heading(ui, "AI helper in the terminal");
@@ -364,11 +364,11 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     app.pages.settings_saved_at = Some(Instant::now());
                 }
             });
-            }
-            4 => {
+        }
+        4 => {
             share_page(app, ui);
-            }
-            _ => {
+        }
+        _ => {
             kit::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 kit::heading(ui, "Updates");
@@ -431,7 +431,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     crate::files::open_with_system(&model::data_dir().to_string_lossy());
                 }
             });
-            }
+        }
         }
     });
     if changed {

@@ -161,7 +161,6 @@ pub struct App {
     last_mtime: Option<std::time::SystemTime>,
     last_check: Instant,
     last_used: Instant,
-    /// Agent log size now / when the bell was last opened (new activity = dot).
     agent_log_len: u64,
     agent_log_seen: u64,
     bell_entries: Vec<model::AgentLogEntry>,
@@ -998,7 +997,6 @@ impl eframe::App for App {
             self.edit_host(&id);
         }
 
-        // drag files out of the window into Explorer
         let mut drag_paths = None;
         for t in self.tabs.iter_mut() {
             if let Tab::Files(f) = t {
@@ -1008,8 +1006,6 @@ impl eframe::App for App {
             }
         }
         if let Some(paths) = drag_paths {
-            // The drag crate needs a native window it understands; on Linux it
-            // only supports GTK windows, which egui doesn't use.
             #[cfg(any(windows, target_os = "macos"))]
             {
                 let r = drag::start_drag(frame, drag::DragItem::Files(paths), drag::Image::Raw(self.drag_icon.clone()), |_, _| {}, drag::Options::default());

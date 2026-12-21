@@ -208,61 +208,61 @@ impl FilesTab {
             .default_size([760.0_f32.min(room.x), 520.0_f32.min(room.y)])
             .max_size(room)
             .show(ctx, |ui| {
-                if ed.loading {
-                    ui.spinner();
-                    return;
-                }
-                if let Some(e) = ed.error.clone() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(pal::DANGER(), &e);
-                        if ed.remote.is_some() && !ed.root && crate::sudo::denied(&e) {
-                            let text = if ed.unread { "Open as root" } else { "Save as root" };
-                            as_root = ui.button(text).on_hover_text("Uses sudo. The owner and permissions of the file stay the same.").clicked();
-                        }
-                    });
-                }
-                if ed.root {
-                    ui.label(RichText::new(format!("{}  Opened as root", egui_phosphor::regular::SHIELD_WARNING)).size(12.0).color(pal::WARN()));
-                }
-                if ed.changed_elsewhere {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(pal::WARN(), "Someone changed this file after you opened it.");
-                        if ui.button("Replace it with mine").clicked() {
-                            overwrite = true;
-                        }
-                    });
-                }
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(dirty && !ed.saving, kit::primary_button(if ed.saving { "Saving..." } else { "Save  (Ctrl+S)" })).clicked() {
-                        save = true;
+            if ed.loading {
+                ui.spinner();
+                return;
+            }
+            if let Some(e) = ed.error.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(pal::DANGER(), &e);
+                    if ed.remote.is_some() && !ed.root && crate::sudo::denied(&e) {
+                        let text = if ed.unread { "Open as root" } else { "Save as root" };
+                        as_root = ui.button(text).on_hover_text("Uses sudo. The owner and permissions of the file stay the same.").clicked();
                     }
-                    if ui.add_enabled(dirty && !ed.saving, egui::Button::new("Revert")).clicked() {
-                        ed.text = ed.original.clone();
-                        ed.look();
-                    }
-                    ui.label(RichText::new(format!("{} lines", ed.lines)).color(pal::MUTED()));
-                    if kit::icon_toggle(ui, "\u{E30C}", ed.find.is_some(), Vec2::new(28.0, 26.0)).on_hover_text("Find (Ctrl+F)").clicked() {
-                        ed.find = if ed.find.is_some() { None } else { Some(FindText { focus: true, ..Default::default() }) };
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = format!("{}  Open in {}", egui_phosphor::regular::CODE, editor_label);
-                        let r = ui.add_enabled(!dirty, egui::Button::new(label));
-                        let r = if dirty { r.on_disabled_hover_text("Save or revert your changes first") } else { r.on_hover_text("Continue in your editor; every save goes back to the server") };
-                        if r.clicked() {
-                            open_external = Some((ed.pane, ed.path.clone()));
-                        }
-                    });
                 });
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
-                    let f = ed.find.get_or_insert_with(FindText::default);
-                    f.focus = true;
+            }
+            if ed.root {
+                ui.label(RichText::new(format!("{}  Opened as root", egui_phosphor::regular::SHIELD_WARNING)).size(12.0).color(pal::WARN()));
+            }
+            if ed.changed_elsewhere {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(pal::WARN(), "Someone changed this file after you opened it.");
+                    if ui.button("Replace it with mine").clicked() {
+                        overwrite = true;
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(dirty && !ed.saving, kit::primary_button(if ed.saving { "Saving..." } else { "Save  (Ctrl+S)" })).clicked() {
+                    save = true;
                 }
-                find_bar(ui, ed);
-                text_area(ui, ed);
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
-                    save = dirty;
+                if ui.add_enabled(dirty && !ed.saving, egui::Button::new("Revert")).clicked() {
+                    ed.text = ed.original.clone();
+                    ed.look();
                 }
+                ui.label(RichText::new(format!("{} lines", ed.lines)).color(pal::MUTED()));
+                if kit::icon_toggle(ui, "\u{E30C}", ed.find.is_some(), Vec2::new(28.0, 26.0)).on_hover_text("Find (Ctrl+F)").clicked() {
+                    ed.find = if ed.find.is_some() { None } else { Some(FindText { focus: true, ..Default::default() }) };
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = format!("{}  Open in {}", egui_phosphor::regular::CODE, editor_label);
+                    let r = ui.add_enabled(!dirty, egui::Button::new(label));
+                    let r = if dirty { r.on_disabled_hover_text("Save or revert your changes first") } else { r.on_hover_text("Continue in your editor; every save goes back to the server") };
+                    if r.clicked() {
+                        open_external = Some((ed.pane, ed.path.clone()));
+                    }
+                });
             });
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+                let f = ed.find.get_or_insert_with(FindText::default);
+                f.focus = true;
+            }
+            find_bar(ui, ed);
+            text_area(ui, ed);
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
+                save = dirty;
+            }
+        });
         let locked = ed.unread;
         if as_root {
             ed.root = true;

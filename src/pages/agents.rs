@@ -1,7 +1,5 @@
 use super::*;
 
-/// Check every client (and optionally add/remove one first) off the UI thread:
-/// the Claude Code CLI can take a second or two to answer.
 pub(super) fn mcp_refresh(state: &Arc<Mutex<McpUi>>, exe: &str, ctx: &egui::Context, action: Option<(Client, bool)>) {
     state.lock().busy = true;
     let (state, exe, ctx) = (state.clone(), exe.to_string(), ctx.clone());
@@ -264,23 +262,23 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                     ui.label(RichText::new("Burrow knows risky commands from a list. It is a help, not a wall: a script or an unusual command can do harm without being on it. Pick \"any change\" to see everything.").size(12.0).color(pal::MUTED()));
                 }
                 egui::CollapsingHeader::new(RichText::new("Choose each permission").color(pal::TEXT())).id_salt("agent-permissions").show(ui, |ui| {
-                ui.label(RichText::new("Ask me first").strong().color(pal::TEXT()));
-                for level in [model::ConfirmLevel::Changes, model::ConfirmLevel::Risky, model::ConfirmLevel::Off] {
-                    if ui.radio_value(&mut a.confirm, level, level.label()).changed() {
-                        a.confirm_chosen = true;
-                        changed = true;
+                    ui.label(RichText::new("Ask me first").strong().color(pal::TEXT()));
+                    for level in [model::ConfirmLevel::Changes, model::ConfirmLevel::Risky, model::ConfirmLevel::Off] {
+                        if ui.radio_value(&mut a.confirm, level, level.label()).changed() {
+                            a.confirm_chosen = true;
+                            changed = true;
+                        }
                     }
-                }
-                ui.add_space(4.0);
-                changed |= ui.checkbox(&mut a.dry_run, "Only let them plan: changes wait on the Changes page until I run them").on_hover_text("Agents can still look around: list servers, read files and run simple commands such as ls or docker ps.").changed();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Agents may").strong().color(pal::TEXT()));
-                changed |= ui.checkbox(&mut a.allow_exec, "Run commands on servers").changed();
-                changed |= ui.checkbox(&mut a.allow_file_write, "Change files (upload, write, delete, rename, zip)").changed();
-                changed |= ui.checkbox(&mut a.allow_vault_edit, "Add or change servers, snippets, keys and tunnels").changed();
-                changed |= ui.checkbox(&mut a.allow_app_control, "Open and type into terminals in this window").changed();
-                changed |= ui.checkbox(&mut a.allow_deploy, "Deploy and manage apps on servers").changed();
-                changed |= ui.checkbox(&mut a.allow_secrets, "See and set passwords and private keys (not recommended)").changed();
+                    ui.add_space(4.0);
+                    changed |= ui.checkbox(&mut a.dry_run, "Only let them plan: changes wait on the Changes page until I run them").on_hover_text("Agents can still look around: list servers, read files and run simple commands such as ls or docker ps.").changed();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Agents may").strong().color(pal::TEXT()));
+                    changed |= ui.checkbox(&mut a.allow_exec, "Run commands on servers").changed();
+                    changed |= ui.checkbox(&mut a.allow_file_write, "Change files (upload, write, delete, rename, zip)").changed();
+                    changed |= ui.checkbox(&mut a.allow_vault_edit, "Add or change servers, snippets, keys and tunnels").changed();
+                    changed |= ui.checkbox(&mut a.allow_app_control, "Open and type into terminals in this window").changed();
+                    changed |= ui.checkbox(&mut a.allow_deploy, "Deploy and manage apps on servers").changed();
+                    changed |= ui.checkbox(&mut a.allow_secrets, "See and set passwords and private keys (not recommended)").changed();
                 });
             });
             if changed {
