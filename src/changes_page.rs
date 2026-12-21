@@ -384,41 +384,41 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
             .max_size(room)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&d.title).strong().color(pal::TEXT()));
-                ui.label(RichText::new(format!("+{}", d.added)).color(pal::OK()));
-                ui.label(RichText::new(format!("-{}", d.removed)).color(pal::DANGER()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        close = true;
-                    }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&d.title).strong().color(pal::TEXT()));
+                    ui.label(RichText::new(format!("+{}", d.added)).color(pal::OK()));
+                    ui.label(RichText::new(format!("-{}", d.removed)).color(pal::DANGER()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                    });
                 });
-            });
-            ui.add_space(6.0);
-            egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
-                let font = egui::FontId::monospace(12.0);
-                let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 4.0;
-                egui::ScrollArea::both().id_salt("diff-scroll").auto_shrink([false, false]).show_rows(ui, row_h, d.lines.len().max(1), |ui, range| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if d.lines.is_empty() {
-                        ui.label(RichText::new("The file content did not change.").color(pal::MUTED()));
-                        return;
-                    }
-                    for l in &d.lines[range] {
-                        match l {
-                            None => {
-                                ui.label(RichText::new("   ⋯").font(font.clone()).color(pal::MUTED()));
-                            }
-                            Some((k, text)) => {
-                                let (bg, fg) = match k {
-                                    '+' => (pal::OK().gamma_multiply(0.14), pal::OK()),
-                                    '-' => (pal::DANGER().gamma_multiply(0.14), pal::DANGER()),
-                                    _ => (Color32::TRANSPARENT, pal::TEXT().gamma_multiply(0.8)),
-                                };
-                                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
-                                if bg != Color32::TRANSPARENT {
-                                    ui.painter().rect_filled(rect, 0.0, bg);
+                ui.add_space(6.0);
+                egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
+                    let font = egui::FontId::monospace(12.0);
+                    let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 4.0;
+                    egui::ScrollArea::both().id_salt("diff-scroll").auto_shrink([false, false]).show_rows(ui, row_h, d.lines.len().max(1), |ui, range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if d.lines.is_empty() {
+                            ui.label(RichText::new("The file content did not change.").color(pal::MUTED()));
+                            return;
+                        }
+                        for l in &d.lines[range] {
+                            match l {
+                                None => {
+                                    ui.label(RichText::new("   ⋯").font(font.clone()).color(pal::MUTED()));
                                 }
+                                Some((k, text)) => {
+                                    let (bg, fg) = match k {
+                                        '+' => (pal::OK().gamma_multiply(0.14), pal::OK()),
+                                        '-' => (pal::DANGER().gamma_multiply(0.14), pal::DANGER()),
+                                        _ => (Color32::TRANSPARENT, pal::TEXT().gamma_multiply(0.8)),
+                                    };
+                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+                                    if bg != Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(rect, 0.0, bg);
+                                    }
                                     ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
                                         rect.left_center() + Vec2::new(6.0, 0.0),
                                         egui::Align2::LEFT_CENTER,
@@ -426,12 +426,12 @@ fn dialogs(app: &mut App, ctx: &egui::Context, conflict: Option<(String, Vec<Str
                                         font.clone(),
                                         fg,
                                     );
+                                }
                             }
                         }
-                    }
+                    });
                 });
             });
-        });
     }
     if close {
         app.pages.changes.diff = None;
@@ -470,6 +470,6 @@ pub fn modal_fixed(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut egui::Ui
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(egui::Frame::window(&ctx.global_style()).inner_margin(18.0).corner_radius(12.0))
         .show(ctx, |ui| {
-        add(ui);
-    });
+            add(ui);
+        });
 }

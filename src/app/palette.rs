@@ -140,9 +140,9 @@ impl App {
             .fixed_size([560.0_f32.min((ctx.content_rect().width() - 40.0).max(240.0)), 420.0_f32.min((ctx.content_rect().height() - 120.0).max(180.0))])
             .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0_f32.min(ctx.content_rect().height() * 0.12)])
             .show(ctx, |ui| {
-            let r = ui
-                .horizontal(|ui| {
-                    ui.label(RichText::new("\u{E30C}").size(17.0).color(pal::MUTED()));
+                let r = ui
+                    .horizontal(|ui| {
+                        ui.label(RichText::new("\u{E30C}").size(17.0).color(pal::MUTED()));
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut q)
                                 .hint_text("Search servers, snippets, pages, or type user@address to connect")
@@ -154,60 +154,60 @@ impl App {
                             .on_hover_text("Close (Esc)")
                             .clicked()
                         {
+                            close = true;
+                        }
+                        r
+                    })
+                    .inner;
+                if need_focus {
+                    r.request_focus();
+                    ctx.data_mut(|d| d.insert_temp(focus_id, true));
+                }
+                ui.input(|i| {
+                    if i.key_pressed(egui::Key::ArrowDown) {
+                        sel += 1;
+                    }
+                    if i.key_pressed(egui::Key::ArrowUp) {
+                        sel = sel.saturating_sub(1);
+                    }
+                    if i.key_pressed(egui::Key::Enter) {
+                        chosen = Some(sel);
+                    }
+                    if i.key_pressed(egui::Key::Escape) {
                         close = true;
                     }
-                    r
-                })
-                .inner;
-            if need_focus {
-                r.request_focus();
-                ctx.data_mut(|d| d.insert_temp(focus_id, true));
-            }
-            ui.input(|i| {
-                if i.key_pressed(egui::Key::ArrowDown) {
-                    sel += 1;
-                }
-                if i.key_pressed(egui::Key::ArrowUp) {
-                    sel = sel.saturating_sub(1);
-                }
-                if i.key_pressed(egui::Key::Enter) {
-                    chosen = Some(sel);
-                }
-                if i.key_pressed(egui::Key::Escape) {
-                    close = true;
-                }
+                });
+                sel = sel.min(items.len().saturating_sub(1));
+                ui.separator();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    for (k, (title, sub, _)) in items.iter().enumerate() {
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                        if k != sel && !ui.is_rect_visible(rect) {
+                            continue;
+                        }
+                        let resp = resp.choice(egui::accesskit::Role::ListBoxOption, &format!("{title}, {sub}"), k == sel);
+                        if k == sel || resp.hovered() {
+                            ui.painter().rect_filled(rect, 6.0, pal::SELECTED());
+                        }
+                        let sub_font = egui::FontId::proportional(12.0);
+                        let sub_w = ui.painter().layout_no_wrap(sub.clone(), sub_font.clone(), pal::MUTED()).size().x.min(rect.width() * 0.4);
+                        let title_max_x = (rect.right() - sub_w - 22.0).max(rect.left() + 60.0);
+                        let title_clip = Rect::from_min_max(rect.min, Pos2::new(title_max_x, rect.max.y)).intersect(ui.clip_rect());
+                        let sub_clip = Rect::from_min_max(Pos2::new(title_max_x + 4.0, rect.min.y), rect.max).intersect(ui.clip_rect());
+                        ui.painter().with_clip_rect(title_clip).text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.0), pal::TEXT());
+                        ui.painter().with_clip_rect(sub_clip).text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, sub, sub_font, pal::MUTED());
+                        if resp.clicked() {
+                            chosen = Some(k);
+                        }
+                        if k == sel && ui.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp)) {
+                            resp.scroll_to_me(None);
+                        }
+                    }
+                    if items.is_empty() {
+                        ui.label(RichText::new("Nothing found").color(pal::MUTED()));
+                    }
+                });
             });
-            sel = sel.min(items.len().saturating_sub(1));
-            ui.separator();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for (k, (title, sub, _)) in items.iter().enumerate() {
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-                    if k != sel && !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    let resp = resp.choice(egui::accesskit::Role::ListBoxOption, &format!("{title}, {sub}"), k == sel);
-                    if k == sel || resp.hovered() {
-                        ui.painter().rect_filled(rect, 6.0, pal::SELECTED());
-                    }
-                    let sub_font = egui::FontId::proportional(12.0);
-                    let sub_w = ui.painter().layout_no_wrap(sub.clone(), sub_font.clone(), pal::MUTED()).size().x.min(rect.width() * 0.4);
-                    let title_max_x = (rect.right() - sub_w - 22.0).max(rect.left() + 60.0);
-                    let title_clip = Rect::from_min_max(rect.min, Pos2::new(title_max_x, rect.max.y)).intersect(ui.clip_rect());
-                    let sub_clip = Rect::from_min_max(Pos2::new(title_max_x + 4.0, rect.min.y), rect.max).intersect(ui.clip_rect());
-                    ui.painter().with_clip_rect(title_clip).text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.0), pal::TEXT());
-                    ui.painter().with_clip_rect(sub_clip).text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, sub, sub_font, pal::MUTED());
-                    if resp.clicked() {
-                        chosen = Some(k);
-                    }
-                    if k == sel && ui.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp)) {
-                        resp.scroll_to_me(None);
-                    }
-                }
-                if items.is_empty() {
-                    ui.label(RichText::new("Nothing found").color(pal::MUTED()));
-                }
-            });
-        });
         if close || chosen.is_some() {
             ctx.data_mut(|d| d.remove::<bool>(focus_id));
         }

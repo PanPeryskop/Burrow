@@ -77,9 +77,9 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(4.0);
         ui.label(RichText::new(match s.mode {
-                SyncMode::TwoWay => "Takes newer changes from the others and gives them yours. Edits and deletions travel both ways; if both sides changed the same thing, the one saved later wins.",
-                SyncMode::Receive => "Takes newer changes from the others but never gives them anything. Good for a laptop that should follow your main computer.",
-                SyncMode::Send => "Gives your data to the others but never takes theirs. Good for the computer where you keep everything up to date.",
+            SyncMode::TwoWay => "Takes newer changes from the others and gives them yours. Edits and deletions travel both ways; if both sides changed the same thing, the one saved later wins.",
+            SyncMode::Receive => "Takes newer changes from the others but never gives them anything. Good for a laptop that should follow your main computer.",
+            SyncMode::Send => "Gives your data to the others but never takes theirs. Good for the computer where you keep everything up to date.",
         }).size(12.0).color(pal::MUTED()));
         ui.add_space(10.0);
         let hub = app.sync.clone();

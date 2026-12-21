@@ -353,9 +353,9 @@ fn search_starts_with_recent_servers_and_puts_exact_names_first() {
     v.hosts[7].last_connected = "2026-12-20 10:00:00".into();
     let mut s = at(Page::Hosts, &v, 1);
     let list = |s: &Win| -> Vec<String> { {
-            let mut all: Vec<(f64, String)> = s.nodes.iter().filter(|n| n.role() == egui::accesskit::Role::ListBoxOption).filter_map(|n| Some((n.bounds()?.y0, n.label()?.to_string()))).collect();
-            all.sort_by(|a, b| a.0.total_cmp(&b.0));
-            all.into_iter().map(|x| x.1).collect()
+        let mut all: Vec<(f64, String)> = s.nodes.iter().filter(|n| n.role() == egui::accesskit::Role::ListBoxOption).filter_map(|n| Some((n.bounds()?.y0, n.label()?.to_string()))).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all.into_iter().map(|x| x.1).collect()
     } };
     s.app.palette = Some((String::new(), 0));
     s.settle();

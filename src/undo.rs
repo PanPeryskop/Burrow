@@ -809,9 +809,9 @@ pub fn line_diff(old: &str, new: &str) -> Vec<(char, String)> {
 
 pub fn compact_diff(lines: &[(char, String)], context: usize) -> Vec<Option<(char, String)>> {
     let keep: Vec<bool> = (0..lines.len()).map(|i| {
-            let lo = i.saturating_sub(context);
-            let hi = (i + context + 1).min(lines.len());
-            lines[lo..hi].iter().any(|(k, _)| *k != ' ')
+        let lo = i.saturating_sub(context);
+        let hi = (i + context + 1).min(lines.len());
+        lines[lo..hi].iter().any(|(k, _)| *k != ' ')
     }).collect();
     let mut out = vec![];
     let mut skipped = false;

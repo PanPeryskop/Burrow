@@ -197,13 +197,13 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
                 let none = "No backup".to_string();
                 let chosen = copies.iter().find(|c| c.0 == ed.app.backup_first).map(|c| &c.1).unwrap_or(&none);
                 egui::ComboBox::from_id_salt("app-backup").width(320.0).selected_text(chosen).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut ed.app.backup_first, String::new(), &none);
-                        for (id, n) in &copies {
-                            ui.selectable_value(&mut ed.app.backup_first, id.clone(), n);
-                        }
-                    })
-                    .response
-                    .on_hover_text("Made after the build and before the new version starts. If it fails, nothing is deployed. Add backups on the Backups page.");
+                    ui.selectable_value(&mut ed.app.backup_first, String::new(), &none);
+                    for (id, n) in &copies {
+                        ui.selectable_value(&mut ed.app.backup_first, id.clone(), n);
+                    }
+                })
+                .response
+                .on_hover_text("Made after the build and before the new version starts. If it fails, nothing is deployed. Add backups on the Backups page.");
                 ui.end_row();
                 ui.label("Reachable without a domain");
                 ui.checkbox(&mut ed.app.listen_everywhere, "").on_hover_text("Python apps then answer on http://server:port for everyone the firewall lets in. Off: only through a domain or a tunnel.");

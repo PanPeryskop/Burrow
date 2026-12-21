@@ -395,130 +395,130 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         .default_size([640.0_f32.min((ctx.content_rect().width() - 40.0).max(320.0)), 460.0_f32.min(ctx.content_rect().height() * 0.75)])
         .max_height(ctx.content_rect().height() * 0.85)
         .show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            let before = v.root;
-            if v.host.username.trim() != "root" {
-                ui.add_enabled_ui(!v.changed && !v.save.running(), |ui| {
-                    ui.selectable_value(&mut v.root, false, format!("{}'s tasks", v.host.username)).on_disabled_hover_text("Save or reload first");
-                    ui.selectable_value(&mut v.root, true, "root's tasks").on_disabled_hover_text("Save or reload first");
-                });
+            ui.horizontal(|ui| {
+                let before = v.root;
+                if v.host.username.trim() != "root" {
+                    ui.add_enabled_ui(!v.changed && !v.save.running(), |ui| {
+                        ui.selectable_value(&mut v.root, false, format!("{}'s tasks", v.host.username)).on_disabled_hover_text("Save or reload first");
+                        ui.selectable_value(&mut v.root, true, "root's tasks").on_disabled_hover_text("Save or reload first");
+                    });
+                }
+                if before != v.root {
+                    load(&mut v, app);
+                }
+                if let Some((n, z)) = &now {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("Server time {} {z}", n.strftime("%H:%M"))).size(12.0).color(pal::MUTED()));
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            if v.table.running() {
+                ui.spinner();
+                return;
             }
-            if before != v.root {
-                load(&mut v, app);
+            if let Some(Err(e)) = v.table.result() {
+                ui.label(RichText::new(e).color(pal::DANGER()));
+                return;
             }
-            if let Some((n, z)) = &now {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("Server time {} {z}", n.strftime("%H:%M"))).size(12.0).color(pal::MUTED()));
-                });
+            let jobs: Vec<usize> = v.lines.iter().enumerate().filter(|(_, l)| matches!(l, Line::Job { .. })).map(|(i, _)| i).collect();
+            if jobs.is_empty() {
+                ui.label(RichText::new("Nothing is scheduled here yet.").color(pal::MUTED()));
             }
-        });
-        ui.add_space(6.0);
-        if v.table.running() {
-            ui.spinner();
-            return;
-        }
-        if let Some(Err(e)) = v.table.result() {
-            ui.label(RichText::new(e).color(pal::DANGER()));
-            return;
-        }
-        let jobs: Vec<usize> = v.lines.iter().enumerate().filter(|(_, l)| matches!(l, Line::Job { .. })).map(|(i, _)| i).collect();
-        if jobs.is_empty() {
-            ui.label(RichText::new("Nothing is scheduled here yet.").color(pal::MUTED()));
-        }
-        egui::ScrollArea::vertical().max_height(320.0_f32.min(ui.ctx().content_rect().height() * 0.45)).auto_shrink([false, true]).show(ui, |ui| {
-            for i in jobs {
-                let Line::Job { on, when, command } = v.lines[i].clone() else { continue };
-                kit::card_frame().inner_margin(8.0).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let mut o = on;
-                        if ui.checkbox(&mut o, "").on_hover_text(if on { "Pause this task" } else { "Turn this task back on" }).changed() {
-                            v.lines[i] = Line::Job { on: o, when: when.clone(), command: command.clone() };
-                            v.changed = true;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            if ui.small_button(icon::TRASH).on_hover_text("Delete").clicked() {
-                                v.delete = Some(i);
+            egui::ScrollArea::vertical().max_height(320.0_f32.min(ui.ctx().content_rect().height() * 0.45)).auto_shrink([false, true]).show(ui, |ui| {
+                for i in jobs {
+                    let Line::Job { on, when, command } = v.lines[i].clone() else { continue };
+                    kit::card_frame().inner_margin(8.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let mut o = on;
+                            if ui.checkbox(&mut o, "").on_hover_text(if on { "Pause this task" } else { "Turn this task back on" }).changed() {
+                                v.lines[i] = Line::Job { on: o, when: when.clone(), command: command.clone() };
+                                v.changed = true;
                             }
-                            if ui.small_button(icon::PENCIL_SIMPLE).on_hover_text("Edit").clicked() {
-                                v.edit = Some((Some(i), when.clone(), command.clone()));
-                            }
-                            if ui.add_enabled(!v.run.running() && !v.root, egui::Button::new(icon::PLAY).small()).on_hover_text("Run it now and show the output").clicked() {
-                                let (h, vault, cmd) = (v.host.clone(), app.vault.clone(), command.clone());
-                                v.run.start(&app.shared.rt, &app.shared.ctx, async move {
-                                    let r = job::sh(&h, &vault, &cmd, 300).await?;
-                                    let mut out = format!("{}{}", r.stdout, r.stderr);
-                                    if out.trim().is_empty() {
-                                        out = "No output.".into();
-                                    }
-                                    Ok(format!("Exit code {}\n{}", r.exit_code.map(|c| c.to_string()).unwrap_or("?".into()), out.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                if ui.small_button(icon::TRASH).on_hover_text("Delete").clicked() {
+                                    v.delete = Some(i);
+                                }
+                                if ui.small_button(icon::PENCIL_SIMPLE).on_hover_text("Edit").clicked() {
+                                    v.edit = Some((Some(i), when.clone(), command.clone()));
+                                }
+                                if ui.add_enabled(!v.run.running() && !v.root, egui::Button::new(icon::PLAY).small()).on_hover_text("Run it now and show the output").clicked() {
+                                    let (h, vault, cmd) = (v.host.clone(), app.vault.clone(), command.clone());
+                                    v.run.start(&app.shared.rt, &app.shared.ctx, async move {
+                                        let r = job::sh(&h, &vault, &cmd, 300).await?;
+                                        let mut out = format!("{}{}", r.stdout, r.stderr);
+                                        if out.trim().is_empty() {
+                                            out = "No output.".into();
+                                        }
+                                        Ok(format!("Exit code {}\n{}", r.exit_code.map(|c| c.to_string()).unwrap_or("?".into()), out.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))
+                                    });
+                                }
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    let color = if on { pal::TEXT() } else { pal::MUTED() };
+                                    ui.label(RichText::new(describe(&when)).strong().color(color));
+                                    let next = now.as_ref().and_then(|(n, _)| next_run(&when, *n).map(|t| (t, *n)));
+                                    let sub = match (on, next) {
+                                        (false, _) => "Paused".to_string(),
+                                        (true, Some((t, n))) => format!("Next run {} ({})", until(n, t), t.strftime("%a %d %b %H:%M")),
+                                        (true, None) => when.clone(),
+                                    };
+                                    ui.label(RichText::new(sub).size(11.5).color(pal::MUTED()));
+                                    ui.add(egui::Label::new(RichText::new(&command).monospace().size(12.0).color(color)).truncate());
                                 });
-                            }
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                let color = if on { pal::TEXT() } else { pal::MUTED() };
-                                ui.label(RichText::new(describe(&when)).strong().color(color));
-                                let next = now.as_ref().and_then(|(n, _)| next_run(&when, *n).map(|t| (t, *n)));
-                                let sub = match (on, next) {
-                                    (false, _) => "Paused".to_string(),
-                                    (true, Some((t, n))) => format!("Next run {} ({})", until(n, t), t.strftime("%a %d %b %H:%M")),
-                                    (true, None) => when.clone(),
-                                };
-                                ui.label(RichText::new(sub).size(11.5).color(pal::MUTED()));
-                                ui.add(egui::Label::new(RichText::new(&command).monospace().size(12.0).color(color)).truncate());
                             });
                         });
                     });
-                });
-                ui.add_space(4.0);
-            }
-        });
-        if v.run.running() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Running...");
-                if ui.small_button("Stop waiting").on_hover_text("The task may keep running on the server").clicked() {
-                    v.run.cancel();
+                    ui.add_space(4.0);
                 }
             });
-        }
-        match v.run.result() {
-            Some(Ok(o)) => {
-                egui::ScrollArea::vertical().id_salt("cron-run").max_height(120.0).show(ui, |ui| {
-                    ui.label(RichText::new(o).monospace().size(11.5).color(pal::TEXT()));
-                });
-            }
-            Some(Err(e)) => {
-                ui.label(RichText::new(e).color(pal::DANGER()));
-            }
-            None => {}
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.button(format!("{}  New task", icon::PLUS)).clicked() {
-                v.edit = Some((None, "0 3 * * *".into(), String::new()));
-            }
-            let reload = if v.changed { "Discard changes and reload" } else { "Reload" };
-            if ui.add_enabled(!v.save.running(), egui::Button::new(format!("{}  {reload}", icon::ARROW_CLOCKWISE))).clicked() {
-                load(&mut v, app);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if v.save.running() {
+            if v.run.running() {
+                ui.horizontal(|ui| {
                     ui.spinner();
+                    ui.label("Running...");
+                    if ui.small_button("Stop waiting").on_hover_text("The task may keep running on the server").clicked() {
+                        v.run.cancel();
+                    }
+                });
+            }
+            match v.run.result() {
+                Some(Ok(o)) => {
+                    egui::ScrollArea::vertical().id_salt("cron-run").max_height(120.0).show(ui, |ui| {
+                        ui.label(RichText::new(o).monospace().size(11.5).color(pal::TEXT()));
+                    });
                 }
-                if ui.add_enabled(v.changed && !v.save.running(), kit::primary_button("Save")).clicked() {
-                    let (h, vault, root, text) = (v.host.clone(), app.vault.clone(), v.root, render(&v.lines));
-                    v.saving = text.clone();
-                    v.save.start(&app.shared.rt, &app.shared.ctx, save(h, vault, root, v.raw.clone(), text));
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).color(pal::DANGER()));
                 }
-                if v.changed {
-                    ui.label(RichText::new("Not saved yet").size(12.0).color(pal::WARN()));
+                None => {}
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(format!("{}  New task", icon::PLUS)).clicked() {
+                    v.edit = Some((None, "0 3 * * *".into(), String::new()));
                 }
-                if let Some(Err(e)) = v.save.result() {
-                    ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
+                let reload = if v.changed { "Discard changes and reload" } else { "Reload" };
+                if ui.add_enabled(!v.save.running(), egui::Button::new(format!("{}  {reload}", icon::ARROW_CLOCKWISE))).clicked() {
+                    load(&mut v, app);
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if v.save.running() {
+                        ui.spinner();
+                    }
+                    if ui.add_enabled(v.changed && !v.save.running(), kit::primary_button("Save")).clicked() {
+                        let (h, vault, root, text) = (v.host.clone(), app.vault.clone(), v.root, render(&v.lines));
+                        v.saving = text.clone();
+                        v.save.start(&app.shared.rt, &app.shared.ctx, save(h, vault, root, v.raw.clone(), text));
+                    }
+                    if v.changed {
+                        ui.label(RichText::new("Not saved yet").size(12.0).color(pal::WARN()));
+                    }
+                    if let Some(Err(e)) = v.save.result() {
+                        ui.label(RichText::new(e).size(12.0).color(pal::DANGER()));
+                    }
+                });
             });
         });
-    });
     editor(app, ctx, &mut v);
     if let Some(i) = v.delete {
         let mut answer = None;

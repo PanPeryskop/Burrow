@@ -214,26 +214,26 @@ impl FilesTab {
         }
         let list_resp = area
             .show_rows(&mut list_ui, row_h, total_rows, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for idx in range {
-                let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
-                if parent.is_some() && idx == 0 {
-                    let resp = ui.interact(row_rect, ui.scope_id().with(("up", i)), Sense::CLICK).choice(egui::accesskit::Role::ListBoxOption, "Parent folder", false);
-                    if resp.hovered() {
-                        ui.painter().rect_filled(row_rect, 0.0, pal::HOVER());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for idx in range {
+                    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+                    if parent.is_some() && idx == 0 {
+                        let resp = ui.interact(row_rect, ui.scope_id().with(("up", i)), Sense::CLICK).choice(egui::accesskit::Role::ListBoxOption, "Parent folder", false);
+                        if resp.hovered() {
+                            ui.painter().rect_filled(row_rect, 0.0, pal::HOVER());
+                        }
+                        kit::folder_icon(ui.painter(), Pos2::new(col_x[0] + 28.0, row_rect.center().y), pal::FOLDER());
+                        ui.painter().text(Pos2::new(col_x[0] + 46.0, row_rect.center().y), egui::Align2::LEFT_CENTER, "..", egui::FontId::proportional(13.5), pal::TEXT());
+                        if resp.double_clicked() {
+                            self.acts.push(Act::Navigate(i, parent.clone().unwrap()));
+                        }
+                        self.panes[i].row_rects.push(("..".into(), true, row_rect));
+                        continue;
                     }
-                    kit::folder_icon(ui.painter(), Pos2::new(col_x[0] + 28.0, row_rect.center().y), pal::FOLDER());
-                    ui.painter().text(Pos2::new(col_x[0] + 46.0, row_rect.center().y), egui::Align2::LEFT_CENTER, "..", egui::FontId::proportional(13.5), pal::TEXT());
-                    if resp.double_clicked() {
-                        self.acts.push(Act::Navigate(i, parent.clone().unwrap()));
-                    }
-                    self.panes[i].row_rects.push(("..".into(), true, row_rect));
-                    continue;
+                    let at = idx - parent.is_some() as usize;
+                    self.row_ui(ui, i, at, row_rect, &col_x, &visible);
                 }
-                let at = idx - parent.is_some() as usize;
-                self.row_ui(ui, i, at, row_rect, &col_x, &visible);
-            }
-        });
+            });
         self.panes[i].scroll = list_resp.state.clamped_offset().y;
         let used = total_rows as f32 * row_h - list_resp.state.clamped_offset().y;
         let empty_area = Rect::from_min_max(Pos2::new(list_rect.left(), (list_rect.top() + used).max(list_rect.top())), list_rect.max);

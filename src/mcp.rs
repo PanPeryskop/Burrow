@@ -1172,10 +1172,10 @@ impl Mcp {
                 Ok(json!({"deleted": s.name}))
             }
             "list_keys" => Ok(json!(v.keys.iter().map(|k| {
-                    let mut j = json!({"id": k.id, "name": k.name, "public_key": k.public_key, "fingerprint": k.fingerprint, "created": k.created,
+                let mut j = json!({"id": k.id, "name": k.name, "public_key": k.public_key, "fingerprint": k.fingerprint, "created": k.created,
                     "used_by": v.hosts.iter().filter(|h| h.key_id == k.id).map(|h| h.display_name()).collect::<Vec<_>>()});
                 if secrets { j["private_key"] = json!(k.private_key); }
-                    j
+                j
             }).collect::<Vec<_>>())),
             "generate_key" => {
                 let k = ssh::generate_key(arg(a, "name")?, &opt(a, "type").unwrap_or_else(|| "ed25519".into()))?;

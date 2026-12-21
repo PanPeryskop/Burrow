@@ -182,37 +182,37 @@ fn results_ui(app: &mut App, ui: &mut egui::Ui) {
                 .id_salt(("run-group", gi))
                 .default_open(true)
                 .show(ui, |ui| {
-                if g.hosts.len() > 3 {
-                    ui.label(RichText::new(g.hosts.join(", ")).size(11.5).color(pal::MUTED()));
-                }
-                egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(&g.output).monospace().size(12.0).color(pal::TEXT()));
-                });
-                if gi > 0 {
-                    egui::CollapsingHeader::new(RichText::new("Difference from the most common output").size(12.0).color(pal::MUTED())).id_salt(("run-diff", gi)).show(ui, |ui| {
-                        let lines = crate::undo::compact_diff(&crate::undo::line_diff(&common, &g.output), 2);
-                        egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            for l in lines {
-                                match l {
-                                    None => {
-                                        ui.label(RichText::new("   ⋯").monospace().size(12.0).color(pal::MUTED()));
-                                    }
-                                    Some((k, t)) => {
-                                        let c = match k {
-                                            '+' => pal::OK(),
-                                            '-' => pal::DANGER(),
-                                            _ => pal::MUTED(),
-                                        };
-                                        ui.label(RichText::new(format!("{k} {t}")).monospace().size(12.0).color(c));
+                    if g.hosts.len() > 3 {
+                        ui.label(RichText::new(g.hosts.join(", ")).size(11.5).color(pal::MUTED()));
+                    }
+                    egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(&g.output).monospace().size(12.0).color(pal::TEXT()));
+                    });
+                    if gi > 0 {
+                        egui::CollapsingHeader::new(RichText::new("Difference from the most common output").size(12.0).color(pal::MUTED())).id_salt(("run-diff", gi)).show(ui, |ui| {
+                            let lines = crate::undo::compact_diff(&crate::undo::line_diff(&common, &g.output), 2);
+                            egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for l in lines {
+                                    match l {
+                                        None => {
+                                            ui.label(RichText::new("   ⋯").monospace().size(12.0).color(pal::MUTED()));
+                                        }
+                                        Some((k, t)) => {
+                                            let c = match k {
+                                                '+' => pal::OK(),
+                                                '-' => pal::DANGER(),
+                                                _ => pal::MUTED(),
+                                            };
+                                            ui.label(RichText::new(format!("{k} {t}")).monospace().size(12.0).color(c));
+                                        }
                                     }
                                 }
-                            }
+                            });
                         });
-                    });
-                }
-            });
+                    }
+                });
         }
     }
 }

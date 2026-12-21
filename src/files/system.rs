@@ -226,8 +226,8 @@ pub(super) fn runs_code(name: &str) -> bool {
         ".exe", ".com", ".scr", ".msi", ".msix", ".appx", ".jar", ".lnk", ".pif", ".cpl", ".dll", ".app", ".pkg", ".dmg", ".appimage", ".deb", ".rpm", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf",
         ".wsh", ".hta", ".msc", ".reg", ".scf", ".url", ".chm", ".application", ".appref-ms", ".settingcontent-ms", ".command", ".sh", ".desktop",
     ]
-        .iter()
-        .any(|e| n.ends_with(e))
+    .iter()
+    .any(|e| n.ends_with(e))
 }
 
 pub fn open_with_system(path: &str) {

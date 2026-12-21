@@ -497,15 +497,15 @@ impl App {
             .pivot(egui::Align2::RIGHT_TOP)
             .fixed_pos(rect.right_top() + Vec2::new(-14.0, 10.0))
             .show(ui.ctx(), |ui| {
-            egui::Frame::new().fill(pal::CARD()).stroke((1.0, pal::ACCENT())).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
-                ui.set_max_width((rect.width() - 36.0).max(200.0));
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("{}  Something on this server listens on port {port}.", egui_phosphor::regular::PLUGS)).color(pal::TEXT()));
-                    open = ui.add(kit::primary_button("Open on this computer")).on_hover_text("Forward it through SSH and open it in your browser").clicked();
-                    dismiss = ui.button(egui_phosphor::regular::X).on_hover_text("Dismiss").clicked();
+                egui::Frame::new().fill(pal::CARD()).stroke((1.0, pal::ACCENT())).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+                    ui.set_max_width((rect.width() - 36.0).max(200.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{}  Something on this server listens on port {port}.", egui_phosphor::regular::PLUGS)).color(pal::TEXT()));
+                        open = ui.add(kit::primary_button("Open on this computer")).on_hover_text("Forward it through SSH and open it in your browser").clicked();
+                        dismiss = ui.button(egui_phosphor::regular::X).on_hover_text("Dismiss").clicked();
+                    });
                 });
             });
-        });
         if open || dismiss {
             self.port_offers.retain(|o| !(o.0 == s.id && o.1 == port));
         }

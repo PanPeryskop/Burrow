@@ -654,7 +654,7 @@ impl FilesTab {
     fn spawn_op<F, Fut>(&mut self, label: impl Into<String>, refresh: [bool; 2], f: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<String>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<String>> + Send + 'static,
     {
         let id = self.begin_op(label.into());
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
