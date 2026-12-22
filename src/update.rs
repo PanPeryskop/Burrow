@@ -147,6 +147,40 @@ fn file_sha256(path: &std::path::Path) -> anyhow::Result<String> {
 
 const MAX_INSTALLER: u64 = 300 * 1024 * 1024;
 
+fn save_installer(from: impl std::io::Read, to: &std::path::Path, expected: &str, limit: u64, progress: impl Fn(u64)) -> anyhow::Result<()> {
+    let saved = copy_checked(from, std::fs::File::create_new(to)?, expected, limit, progress);
+    if saved.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    saved
+}
+
+fn copy_checked(mut from: impl std::io::Read, mut file: std::fs::File, expected: &str, limit: u64, progress: impl Fn(u64)) -> anyhow::Result<()> {
+    use sha2::Digest;
+    use std::io::Write;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut done = 0u64;
+    let mut hasher = sha2::Sha256::new();
+    loop {
+        let n = from.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n])?;
+        done += n as u64;
+        if done > limit {
+            anyhow::bail!("the download is larger than expected");
+        }
+        progress(done);
+    }
+    let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if actual != expected {
+        anyhow::bail!("the download does not match the published checksum");
+    }
+    Ok(())
+}
+
 impl Updater {
     pub fn get(&self) -> State {
         self.state.lock().clone()
@@ -194,8 +228,6 @@ impl Updater {
         let (me, ctx) = (self.clone(), ctx.clone());
         std::thread::spawn(move || {
             let res = (|| -> anyhow::Result<State> {
-                use sha2::Digest;
-                use std::io::{Read, Write};
                 let sums = agent().get(&sum_url).call()?.into_string()?;
                 verify_signature(sums.as_bytes(), &agent().get(&sig_url).call()?.into_string()?)?;
                 if !names_asset(&sums, &url, &version) {
@@ -205,32 +237,11 @@ impl Updater {
                 let resp = download_agent().get(&url).call()?;
                 let total: u64 = resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0);
                 let setup = std::env::temp_dir().join(format!("burrow-{version}-{}-setup.exe", uuid::Uuid::new_v4().simple()));
-                let mut file = std::fs::File::create_new(&setup)?;
-                let mut reader = resp.into_reader();
-                let mut buf = vec![0u8; 64 * 1024];
-                let mut done = 0u64;
-                let mut hasher = sha2::Sha256::new();
-                loop {
-                    let n = reader.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buf[..n]);
-                    file.write_all(&buf[..n])?;
-                    done += n as u64;
-                    if done > MAX_INSTALLER {
-                        anyhow::bail!("the download is larger than expected");
-                    }
+                save_installer(resp.into_reader(), &setup, &expected, MAX_INSTALLER, |done| {
                     if let Some(percent) = (done * 100).checked_div(total) {
                         me.set(State::Downloading { version: version.clone(), percent: percent as u8 }, &ctx);
                     }
-                }
-                drop(file);
-                let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-                if actual != expected {
-                    let _ = std::fs::remove_file(&setup);
-                    anyhow::bail!("the download does not match the published checksum");
-                }
+                })?;
                 Ok(State::Ready { version, setup, sha256: expected })
             })();
             me.set(res.unwrap_or_else(|e| State::Error(format!("Update failed: {e}"))), &ctx);
@@ -363,6 +374,34 @@ mod tests {
         let from = |p: &str| super::from_scoop(std::path::Path::new(p));
         assert!(from(r"C:\Users\a\scoop\apps\burrow\current\burrow.exe"));
         assert!(!from(r"C:\Users\a\AppData\Local\Burrow\burrow.exe"));
+    }
+
+    struct Broken;
+
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    #[test]
+    fn a_failed_download_leaves_no_file() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("burrow-update-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = dir.join("setup.exe");
+        let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(super::save_installer(b"abc".chain(Broken), &setup, sum, 10, |_| ()).is_err());
+        assert!(!setup.exists(), "a broken download stayed on the disk");
+        assert!(super::save_installer(&b"abc"[..], &setup, sum, 2, |_| ()).is_err());
+        assert!(!setup.exists(), "a too large download stayed on the disk");
+        assert!(super::save_installer(&b"abd"[..], &setup, sum, 10, |_| ()).is_err());
+        assert!(!setup.exists(), "a changed download stayed on the disk");
+        super::save_installer(&b"abc"[..], &setup, sum, 10, |_| ()).unwrap();
+        assert_eq!(std::fs::read(&setup).unwrap(), b"abc");
+        assert!(super::save_installer(&b"abd"[..], &setup, sum, 10, |_| ()).is_err());
+        assert!(setup.exists(), "a file that was there before was removed");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
