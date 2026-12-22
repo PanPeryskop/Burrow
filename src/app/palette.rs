@@ -247,7 +247,7 @@ impl App {
                         self.active = 0;
                         self.page = page;
                         if name.starts_with("Move to") {
-                            self.pages.settings_tab = 4;
+                            self.pages.settings_tab = crate::pages::SettingsTab::Sharing;
                             self.pages.share_by = Some(3);
                         }
                         if name == "New server" {

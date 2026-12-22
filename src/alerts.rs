@@ -410,7 +410,9 @@ pub fn card(app: &mut crate::app::App, ui: &mut egui::Ui) {
                 changed |= ui.checkbox(&mut a.apps, "Sites of your apps").changed();
                 changed |= ui.checkbox(&mut a.certs, "Certificates").changed();
             });
-            changed |= ui.checkbox(&mut a.keep_running, if cfg!(windows) { "Closing the window keeps Burrow running beside the clock" } else { "Closing the window keeps Burrow running in the taskbar" }).changed();
+            if !a.keep_running {
+                ui.label(RichText::new("Closing the window stops the alerts. You can change this in Settings > General.").size(12.0).color(pal::WARN()));
+            }
             if !a.ignore.is_empty() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{} ignored", a.ignore.len())).size(12.5).color(pal::MUTED()));

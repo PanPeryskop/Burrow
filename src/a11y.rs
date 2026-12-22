@@ -243,7 +243,7 @@ mod tests {
             }
         }
         s.app.page = Page::Settings;
-        for name in ["Appearance", "Terminal", "Files and safety", "AI helper", "Sync and export", "Updates and data"] {
+        for name in ["General", "Appearance", "Terminal", "Files and safety", "AI helper", "Sync and export"] {
             let at = s.need(name);
             s.click(at);
             bad.extend(nameless(&s).into_iter().map(|b| format!("Settings, {name}: {b}")));

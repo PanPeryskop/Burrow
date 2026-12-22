@@ -342,7 +342,7 @@ pub fn panel(app: &mut crate::app::App, ui: &mut egui::Ui, s: &Arc<crate::ssh::T
         if ui.button("Open settings").clicked() {
             app.active = 0;
             app.page = crate::app::Page::Settings;
-            app.pages.settings_tab = 3;
+            app.pages.settings_tab = crate::pages::SettingsTab::Ai;
         }
         return;
     }

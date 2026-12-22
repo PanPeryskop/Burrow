@@ -682,7 +682,6 @@ pub fn has_running(app: &App, host_id: &str) -> bool {
 pub fn dialogs(app: &mut App, ctx: &egui::Context) {
     confirm_dialog(app, ctx);
     forward_dialog(app, ctx);
-    poll_pending(app, ctx);
 }
 
 fn forward_dialog(app: &mut App, ctx: &egui::Context) {
@@ -785,7 +784,7 @@ fn start_rule(app: &mut App, d: ForwardDraft) {
     app.pages.services.pending = Some(Pending { fwd, open: d.open, path: String::new(), since: Instant::now(), started: false });
 }
 
-fn poll_pending(app: &mut App, ctx: &egui::Context) {
+pub fn poll_pending(app: &mut App, ctx: &egui::Context) {
     let Some((fwd, open, since, started, path)) = app.pages.services.pending.as_ref().map(|p| (p.fwd.clone(), p.open, p.since, p.started, p.path.clone())) else { return };
     ctx.request_repaint_after(Duration::from_millis(200));
     if since.elapsed() > Duration::from_secs(45) {

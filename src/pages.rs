@@ -26,6 +26,7 @@ use host_editor::*;
 use hosts::*;
 use keychain::*;
 use settings::*;
+pub use settings::SettingsTab;
 pub use side::*;
 pub use snippets::*;
 use tunnels::*;
@@ -58,7 +59,7 @@ pub struct PageState {
     pub agent_log_at: Option<Instant>,
     pub agent_log_job: crate::job::Job<Vec<model::AgentLogEntry>>,
     pub pick_agent_folder: crate::job::Job<Option<std::path::PathBuf>>,
-    pub settings_tab: u8,
+    pub settings_tab: SettingsTab,
     pub share_by: Option<u8>,
     pub fwd_restart: Option<PortForward>,
     pub fwd_typed: String,

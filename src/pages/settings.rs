@@ -1,12 +1,23 @@
 use super::*;
 
-pub(super) const SETTINGS: [(&str, &str); 6] = [
-    (egui_phosphor::regular::PALETTE, "Appearance"),
-    (egui_phosphor::regular::TERMINAL_WINDOW, "Terminal"),
-    (egui_phosphor::regular::SHIELD, "Files and safety"),
-    (egui_phosphor::regular::SPARKLE, "AI helper"),
-    (egui_phosphor::regular::ARROWS_CLOCKWISE, "Sync and export"),
-    (egui_phosphor::regular::DATABASE, "Updates and data"),
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Appearance,
+    Terminal,
+    Safety,
+    Ai,
+    Sharing,
+}
+
+const SETTINGS: [(SettingsTab, &str, &str); 6] = [
+    (SettingsTab::General, egui_phosphor::regular::GEAR, "General"),
+    (SettingsTab::Appearance, egui_phosphor::regular::PALETTE, "Appearance"),
+    (SettingsTab::Terminal, egui_phosphor::regular::TERMINAL_WINDOW, "Terminal"),
+    (SettingsTab::Safety, egui_phosphor::regular::SHIELD, "Files and safety"),
+    (SettingsTab::Ai, egui_phosphor::regular::SPARKLE, "AI helper"),
+    (SettingsTab::Sharing, egui_phosphor::regular::ARROWS_CLOCKWISE, "Sync and export"),
 ];
 
 pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
@@ -20,15 +31,15 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for (i, (icon, name)) in SETTINGS.iter().enumerate() {
-            ui.selectable_value(&mut app.pages.settings_tab, i as u8, format!("{icon}  {name}"));
+        for (tab, icon, name) in SETTINGS {
+            ui.selectable_value(&mut app.pages.settings_tab, tab, format!("{icon}  {name}"));
         }
     });
     ui.add_space(8.0);
     let mut changed = false;
     egui::ScrollArea::vertical().id_salt(("settings", app.pages.settings_tab)).auto_shrink([false, false]).show(ui, |ui| {
         match app.pages.settings_tab {
-            0 => {
+            SettingsTab::Appearance => {
                 kit::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     kit::heading(ui, "Appearance");
@@ -110,7 +121,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.add_space(10.0);
                 changed |= menu_card(app, ui);
             }
-            1 => {
+            SettingsTab::Terminal => {
                 kit::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     kit::heading(ui, "Terminal");
@@ -201,13 +212,6 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                                 ui.label(RichText::new("Adds a round button above terminals. Recordings are plain .cast files on this computer; passwords and tokens Burrow recognises are hidden, anything else you see on the screen is in them.").size(11.5).color(pal::MUTED()));
                             });
                             ui.end_row();
-                            ui.label("At start");
-                            egui::ComboBox::from_id_salt("start-tabs").width(230.0).selected_text(s.start_tabs.label()).show_ui(ui, |ui| {
-                                for t in [model::StartTabs::Offer, model::StartTabs::Reopen, model::StartTabs::Nothing] {
-                                    changed |= ui.selectable_value(&mut s.start_tabs, t, t.label()).changed();
-                                }
-                            });
-                            ui.end_row();
                             ui.label("Long commands");
                             ui.horizontal(|ui| {
                                 changed |= ui.checkbox(&mut s.tell_when_done, "Tell me when a command in another tab ends, if it ran over").changed();
@@ -243,7 +247,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     crate::keys::card(app, ui);
                 });
             }
-            2 => {
+            SettingsTab::Safety => {
                 changed |= crate::lock::card(app, ui);
                 ui.add_space(10.0);
                 kit::card_frame().show(ui, |ui| {
@@ -323,7 +327,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             }
-            3 => {
+            SettingsTab::Ai => {
                 kit::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     kit::heading(ui, "AI helper in the terminal");
@@ -366,10 +370,12 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             }
-            4 => {
+            SettingsTab::Sharing => {
                 share_page(app, ui);
             }
-            _ => {
+            SettingsTab::General => {
+                changed |= running_card(app, ui);
+                ui.add_space(10.0);
                 kit::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     kit::heading(ui, "Updates");
@@ -439,6 +445,32 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
         app.dirty = true;
         app.pages.settings_saved_at = Some(Instant::now());
     }
+}
+
+fn running_card(app: &mut App, ui: &mut egui::Ui) -> bool {
+    let mut changed = false;
+    kit::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        kit::heading(ui, "Starting and closing");
+        ui.add_space(4.0);
+        let s = &mut app.vault.settings;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("When Burrow starts");
+            egui::ComboBox::from_id_salt("start-tabs").width(230.0).selected_text(s.start_tabs.label()).show_ui(ui, |ui| {
+                for t in [model::StartTabs::Offer, model::StartTabs::Reopen, model::StartTabs::Nothing] {
+                    changed |= ui.selectable_value(&mut s.start_tabs, t, t.label()).changed();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        changed |= ui.checkbox(&mut s.alerts.keep_running, "Keep running in the background when I close the window").changed();
+        ui.label(RichText::new(if cfg!(windows) {
+            "Burrow stays beside the clock instead of closing, so tunnels, terminals, sync, scheduled backups and alerts keep working. Click its icon to open it, right-click it to quit."
+        } else {
+            "Burrow stays in the taskbar while a tunnel, scheduled backups or alerts are on. Close it from the taskbar to quit."
+        }).size(12.0).color(pal::MUTED()));
+    });
+    changed
 }
 
 fn menu_card(app: &mut App, ui: &mut egui::Ui) -> bool {

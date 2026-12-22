@@ -1,6 +1,7 @@
 use crate::a11y::Named;
 use crate::files::{FilesCx, FilesTab};
 use crate::model::{self, Host, Vault};
+use crate::pages::SettingsTab;
 use crate::panes::Panes;
 use crate::shared::{Shared, UiRequest};
 use crate::ssh::{AppEvent, SessState};
@@ -607,6 +608,7 @@ impl App {
         self.commands.tick();
         crate::backup::tick(self);
         crate::timed::tick(self);
+        crate::services_page::poll_pending(self, ctx);
         crate::scenarios::tick(self, ctx);
         crate::links::tick(self);
         crate::branches::tick(self);
@@ -772,7 +774,7 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use crate::keys::{self, Action};
-        if self.active != 0 || self.page != Page::Settings || self.pages.settings_tab != 1 {
+        if self.active != 0 || self.page != Page::Settings || self.pages.settings_tab != SettingsTab::Terminal {
             self.pages.keys.waiting = None;
         }
         if self.pages.keys.waiting.is_some() {
@@ -824,7 +826,7 @@ impl App {
         } else {
             self.active = 0;
             self.page = Page::Settings;
-            self.pages.settings_tab = 2;
+            self.pages.settings_tab = SettingsTab::Safety;
             self.toast("Set a master password first. It is what unlocks Burrow.", false);
         }
     }
@@ -853,15 +855,16 @@ fn make_drag_icon() -> Vec<u8> {
 impl App {
     fn beside_the_clock(&mut self, ctx: &egui::Context) {
         use crate::tray::{self, Act};
-        if !tray::shown() {
+        if self.quitting {
             return;
         }
+        tray::place(ctx);
         let act = tray::pressed();
-        let wanted = !self.shared.approvals.lock().is_empty() || crate::ask::open();
+        let wanted = tray::hidden() && (!self.shared.approvals.lock().is_empty() || crate::ask::open());
         if act == Some(Act::Quit) {
             let left = self.unfinished();
             if left.is_empty() {
-                tray::leave();
+                tray::remove();
                 return self.quit(ctx);
             }
             self.confirm = Some(crate::confirm::Ask::new("Close Burrow?", "These are still open or running:", "Close Burrow", crate::confirm::Act::Quit).items(left));
@@ -871,18 +874,25 @@ impl App {
         }
     }
 
+    pub fn works_in_background(&self) -> bool {
+        self.vault.settings.alerts.enabled || self.vault.backups.iter().any(|j| j.every_hours > 0) || self.running_tunnels() > 0
+    }
+
+    fn running_tunnels(&self) -> usize {
+        self.shared.forwards.lock().iter().filter(|f| f.running.load(std::sync::atomic::Ordering::Relaxed)).count()
+    }
+
     fn closing(&mut self, ctx: &egui::Context, locked: bool) {
         self.beside_the_clock(ctx);
-        let a = &self.vault.settings.alerts;
+        let keep = self.vault.settings.alerts.keep_running;
         let minimized = ctx.input(|i| i.viewport().minimized);
         let hold = match minimized {
             Some(m) => !m,
             None => !self.close_held,
         };
         let closing = !self.quitting && ctx.input(|i| i.viewport().close_requested());
-        let watching = a.enabled && a.keep_running;
-        let tray = closing && watching && crate::tray::show(ctx);
-        let stays = watching && (tray || hold);
+        let tray = closing && keep && crate::tray::hide();
+        let stays = tray || (closing && keep && hold && self.works_in_background());
         if closing && !stays {
             let left = self.unfinished();
             if !left.is_empty() && !(locked && self.close_warned) {
@@ -901,13 +911,14 @@ impl App {
             if tray {
                 self.close_held = false;
             }
-            if tray && !self.hidden_note {
-                self.hidden_note = true;
-                crate::alerts::notify("Burrow keeps watching your servers", "It is beside the clock now. Click its icon to open it, right-click to quit.");
-            }
-            if !self.hidden_note {
-                self.hidden_note = true;
-                crate::alerts::notify("Burrow keeps watching your servers", "It stays in the taskbar and tells you when something needs attention. Close it from the taskbar to quit.");
+            if !std::mem::replace(&mut self.hidden_note, true) {
+                let tunnels = match self.running_tunnels() {
+                    0 => String::new(),
+                    1 => "1 tunnel stays on. ".into(),
+                    n => format!("{n} tunnels stay on. "),
+                };
+                let place = if tray { "It is beside the clock now. Click its icon to open it, right-click to quit." } else { "It stays in the taskbar. Close it from the taskbar to quit." };
+                crate::alerts::notify("Burrow is still running", &format!("{tunnels}{place}"));
             }
         }
     }

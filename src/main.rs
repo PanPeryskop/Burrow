@@ -134,6 +134,8 @@ fn main() {
 
     if let Some(f) = args.iter().skip(1).find(|a| a.to_lowercase().ends_with(".burrow")) {
         let _ = bundle::OPEN_FILE.set(f.clone());
+    } else if shared::show_hidden_window() {
+        return;
     }
 
     crash::install();
@@ -160,6 +162,7 @@ fn start() -> Result<(), String> {
     }
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
     let r = eframe::run_native("Burrow", options, Box::new(move |cc| Ok(Box::new(lock::Gate::new(&cc.egui_ctx, handle)))));
+    tray::remove();
     drop(rt);
     r.map_err(|e| e.to_string())
 }

@@ -324,7 +324,7 @@ impl App {
         if settings {
             self.active = 0;
             self.page = Page::Settings;
-            self.pages.settings_tab = 2;
+            self.pages.settings_tab = crate::pages::SettingsTab::Safety;
         }
         match answer {
             None => self.held = Some(h),

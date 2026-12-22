@@ -107,7 +107,7 @@ pub(super) fn hosts_page(app: &mut App, ui: &mut egui::Ui) {
             ui.separator();
             if ui.button("Encrypted Burrow backup…").clicked() {
                 app.page = Page::Settings;
-                app.pages.settings_tab = 4;
+                app.pages.settings_tab = SettingsTab::Sharing;
                 app.pages.share_by = Some(3);
                 ui.close();
             }

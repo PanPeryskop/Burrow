@@ -1,6 +1,8 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
@@ -9,7 +11,9 @@ pub enum Act {
 }
 
 static PRESSED: Mutex<Option<Act>> = Mutex::new(None);
-static SHOWN: Mutex<bool> = Mutex::new(false);
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+static PLACED: AtomicBool = AtomicBool::new(false);
+static TRIED: Mutex<Option<Instant>> = Mutex::new(None);
 static CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 
 pub fn press(act: Act) {
@@ -23,26 +27,39 @@ pub fn pressed() -> Option<Act> {
     PRESSED.lock().take()
 }
 
-pub fn shown() -> bool {
-    *SHOWN.lock()
+pub fn hidden() -> bool {
+    HIDDEN.load(Ordering::Relaxed)
 }
 
-pub fn show(ctx: &egui::Context) -> bool {
+pub fn placed() -> bool {
+    PLACED.load(Ordering::Relaxed)
+}
+
+pub fn place(ctx: &egui::Context) {
+    let mut tried = TRIED.lock();
+    if placed() || tried.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+        return;
+    }
+    *tried = Some(Instant::now());
     *CTX.lock() = Some(ctx.clone());
-    *PRESSED.lock() = None;
-    let placed = cfg!(test) || native::place();
-    *SHOWN.lock() = placed;
-    placed
+    PLACED.store(cfg!(test) || native::place(), Ordering::Relaxed);
 }
 
-pub fn leave() {
-    if std::mem::take(&mut *SHOWN.lock()) && !cfg!(test) {
+pub fn hide() -> bool {
+    HIDDEN.store(placed(), Ordering::Relaxed);
+    placed()
+}
+
+pub fn remove() {
+    *TRIED.lock() = None;
+    HIDDEN.store(false, Ordering::Relaxed);
+    if PLACED.swap(false, Ordering::Relaxed) && !cfg!(test) {
         native::remove();
     }
 }
 
 pub fn open_window(ctx: &egui::Context) {
-    leave();
+    HIDDEN.store(false, Ordering::Relaxed);
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -93,7 +110,7 @@ mod native {
                 d.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
             }
         }
-        for (to, c) in d.szTip.iter_mut().zip(wide("Burrow watches your servers")) {
+        for (to, c) in d.szTip.iter_mut().zip(wide("Burrow")) {
             *to = c;
         }
         unsafe { Shell_NotifyIconW(NIM_ADD, &d) != 0 }
@@ -171,7 +188,10 @@ mod native {
     pub fn remove() {
         let window = WINDOW.swap(0, Ordering::AcqRel);
         if window != 0 {
-            unsafe { PostMessageW(window as HWND, WM_CLOSE, 0, 0) };
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &icon_data(window as HWND));
+                PostMessageW(window as HWND, WM_CLOSE, 0, 0);
+            }
         }
     }
 

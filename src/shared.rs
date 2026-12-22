@@ -319,6 +319,14 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
             shared.ctx.request_repaint();
             Ok(json!({}))
         }
+        "show_hidden" => {
+            let shown = crate::tray::hidden();
+            if shown {
+                crate::tray::open_window(&shared.ctx);
+                shared.ctx.request_repaint();
+            }
+            Ok(json!({"shown": shown}))
+        }
         _ if closed => Err(anyhow!(LOCKED_TEXT)),
         "agent_call" => Ok(shared.rt.block_on(crate::mcp::call_in_window(p))),
         "agent_left" => {
@@ -513,6 +521,10 @@ pub fn refuse_when_locked() -> Result<()> {
     Ok(())
 }
 
+pub fn show_hidden_window() -> bool {
+    bridge_call_for("show_hidden", json!({}), Duration::from_secs(3)).is_ok_and(|v| v["shown"].as_bool() == Some(true))
+}
+
 pub fn bridge_call(method: &str, params: Value) -> Result<Value> {
     bridge_call_for(method, params, Duration::from_secs(600))
 }
@@ -521,7 +533,7 @@ pub fn bridge_open(method: &str, params: Value, wait: Option<Duration>) -> Resul
     let s = std::fs::read_to_string(model::bridge_path())
         .map_err(|_| anyhow!("The Burrow window is not open. Start the app to use app_* tools (the other tools work without it)."))?;
     let info: BridgeInfo = serde_json::from_str(&s)?;
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", info.port))
+    let mut stream = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], info.port).into(), Duration::from_millis(700))
         .map_err(|_| anyhow!("The Burrow window is not open (or was closed). Start the app to use app_* tools."))?;
     stream.set_read_timeout(wait)?;
     let req = json!({"token": info.token, "method": method, "params": params});

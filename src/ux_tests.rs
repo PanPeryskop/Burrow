@@ -1,5 +1,6 @@
 use crate::app::{App, Page, SnipThen, SnippetAsk};
 use crate::model::{self, Host, PortForward, Snippet, Vault};
+use crate::pages::SettingsTab;
 use crate::shared::{Answer, Approval};
 use crate::ui_tests::{vault, Screen, SIZES};
 use egui::accesskit::Toggled;
@@ -312,6 +313,7 @@ fn unused_pages_can_be_hidden() {
         drop(s);
         at(Page::Settings, &v, 3)
     };
+    press(&mut s, "Appearance");
     s.need("Pages in the menu");
     press(&mut s, "Tunnels");
     assert_eq!(s.app.vault.settings.hidden_pages, ["Apps"]);
@@ -320,7 +322,7 @@ fn unused_pages_can_be_hidden() {
 #[test]
 fn rare_terminal_settings_wait_under_more() {
     let mut s = at(Page::Settings, &vault(), 3);
-    s.app.pages.settings_tab = 1;
+    s.app.pages.settings_tab = SettingsTab::Terminal;
     s.settle();
     s.need("Font size");
     assert!(!seen(&s, "Persistence") && !seen(&s, "Long commands"));
@@ -331,7 +333,7 @@ fn rare_terminal_settings_wait_under_more() {
 #[test]
 fn sharing_starts_with_a_question() {
     let mut s = at(Page::Settings, &vault(), 3);
-    s.app.pages.settings_tab = 4;
+    s.app.pages.settings_tab = SettingsTab::Sharing;
     s.settle();
     s.need("What do you want to do?");
     assert!(!seen(&s, "through a git repository"));
@@ -555,31 +557,97 @@ fn a_download_from_a_terminal_shows_its_progress() {
 }
 
 #[test]
-fn a_watching_window_goes_beside_the_clock() {
+fn a_closed_window_goes_beside_the_clock() {
     use crate::tray::{self, Act};
     use egui::ViewportCommand as Cmd;
-    let mut v = vault();
-    v.settings.alerts.enabled = true;
-    v.settings.alerts.keep_running = true;
-    let mut s = at(Page::Hosts, &v, 1);
+    let mut s = at(Page::Hosts, &vault(), 1);
+    assert!(!s.app.vault.settings.alerts.enabled);
     for _ in 0..2 {
         s.close_window();
         assert!(s.commands.contains(&Cmd::CancelClose) && s.commands.contains(&Cmd::Visible(false)), "{:?}", s.commands);
-        assert!(tray::shown());
+        assert!(tray::hidden());
         tray::press(Act::Open);
         s.pass(vec![]);
-        assert!(s.commands.contains(&Cmd::Visible(true)) && !tray::shown(), "{:?}", s.commands);
+        assert!(s.commands.contains(&Cmd::Visible(true)) && !tray::hidden(), "{:?}", s.commands);
     }
     s.close_window();
     let (reply, _answer) = std::sync::mpsc::channel();
     s.app.shared.approvals.lock().push(Approval { call: String::new(), id: 9, tool: "run_command".into(), summary: "x".into(), details: "ls".into(), warning: String::new(), hosts: "server-1".into(), production: false, repeat: false, until: Instant::now() + Duration::from_secs(100), reply });
     s.pass(vec![]);
-    assert!(s.commands.contains(&Cmd::Visible(true)) && !tray::shown(), "{:?}", s.commands);
+    assert!(s.commands.contains(&Cmd::Visible(true)) && !tray::hidden(), "{:?}", s.commands);
     s.app.shared.approvals.lock().clear();
     s.close_window();
     tray::press(Act::Quit);
     s.pass(vec![]);
     assert!(s.commands.contains(&Cmd::Close), "{:?}", s.commands);
+}
+
+#[test]
+fn the_icon_is_there_while_burrow_runs() {
+    use crate::tray::{self, Act};
+    use egui::ViewportCommand as Cmd;
+    let mut s = at(Page::Hosts, &vault(), 1);
+    assert!(tray::placed() && !tray::hidden());
+    assert!(!s.commands.contains(&Cmd::Focus));
+    tray::press(Act::Open);
+    s.pass(vec![]);
+    assert!(s.commands.contains(&Cmd::Focus) && tray::placed(), "{:?}", s.commands);
+    s.close_window();
+    tray::press(Act::Open);
+    s.pass(vec![]);
+    assert!(!tray::hidden() && tray::placed());
+    tray::press(Act::Quit);
+    s.pass(vec![]);
+    assert!(s.commands.contains(&Cmd::Close), "{:?}", s.commands);
+}
+
+#[test]
+fn starting_burrow_again_opens_the_hidden_window() {
+    use egui::ViewportCommand as Cmd;
+    let mut s = at(Page::Hosts, &vault(), 1);
+    let ask = || crate::shared::bridge_call_for("show_hidden", serde_json::json!({}), Duration::from_secs(5)).unwrap()["shown"].as_bool();
+    assert_eq!(ask(), Some(false));
+    s.close_window();
+    assert!(crate::tray::hidden());
+    assert_eq!(ask(), Some(true));
+    s.pass(vec![]);
+    assert!(s.commands.contains(&Cmd::Visible(true)) && !crate::tray::hidden(), "{:?}", s.commands);
+}
+
+#[test]
+fn closing_quits_when_burrow_may_not_stay() {
+    let mut s = at(Page::Settings, &vault(), 1);
+    press(&mut s, "General");
+    press(&mut s, "Keep running in the background when I close the window");
+    s.close_window();
+    assert!(s.commands.is_empty() && !crate::tray::hidden(), "{:?}", s.commands);
+}
+
+#[test]
+fn general_settings_come_first_and_fit() {
+    for i in 0..4 {
+        let s = at(Page::Settings, &vault(), i);
+        for text in ["When Burrow starts", "Keep running in the background when I close the window", "Updates", "Check for updates when Burrow starts"] {
+            s.need(text);
+        }
+        assert_eq!(covered(&s), [""; 0], "size {i}");
+    }
+}
+
+#[test]
+fn without_a_tray_burrow_stays_only_for_work() {
+    let mut s = at(Page::Hosts, &vault(), 1);
+    assert!(!s.app.works_in_background());
+    s.app.vault.settings.alerts.enabled = true;
+    assert!(s.app.works_in_background());
+    s.app.vault.settings.alerts.enabled = false;
+    s.app.vault.backups = vec![model::BackupJob { every_hours: 24, ..Default::default() }];
+    assert!(s.app.works_in_background());
+    s.app.vault.backups[0].every_hours = 0;
+    assert!(!s.app.works_in_background());
+    let f = tunnel("127.0.0.1");
+    s.app.shared.start_forward(f, s.app.vault.clone(), false).unwrap();
+    assert!(s.app.works_in_background());
 }
 
 fn tunnel(bind: &str) -> PortForward {
@@ -651,6 +719,15 @@ fn a_service_is_forwarded_to_the_network_when_asked() {
         s.click(at);
         assert_eq!(s.app.vault.forwards[0].bind_address, if wide { "0.0.0.0" } else { "127.0.0.1" });
     }
+}
+
+#[test]
+fn a_forward_starts_while_the_window_is_hidden() {
+    let mut s = at(Page::Hosts, &vault(), 1);
+    let fwd = tunnel("127.0.0.1");
+    s.app.pages.services.pending = Some(crate::services_page::Pending { fwd: fwd.clone(), open: false, path: String::new(), since: Instant::now(), started: false });
+    s.app.while_locked(&egui::Context::default());
+    assert!(s.app.shared.forward_status(&fwd.id).is_some());
 }
 
 fn buttons(s: &Win) -> Vec<(String, egui::Rect)> {
