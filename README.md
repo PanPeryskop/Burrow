@@ -215,7 +215,7 @@ If the server is missing something (for example Node.js or Caddy), click **Prepa
 
 ## Reach what is hidden
 
-A tunnel opens a database or a web panel on a server as if it ran on your computer. Nothing has to be opened to the internet.
+A tunnel opens a database or a web panel on a server as if it ran on your computer. Nothing has to be opened to the internet. Only you can use it, unless you open it to your whole network. Tunnels keep working when you close the window; you can change that in **Settings > General**.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/tunnel-dark.svg"><img src="docs/images/tunnel-light.svg" alt="An SSH tunnel: localhost on your computer leads to a database on the server, while direct attempts from the internet are refused"></picture>
@@ -383,7 +383,7 @@ Older versions and checksums are on the [Releases](../../releases) page.
 - **macOS:** open the `.dmg` and drag Burrow to Applications.
 - **Linux:** make the `.AppImage` executable and run it, or install the `.deb` package.
 
-Burrow checks for new versions when it starts and shows an **Update** button when one is out. On Windows it installs the update and restarts by itself, but only after checking that the installer is signed with the Burrow release key. Updates don't add a desktop shortcut, and after an update Burrow shows what changed (also under Settings > Updates and data > What's new). You can turn update checks off in Settings.
+Burrow checks for new versions when it starts and shows an **Update** button when one is out. On Windows it installs the update and restarts by itself, but only after checking that the installer is signed with the Burrow release key. Updates don't add a desktop shortcut, and after an update Burrow shows what changed (also under Settings > General > What's new). You can turn update checks off in Settings.
 
 ## Getting started
 
