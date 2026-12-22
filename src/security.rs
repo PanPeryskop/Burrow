@@ -406,6 +406,7 @@ pub struct SecurityState {
     order: Option<(std::time::Instant, String, usize, Vec<usize>)>,
     opened: std::collections::HashSet<String>,
     pub reports: HashMap<String, Job<Report>>,
+    last: HashMap<String, std::result::Result<Report, String>>,
     pub fixing: HashMap<String, (Fix, Job<String>)>,
     pub confirm: Option<(String, Fix, Report)>,
     pub keys: HashMap<String, Job<Vec<AuthKey>>>,
@@ -425,12 +426,26 @@ fn host_of(app: &App, id: &str) -> Option<Host> {
 fn start_check(app: &mut App, id: &str) {
     let Some(h) = host_of(app, id) else { return };
     let vault = app.vault.clone();
-    let job = app.pages.security.reports.entry(id.to_string()).or_default().clone();
-    job.start(&app.shared.rt, &app.shared.ctx, check(h, vault));
+    recheck(app, id).start(&app.shared.rt, &app.shared.ctx, check(h, vault));
+}
+
+fn recheck(app: &mut App, id: &str) -> Job<Report> {
+    let st = &mut app.pages.security;
+    let job = st.reports.entry(id.to_string()).or_default().clone();
+    if let Some(r) = job.result() {
+        st.last.insert(id.to_string(), r);
+    }
+    job
+}
+
+fn latest(app: &App, id: &str) -> Option<std::result::Result<Report, String>> {
+    let st = &app.pages.security;
+    let job = st.reports.get(id)?;
+    job.result().or_else(|| st.last.get(id).filter(|_| job.running()).cloned())
 }
 
 fn problems(app: &App, h: &Host) -> Option<(usize, bool)> {
-    let r = app.pages.security.reports.get(&h.id)?.result()?.ok()?;
+    let r = latest(app, &h.id)?.ok()?;
     let list = findings(&r, h);
     Some((list.iter().filter(|f| !f.ok).count(), list.iter().any(|f| f.critical)))
 }
@@ -442,7 +457,7 @@ fn in_order(app: &mut App) -> Vec<usize> {
             return list.clone();
         }
     }
-    let rank = |h: &Host| match (problems(app, h), app.pages.security.reports.get(&h.id).and_then(|j| j.result())) {
+    let rank = |h: &Host| match (problems(app, h), latest(app, &h.id)) {
         (Some((n, critical)), _) if n > 0 => !critical as u8,
         (_, Some(Err(_))) => 2,
         (Some(_), _) => 4,
@@ -534,10 +549,10 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                             }
                         });
                     });
-                    if let Some(Err(e)) = job.as_ref().and_then(|j| j.result()) {
+                    if let Some(Err(e)) = latest(app, &h.id) {
                         ui.label(RichText::new(e).size(12.5).color(pal::DANGER()));
                     }
-                    if let Some(Ok(r)) = job.as_ref().and_then(|j| j.result()).filter(|_| !fine || app.pages.security.opened.contains(&h.id)) {
+                    if let Some(Ok(r)) = latest(app, &h.id).filter(|_| !fine || app.pages.security.opened.contains(&h.id)) {
                         findings_ui(app, ui, h, &r);
                     }
                     authorized_ui(app, ui, h);
@@ -567,7 +582,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
 
 fn findings_ui(app: &mut App, ui: &mut egui::Ui, h: &Host, r: &Report) {
     let fixing = app.pages.security.fixing.get(&h.id).cloned();
-    let busy = fixing.as_ref().is_some_and(|(_, j)| j.running());
+    let busy = fixing.as_ref().is_some_and(|(_, j)| j.running()) || app.pages.security.reports.get(&h.id).is_some_and(|j| j.running());
     for f in findings(r, h) {
         ui.horizontal(|ui| {
             let (mark, color) = if f.ok {
@@ -831,7 +846,7 @@ fn dialogs(app: &mut App, ctx: &egui::Context) {
             let report = report.clone();
             let job: Job<String> = Job::default();
             let vault = app.vault.clone();
-            let (h2, v2, check_job) = (h.clone(), vault.clone(), app.pages.security.reports.entry(id.clone()).or_default().clone());
+            let (h2, v2, check_job) = (h.clone(), vault.clone(), recheck(app, &id));
             let (rt, ctx2) = (app.shared.rt.clone(), app.shared.ctx.clone());
             job.start(&app.shared.rt, &app.shared.ctx, async move {
                 let r = apply(h2.clone(), v2.clone(), fix, report).await;
@@ -994,6 +1009,26 @@ mod tests {
             let c = fix_cmd(fix, &Report::default());
             assert!(c.contains("sshd -T") && c.contains(word), "{c}");
         }
+    }
+
+    #[test]
+    fn a_server_stays_in_place_while_it_is_checked_again() {
+        let mut s = crate::ui_tests::Screen::new(crate::ui_tests::SIZES[1], &crate::ui_tests::vault(), App::new);
+        s.app.page = crate::app::Page::Security;
+        let bad = Report { password_login: Some(true), manager: "apt".into(), sudo: true, ..Default::default() };
+        let job = recheck(&mut s.app, "h7");
+        job.start(&s.app.shared.rt, &s.app.shared.ctx, async move { Ok(bad) });
+        while job.running() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.settle();
+        let before = (s.need("server-7").y, s.need("to look at").y, s.need("server-1").y);
+        recheck(&mut s.app, "h7").start(&s.app.shared.rt, &s.app.shared.ctx, std::future::pending());
+        s.app.pages.security.order = None;
+        s.settle();
+        assert_eq!((s.need("server-7").y, s.need("to look at").y, s.need("server-1").y), before);
+        s.click(s.need(Fix::Fail2ban.label()));
+        assert!(s.app.pages.security.confirm.is_none());
     }
 
     #[test]
