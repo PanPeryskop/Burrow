@@ -644,12 +644,23 @@ fn qp(base: &str, rest: &str) -> String {
     q(&format!("{base}{rest}"))
 }
 
+fn leftovers_cmd(slug: &str, base: &str) -> String {
+    format!(
+        "for s in TERM KILL; do n=0; \
+         for p in $(grep -lsxzF -e {} /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3); do \
+         grep -qsxzF -e name={slug} /proc/$p/environ && ! grep -qs '^PM2' /proc/$p/comm && kill -$s $p 2>/dev/null && n=1; done; \
+         [ $n = 1 ] || break; sleep 1; done",
+        q(&format!("pm_cwd={base}/current"))
+    )
+}
+
 fn start_cmd(app: &AppDef, kind: AppKind, base: &str, compose_file: Option<&str>) -> String {
     let slug = app.slug();
     match kind {
         AppKind::Node | AppKind::Python => format!(
-            "E={}; if grep -q '\"exec_mode\": \"cluster\"' \"$E\" 2>/dev/null && pm2 describe {slug} 2>/dev/null | grep -q cluster_mode; then pm2 reload \"$E\" --update-env; else pm2 delete {slug} >/dev/null 2>&1; pm2 start \"$E\"; fi && pm2 save >/dev/null",
-            qp(base, "/shared/ecosystem.config.cjs")
+            "E={}; if grep -q '\"exec_mode\": \"cluster\"' \"$E\" 2>/dev/null && pm2 describe {slug} 2>/dev/null | grep -q cluster_mode; then pm2 reload \"$E\" --update-env; else pm2 delete {slug} >/dev/null 2>&1; {}; pm2 start \"$E\"; fi && pm2 save >/dev/null",
+            qp(base, "/shared/ecosystem.config.cjs"),
+            leftovers_cmd(&slug, base)
         ),
         AppKind::Compose => {
             let f = q(compose_file.unwrap_or("burrow.compose.yml"));
@@ -1139,6 +1150,7 @@ pub async fn remove(host: &Host, vault: &Vault, app: &AppDef, delete_files: bool
     let slug = app.slug();
     let mut cmds = vec![
         format!("pm2 delete {slug} >/dev/null 2>&1 && pm2 save >/dev/null 2>&1"),
+        leftovers_cmd(&slug, &base),
         format!("[ -d {cur} ] && cd {cur} && docker compose -p {slug} down >/dev/null 2>&1", cur = qp(&base, "/current")),
         format!("{SUDO} [ -f {CADDY_DIR}/{slug}.caddy ] && $S rm -f {CADDY_DIR}/{slug}.caddy && $S systemctl reload caddy"),
     ];
@@ -1442,6 +1454,22 @@ mod tests {
         let site = caddy_site(&AppDef { domain: "a.example.com".into(), ..Default::default() }, AppKind::Static, "/srv/a", "");
         assert!(site.contains("path */.*") && site.contains("respond @hidden 404") && site.matches('{').count() == site.matches('}').count());
         assert!(answers(404, false) && !answers(404, true) && !answers(403, true) && answers(301, true) && !answers(500, false) && !answers(0, false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_of_a_stopped_app_keeps_running() {
+        let start = |name: &str, cwd: &str| std::process::Command::new("sleep").arg("30").env("name", name).env("pm_cwd", cwd).spawn().unwrap();
+        let base = format!("/tmp/it's {}", crate::model::new_id());
+        let current = format!("{base}/current");
+        let (mut left, mut other, mut elsewhere) = (start("shop", &current), start("shop-2", &current), start("shop", "/srv/shop/current"));
+        assert!(std::process::Command::new("bash").arg("-c").arg(leftovers_cmd("shop", &base)).status().unwrap().success());
+        assert!(left.try_wait().unwrap().is_some());
+        for p in [&mut other, &mut elsewhere] {
+            assert!(p.try_wait().unwrap().is_none());
+            p.kill().unwrap();
+            p.wait().unwrap();
+        }
     }
 
     #[test]

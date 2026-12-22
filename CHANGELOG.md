@@ -36,6 +36,7 @@
 - In a narrow window, container details are no longer covered by buttons, and the system and kernel of a server are shown in full.
 - The mouse wheel scrolls a deploy log anywhere over it, not only over the text.
 - A server keeps its place and its results on the Security page while it is checked again.
+- A rollback right after a failed deploy no longer leaves the wrong version running.
 
 ### Easier
 - On Windows, Burrow keeps watching from an icon beside the clock when you close the window.
