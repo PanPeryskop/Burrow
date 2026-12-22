@@ -24,6 +24,9 @@
   <a href="#install">Install</a> ·
   <a href="#getting-started">Getting started</a> ·
   <a href="#deploy-an-app">Deploy</a> ·
+  <a href="#know-how-your-servers-are-doing">Monitoring</a> ·
+  <a href="#security-in-plain-words">Security</a> ·
+  <a href="#backups-you-can-restore">Backups</a> ·
   <a href="#let-an-ai-assistant-use-your-servers">AI assistants</a> ·
   <a href="#your-data">Your data</a>
 </p>
@@ -186,7 +189,13 @@ Whole folders travel as one compressed stream, so thousands of small files go ov
 
 ## Deploy an app
 
-Pick a project folder and click **Deploy**. Burrow uploads it, installs what it needs, builds it and checks that it answers. If the new version doesn't start, the old one comes back by itself.
+Pick a project folder and click **Deploy**. Burrow uploads it, installs what it needs, builds it and checks that it answers.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/deploy-dark.webp"><img src="docs/images/deploy-light.webp" alt="The shop app is deployed to production: Burrow asks first, then uploads, installs, builds, starts the new release and checks that it answers"></picture>
+</p>
+
+If the new version doesn't start, the old one comes back by itself.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/deploy-dark.svg"><img src="docs/images/deploy-light.svg" alt="A deploy where the new version does not start: Burrow notices in the health check and goes back to the previous version"></picture>
@@ -243,34 +252,51 @@ Pick the servers and run. Before anything happens you see the list, with product
 
 ## Know how your servers are doing
 
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/monitor-dark.webp"><img src="docs/images/monitor-light.webp" width="49%" alt="Load, memory and disk of six servers on one screen"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/services-dark.webp"><img src="docs/images/services-light.webp" width="49%" alt="Apps run by pm2 on a server with CPU, memory and buttons for logs, restart and stop"></picture>
-</p>
-
-Scan a server today, scan it again later, and Burrow shows what changed: here a new open port and an upgraded package.
+Load, memory and disk of every server on one page. When a disk is almost full, Burrow shows what fills it and what you can safely get back.
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/state-dark.webp"><img src="docs/images/state-light.webp" alt="Server state: a new listening port and a newer openssl package since the last scan"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/monitor-dark.webp"><img src="docs/images/monitor-light.webp" alt="Six servers load one by one. Staging is at 92 percent of its disk, unused Docker images are cleaned up and 10 GB is free again"></picture>
 </p>
 
-## Security and backups
-
-The security check shows what is wrong in plain words, with a button that fixes it. After an SSH or firewall change Burrow logs in again, and puts the old setting back if it can't.
+See what pm2, Docker and systemd run. Read the logs live, restart, stop, or open a port of the server on your computer.
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/security-dark.webp"><img src="docs/images/security-light.webp" width="49%" alt="Security check of a server with six things to look at, each with a button that fixes it"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/backups-dark.webp"><img src="docs/images/backups-light.webp" width="49%" alt="Two backup plans: a PostgreSQL database every day and a photo folder every week"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/services-dark.webp"><img src="docs/images/services-light.webp" alt="The logs of an app follow new requests, the app is restarted on a production server after a question, and the containers are listed"></picture>
 </p>
+
+Scan a server today, scan it again later, and Burrow shows what changed: here a new open port, a new user and two upgraded packages.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/state-dark.webp"><img src="docs/images/state-light.webp" alt="A new scan of a server finds a new listening port, a new user and newer versions of curl and openssl"></picture>
+</p>
+
+Alerts watch in the background and tell you when a server goes down, a disk fills up or a certificate is about to expire.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/alert-dark.svg"><img src="docs/images/alert-light.svg" width="60%" alt="Disk use climbs past the limit and a notification appears"></picture>
+</p>
+
+## Security in plain words
+
+The check says what is wrong on each server, with a button that fixes it. Servers that need attention come first.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/security-dark.webp"><img src="docs/images/security-light.webp" alt="All servers are checked at once, then the firewall and automatic updates are turned on for staging"></picture>
+</p>
+
+After an SSH or firewall change Burrow logs in again, and puts the old setting back if it can't. Keys can be replaced on every server in one go.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/safe-dark.svg"><img src="docs/images/safe-light.svg" width="49%" alt="Burrow turns a firewall on, logs in again to check, and puts the old setting back when it cannot log in"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/rotate-dark.svg"><img src="docs/images/rotate-light.svg" width="49%" alt="A new key replaces the old one on every server, one after another"></picture>
 </p>
 
+## Backups you can restore
+
+PostgreSQL, MySQL and folders, copied to your computer by hand or on a schedule. Every copy is checked after it is saved, and the oldest ones are removed. Before a restore Burrow first saves what is there now.
+
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/backup-dark.svg"><img src="docs/images/backup-light.svg" width="49%" alt="A database is copied to your computer, the copy is checked and the oldest one is removed"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/alert-dark.svg"><img src="docs/images/alert-light.svg" width="49%" alt="Disk use climbs past the limit and a notification appears"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/backups-dark.webp"><img src="docs/images/backups-light.webp" alt="A database is backed up, encrypted and checked, then a copy is picked from the list and restored"></picture>
 </p>
 
 > [!NOTE]

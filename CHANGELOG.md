@@ -33,6 +33,9 @@
 - The list of databases no longer hides the description under the buttons.
 - `burrow run` always says why the window refused a command, also when you pipe a file into it.
 - On a computer without a Downloads folder, a download by an AI agent follows the folders you took away from agents.
+- In a narrow window, container details are no longer covered by buttons, and the system and kernel of a server are shown in full.
+- The mouse wheel scrolls a deploy log anywhere over it, not only over the text.
+- A server keeps its place and its results on the Security page while it is checked again.
 
 ### Easier
 - On Windows, Burrow keeps watching from an icon beside the clock when you close the window.
