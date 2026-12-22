@@ -25,6 +25,9 @@
 - Alerts about servers on the internet stay quiet when your own internet is down, and alerts don't repeat for a disk that hovers around the limit.
 - The end of a command's output is no longer cut off, and one failed connection no longer ends a tunnel.
 - Restoring a PostgreSQL backup either works completely or changes nothing.
+- The safety copy made before a restore no longer pushes out the backup you are restoring.
+- Going back to an older version of an app never picks a newer one.
+- A link to a file on a server opens the file.
 
 ### Easier
 - On Windows, Burrow keeps watching from an icon beside the clock when you close the window.
