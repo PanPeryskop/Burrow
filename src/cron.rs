@@ -106,7 +106,7 @@ fn field(s: &str, lo: u32, hi: u32, names: &[&str], base: u32) -> Option<Vec<boo
         let mut x = a;
         while x <= b {
             set[x as usize] = true;
-            x += step;
+            x = x.saturating_add(step);
         }
     }
     Some(set)
@@ -148,8 +148,8 @@ pub fn parse_spec(when: &str) -> Option<Spec> {
         dom: field(f[2], 1, 31, &[], 0)?,
         mon: field(f[3], 1, 12, &MONTHS, 1)?,
         dow,
-        dom_any: f[2] == "*",
-        dow_any: f[4] == "*",
+        dom_any: f[2].starts_with('*'),
+        dow_any: f[4].starts_with('*'),
     })
 }
 
@@ -160,12 +160,7 @@ impl Spec {
         }
         let d = self.dom[t.day() as usize];
         let w = self.dow[t.weekday().to_sunday_zero_offset() as usize];
-        match (self.dom_any, self.dow_any) {
-            (true, true) => true,
-            (false, true) => d,
-            (true, false) => w,
-            (false, false) => d || w,
-        }
+        if self.dom_any || self.dow_any { d && w } else { d || w }
     }
 }
 
@@ -673,6 +668,8 @@ mod tests {
         assert_eq!(next_run("0 8 * * 1-5", at("2026-12-04 09:00")), Some(at("2026-12-07 08:00")));
         assert_eq!(next_run("0 0 29 2 *", now), Some(at("2028-02-29 00:00")));
         assert_eq!(next_run("0 0 13 * 5", now), Some(at("2026-12-04 00:00")));
+        assert_eq!(next_run("0 0 */2 * 5", now), Some(at("2026-12-11 00:00")));
+        assert_eq!(next_run("*/4294967295 0 1/4294967295 * *", now), Some(at("2027-01-01 00:00")));
         assert_eq!(next_run("@reboot", now), None);
         assert_eq!(until(now, at("2026-12-02 13:07")), "in 3 h");
     }
