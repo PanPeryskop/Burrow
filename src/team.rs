@@ -805,7 +805,7 @@ fn groups(app: &mut App, ui: &mut egui::Ui, todo: &mut Option<Do>, changed: &mut
     }
     let shared: Vec<&Host> = app.vault.hosts.iter().filter(|h| known.contains(&h.id)).collect();
     if !shared.is_empty() {
-        egui::CollapsingHeader::new(if shared.len() == 1 { "1 server in the team".to_string() } else { format!("{} servers in the team", shared.len()) }).id_salt("team-hosts").show(ui, |ui| {
+        let r = egui::CollapsingHeader::new(if shared.len() == 1 { "1 server in the team".to_string() } else { format!("{} servers in the team", shared.len()) }).id_salt("team-hosts").show(ui, |ui| {
             for h in shared {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(h.display_name()).color(pal::TEXT()));
@@ -816,6 +816,7 @@ fn groups(app: &mut App, ui: &mut egui::Ui, todo: &mut Option<Do>, changed: &mut
                 });
             }
         });
+        kit::reveal(ui, &r);
     }
     *changed |= ui.checkbox(&mut app.vault.settings.team.passwords, "Also share my user names and passwords of these servers").on_hover_text("Only people who have no login saved for a server take yours. Private keys are never shared.").changed();
     ui.add(egui::Label::new(small("Names, addresses, tags, colours and notes are shared. Agent permissions are not.")).wrap());

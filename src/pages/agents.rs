@@ -217,7 +217,7 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(6.0);
             mcp_clients_ui(app, ui, &exe);
             ui.add_space(6.0);
-            egui::CollapsingHeader::new(RichText::new("Other apps: manual setup").color(pal::MUTED())).id_salt("mcp-manual").show(ui, |ui| {
+            let r = egui::CollapsingHeader::new(RichText::new("Other apps: manual setup").color(pal::MUTED())).id_salt("mcp-manual").show(ui, |ui| {
                 ui.label(RichText::new("Command line (Claude Code)").size(12.5).color(pal::MUTED()));
                 copy_box(ui, &mut toasts, &format!("claude mcp add burrow -s user -- \"{exe}\" --mcp"));
                 ui.add_space(6.0);
@@ -225,6 +225,7 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                 let json = serde_json::json!({"mcpServers": {"burrow": {"command": exe, "args": ["--mcp"]}}});
                 copy_box(ui, &mut toasts, &serde_json::to_string_pretty(&json).unwrap_or_default());
             });
+            kit::reveal(ui, &r);
         });
         ui.add_space(10.0);
         kit::card_frame().show(ui, |ui| {
@@ -261,7 +262,7 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                 if a.confirm == model::ConfirmLevel::Risky {
                     ui.label(RichText::new("Burrow knows risky commands from a list. It is a help, not a wall: a script or an unusual command can do harm without being on it. Pick \"any change\" to see everything.").size(12.0).color(pal::MUTED()));
                 }
-                egui::CollapsingHeader::new(RichText::new("Choose each permission").color(pal::TEXT())).id_salt("agent-permissions").show(ui, |ui| {
+                let r = egui::CollapsingHeader::new(RichText::new("Choose each permission").color(pal::TEXT())).id_salt("agent-permissions").show(ui, |ui| {
                     ui.label(RichText::new("Ask me first").strong().color(pal::TEXT()));
                     for level in [model::ConfirmLevel::Changes, model::ConfirmLevel::Risky, model::ConfirmLevel::Off] {
                         if ui.radio_value(&mut a.confirm, level, level.label()).changed() {
@@ -280,6 +281,7 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                     changed |= ui.checkbox(&mut a.allow_deploy, "Deploy and manage apps on servers").changed();
                     changed |= ui.checkbox(&mut a.allow_secrets, "See and set passwords and private keys (not recommended)").changed();
                 });
+                kit::reveal(ui, &r);
             });
             if changed {
                 app.dirty = true;
@@ -338,7 +340,7 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let tools = crate::mcp::tool_list();
-            egui::CollapsingHeader::new(RichText::new(format!("All {} tools agents can call", tools.len())).color(pal::TEXT())).id_salt("mcp-tools").show(ui, |ui| {
+            let r = egui::CollapsingHeader::new(RichText::new(format!("All {} tools agents can call", tools.len())).color(pal::TEXT())).id_salt("mcp-tools").show(ui, |ui| {
                 ui.label(RichText::new("Tools named app_... need this window open: with them agents open terminal tabs you can watch, type into them and start tunnels.").size(12.0).color(pal::MUTED()));
                 egui::Grid::new("tools").num_columns(2).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
                     for (name, desc) in tools {
@@ -348,6 +350,7 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             });
+            kit::reveal(ui, &r);
         });
     });
     for t in toasts {

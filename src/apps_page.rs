@@ -178,7 +178,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
         if bad_env > 0 {
             ui.label(RichText::new(format!("{bad_env} line{} without KEY=value will be skipped.", if bad_env == 1 { "" } else { "s" })).size(11.5).color(pal::WARN()));
         }
-        egui::CollapsingHeader::new(RichText::new("Advanced").color(pal::MUTED())).id_salt("app-adv").show(ui, |ui| {
+        let r = egui::CollapsingHeader::new(RichText::new("Advanced").color(pal::MUTED())).id_salt("app-adv").show(ui, |ui| {
             egui::Grid::new("app-adv-grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 for (label, field, hint) in [
                     ("Install command", &mut ed.app.install_command, "detected, e.g. npm ci"),
@@ -213,6 +213,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
                 ui.end_row();
             });
         });
+        kit::reveal(ui, &r);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let ready = !ed.app.name.trim().is_empty() && !ed.app.host_id.is_empty() && !ed.app.local_path.trim().is_empty();

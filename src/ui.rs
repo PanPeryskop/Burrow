@@ -621,6 +621,17 @@ pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).strong().size(15.0).color(pal::TEXT()));
 }
 
+pub fn reveal<T>(ui: &egui::Ui, r: &egui::CollapsingResponse<T>) {
+    let id = r.header_response.id.with("reveal");
+    let moving = r.openness < 1.0;
+    let opened = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(id, false), moving));
+    if let Some(body) = r.body_response.as_ref().filter(|_| moving || opened) {
+        let head = r.header_response.rect;
+        let bottom = body.rect.bottom().min(head.top() + ui.clip_rect().height() - 8.0);
+        ui.scroll_to_rect(Rect::from_x_y_ranges(head.x_range(), head.top()..=bottom), None);
+    }
+}
+
 pub fn card_frame() -> egui::Frame {
     let (edge, margin) = if pal::STRONG() { (Stroke::new(1.0_f32, pal::LINE()), 13.0) } else { (Stroke::NONE, 14.0) };
     egui::Frame::new().fill(pal::CARD()).stroke(edge).corner_radius(10.0).inner_margin(margin)

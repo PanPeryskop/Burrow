@@ -57,11 +57,12 @@ fn change_icon(k: Kind) -> (&'static str, egui::Color32) {
 }
 
 fn section(ui: &mut egui::Ui, id: &str, title: String, open: bool, add: impl FnOnce(&mut egui::Ui)) {
-    egui::CollapsingHeader::new(RichText::new(title).strong().color(pal::TEXT())).id_salt(id).default_open(open).show(ui, |ui| {
+    let r = egui::CollapsingHeader::new(RichText::new(title).strong().color(pal::TEXT())).id_salt(id).default_open(open).show(ui, |ui| {
         ui.add_space(2.0);
         add(ui);
         ui.add_space(4.0);
     });
+    kit::reveal(ui, &r);
 }
 
 fn change_list(ui: &mut egui::Ui, changes: &[Change]) {

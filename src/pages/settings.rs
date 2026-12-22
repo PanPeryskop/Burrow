@@ -164,7 +164,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                         ui.end_row();
                     });
                     ui.add_space(4.0);
-                    egui::CollapsingHeader::new(RichText::new("More terminal settings").color(pal::TEXT())).id_salt("term-more").show(ui, |ui| {
+                    let r = egui::CollapsingHeader::new(RichText::new("More terminal settings").color(pal::TEXT())).id_salt("term-more").show(ui, |ui| {
                         egui::Grid::new("term-more-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
                             ui.label("Persistence");
                             ui.vertical(|ui| {
@@ -222,6 +222,7 @@ pub(super) fn settings_page(app: &mut App, ui: &mut egui::Ui) {
                             ui.end_row();
                         });
                     });
+                    kit::reveal(ui, &r);
                     ui.add_space(10.0);
                     let theme = &app.themes[s.term_theme.min(app.themes.len() - 1)];
                     crate::term::preview(ui, theme, s.font_size);

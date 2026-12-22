@@ -103,6 +103,12 @@ impl<A: eframe::App> Screen<A> {
         self.settle();
     }
 
+    pub fn scroll(&mut self, at: Pos2, by: f32) {
+        self.pass(vec![Event::PointerMoved(at)]);
+        self.pass(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, by), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() }]);
+        self.settle();
+    }
+
     pub fn drag(&mut self, from: Pos2, to: Pos2) {
         let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         self.pass(vec![Event::PointerMoved(from)]);

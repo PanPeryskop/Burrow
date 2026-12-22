@@ -277,6 +277,25 @@ fn agents_have_three_ready_modes() {
 }
 
 #[test]
+fn an_opened_section_scrolls_into_view() {
+    use crate::integrations::{Status, ALL};
+    for (size, (wide, tall)) in SIZES.into_iter().enumerate().skip(1) {
+        let mut s = at(Page::Agents, &vault(), size);
+        s.app.pages.mcp.lock().statuses = Some(ALL.iter().map(|c| (*c, Status::Missing)).collect());
+        s.settle();
+        let middle = Pos2::new(wide * 0.6, tall * 0.6);
+        for _ in 0..30 {
+            if s.find("Choose each permission").is_some() {
+                break;
+            }
+            s.scroll(middle, -60.0);
+        }
+        press(&mut s, "Choose each permission");
+        s.need("See and set passwords and private keys");
+    }
+}
+
+#[test]
 fn side_panel_tabs_have_names() {
     let mut s = at(Page::Hosts, &vault(), 1);
     let h = s.app.vault.hosts[1].clone();
