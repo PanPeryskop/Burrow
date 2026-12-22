@@ -292,6 +292,57 @@ impl FilesTab {
         }
     }
 
+    pub(super) fn open_entry(&mut self, i: usize, e: Entry, cx: &mut FilesCx) {
+        let name = e.name.clone();
+        let full = self.panes[i].full(&name);
+        if e.is_dir {
+            self.navigate(i, full);
+        } else if let Some(c) = self.panes[i].conn().filter(|_| e.is_link && self.panes[i].mode == Mode::Remote) {
+            let (tx, ctx, round) = (self.tx.clone(), self.ctx.clone(), self.panes[i].round);
+            self.rt.spawn(async move {
+                let _ = tx.send(match c.sftp.metadata(full.clone()).await {
+                    Ok(m) => Msg::Followed(i, round, Entry { is_dir: m.is_dir(), is_link: false, size: m.size.unwrap_or(0), ..e }),
+                    Err(why) => Msg::Done { msg: format!("{full} leads nowhere: {why}"), ok: false, refresh: [false; 2] },
+                });
+                ctx.request_repaint();
+            });
+        } else if self.panes[i].mode == Mode::Local {
+            open_with_system(&full);
+        } else if crate::preview::is_image(&name) || (looks_textual(&name) && e.size >= 3_000_000) {
+            self.apply(Act::Preview(i, name), cx);
+        } else if looks_textual(&name) {
+            self.apply(Act::Edit(i, name), cx);
+        } else if runs_code(&name) {
+            cx.toasts.push((format!("{name} is a program, so Burrow won't run it straight from the server. Download it first if you trust it."), false));
+        } else if let Some(c) = self.panes[i].conn() {
+            let local_name = match ssh::safe_local_name(&name) {
+                Ok(n) => n.to_string(),
+                Err(e) => {
+                    cx.toasts.push((e.to_string(), false));
+                    return;
+                }
+            };
+            let dir = std::env::temp_dir().join("Burrow").join(uuid::Uuid::new_v4().simple().to_string());
+            let _ = std::fs::create_dir_all(&dir);
+            let local = dir.join(local_name);
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            cx.toasts.push((format!("Opening {name}…"), true));
+            self.rt.spawn(async move {
+                let prog = Progress::default();
+                match crate::transfer::download_file(&c, &full, &local, &prog).await {
+                    Ok(_) => {
+                        let _ = tx.send(Msg::OpenLocal(local.to_string_lossy().to_string()));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::Done { msg: e.to_string(), ok: false, refresh: [false; 2] });
+                    }
+                }
+                ctx.request_repaint();
+            });
+        }
+    }
+
     pub(super) fn apply(&mut self, a: Act, cx: &mut FilesCx) {
         match a {
             Act::Navigate(i, p) => self.navigate(i, p),
@@ -326,44 +377,7 @@ impl FilesTab {
                     return;
                 }
                 let Some(e) = self.panes[i].entries.iter().find(|e| e.name == name).cloned() else { return };
-                let full = self.panes[i].full(&name);
-                if e.is_dir || (e.is_link && self.panes[i].mode == Mode::Remote) {
-                    self.navigate(i, full);
-                } else if self.panes[i].mode == Mode::Local {
-                    open_with_system(&full);
-                } else if crate::preview::is_image(&name) || (looks_textual(&name) && e.size >= 3_000_000) {
-                    self.apply(Act::Preview(i, name), cx);
-                } else if looks_textual(&name) {
-                    self.apply(Act::Edit(i, name), cx);
-                } else if runs_code(&name) {
-                    cx.toasts.push((format!("{name} is a program, so Burrow won't run it straight from the server. Download it first if you trust it."), false));
-                } else if let Some(c) = self.panes[i].conn() {
-                    let local_name = match ssh::safe_local_name(&name) {
-                        Ok(n) => n.to_string(),
-                        Err(e) => {
-                            cx.toasts.push((e.to_string(), false));
-                            return;
-                        }
-                    };
-                    let dir = std::env::temp_dir().join("Burrow").join(uuid::Uuid::new_v4().simple().to_string());
-                    let _ = std::fs::create_dir_all(&dir);
-                    let local = dir.join(local_name);
-                    let tx = self.tx.clone();
-                    let ctx = self.ctx.clone();
-                    cx.toasts.push((format!("Opening {name}…"), true));
-                    self.rt.spawn(async move {
-                        let prog = Progress::default();
-                        match crate::transfer::download_file(&c, &full, &local, &prog).await {
-                            Ok(_) => {
-                                let _ = tx.send(Msg::OpenLocal(local.to_string_lossy().to_string()));
-                            }
-                            Err(e) => {
-                                let _ = tx.send(Msg::Done { msg: e.to_string(), ok: false, refresh: [false; 2] });
-                            }
-                        }
-                        ctx.request_repaint();
-                    });
-                }
+                self.open_entry(i, e, cx);
             }
             Act::OpenExternal(i, full) => {
                 if self.panes[i].mode == Mode::Local {

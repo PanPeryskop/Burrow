@@ -27,6 +27,8 @@ struct Files {
 
 impl Files {
     fn attrs(&self, path: &str) -> Result<FileAttributes, StatusCode> {
+        let real = self.seen.links.lock().get(path).cloned();
+        let path = real.as_deref().unwrap_or(path);
         let files = self.seen.files.lock();
         let kind = |mode: u32, size: u64| FileAttributes { size: Some(size), permissions: Some(mode), ..FileAttributes::empty() };
         match files.get(path) {
@@ -63,7 +65,8 @@ impl russh_sftp::server::Handler for Files {
     }
 
     async fn open(&mut self, id: u32, path: SftpString, _flags: OpenFlags, _attrs: FileAttributes) -> Result<Handle, StatusCode> {
-        self.attrs(&path.to_string()).map(|_| Handle { id, handle: path.into() })
+        let real = self.seen.links.lock().get(&path.to_string()).cloned().unwrap_or(path.to_string());
+        self.attrs(&real).map(|_| Handle { id, handle: real.into() })
     }
 
     async fn read(&mut self, id: u32, handle: SftpHandle, offset: u64, len: u32) -> Result<Data, StatusCode> {
@@ -85,7 +88,8 @@ impl russh_sftp::server::Handler for Files {
         self.listed.push(dir.clone());
         let mut names: Vec<String> = self.seen.files.lock().keys().filter_map(|k| k.strip_prefix(&dir)?.split('/').next().map(String::from)).collect();
         names.dedup();
-        let files = names.into_iter().map(|n| Ok(File::new(n.clone(), self.attrs(&format!("{dir}{n}"))?))).collect::<Result<_, StatusCode>>()?;
+        let mut files = names.into_iter().map(|n| Ok(File::new(n.clone(), self.attrs(&format!("{dir}{n}"))?))).collect::<Result<Vec<_>, StatusCode>>()?;
+        files.extend(self.seen.links.lock().keys().filter_map(|k| k.strip_prefix(&dir)).map(|n| File::new(n, FileAttributes { size: Some(9), permissions: Some(0o120777), ..FileAttributes::empty() })));
         Ok(Name { id, files })
     }
 

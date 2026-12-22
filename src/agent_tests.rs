@@ -266,3 +266,34 @@ fn a_folder_taken_away_is_asked_about_even_when_it_is_the_saved_one() {
         assert!(d.end(a).contains("declined"), "{tool}");
     }
 }
+
+#[test]
+fn a_link_to_a_file_opens_the_file() {
+    let mut d = desk(|_, _| {});
+    d.seen.files.lock().extend([("/srv/site/index.html".to_string(), "hello".to_string()), ("/srv/texts/real.txt".into(), "the linked text".into())]);
+    d.seen.links.lock().extend([("/srv/site/notes.txt".to_string(), "/srv/texts/real.txt".to_string()), ("/srv/site/more".into(), "/srv/texts".into())]);
+    let host = d.s.app.vault.host_by_id("box").unwrap().clone();
+    d.s.app.open_sftp_at(Some(&host), Some("/srv/site".into()), vec![]);
+    d.until("the folder", |d| d.s.find("notes.txt").is_some());
+    let at = d.s.need("notes.txt");
+    d.s.click(at);
+    d.s.key(egui::Key::Enter);
+    d.until("the text", |d| d.s.find("the linked text").is_some());
+}
+
+#[test]
+fn a_second_copy_does_not_remove_the_file_of_the_first() {
+    let dir = crate::test_shell::Folder::new();
+    let mut d = desk(|v, _| {
+        v.settings.backup_dir = dir.0.to_string_lossy().to_string();
+        v.backups.push(crate::model::BackupJob { id: "shop-copy".into(), name: "shop".into(), host_id: "box".into(), target: "shop".into(), ..Default::default() });
+    });
+    let job = d.s.app.vault.backups[0].clone();
+    let first = crate::backup::folder(&d.s.app.vault, &job).join("2026-01-01_000000.dump.part");
+    std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+    std::fs::write(&first, "half").unwrap();
+    let _running = crate::backup::Copying::start(&job.id).unwrap();
+    crate::backup::start(&mut d.s.app, &job, false);
+    d.until("the second copy", |d| d.s.app.pages.backups.running.lock().is_empty());
+    assert!(first.exists());
+}

@@ -327,6 +327,7 @@ enum Msg {
     EditorLoaded(u64, Option<u32>, Result<String>),
     EditorSaved(u64, String, std::result::Result<Option<u32>, SaveProblem>),
     OpenLocal(String),
+    Followed(usize, u64, Entry),
     ExternalReady(usize, String, PathBuf, Arc<SftpConn>, Option<u32>),
     DragReady(Result<Vec<PathBuf>>),
     PickedUpload(usize, Vec<PathBuf>),
@@ -839,6 +840,8 @@ impl FilesTab {
                     }
                 }
                 Msg::OpenLocal(p) => open_with_system(&p),
+                Msg::Followed(i, round, e) if self.panes[i].round == round => self.open_entry(i, e, cx),
+                Msg::Followed(..) => {}
                 Msg::ExternalReady(pane, remote, local, conn, stamp) => {
                     let name = crate::remote_edit::file_name(&remote);
                     let opened = match crate::remote_edit::launch(&cx.vault.settings.external_editor, &local) {
