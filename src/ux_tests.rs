@@ -54,6 +54,50 @@ fn new_things_start_without_a_server() {
 }
 
 #[test]
+fn a_database_and_its_buttons_do_not_overlap() {
+    for (size, points) in SIZES.iter().enumerate() {
+        let mut s = at(Page::Hosts, &vault(), size);
+        let found = crate::job::Job::default();
+        let db = |name: &str, container: &str| crate::backup::Found { kind: model::BackupKind::Postgres, container: container.into(), db: name.into() };
+        let all = vec![db("shop", "postgres"), db("a_database_with_a_long_name_for_reports", "company-reports-postgres-1")];
+        found.start(&s.app.shared.rt, &s.app.shared.ctx, async move { Ok(all) });
+        s.app.dbview = Some(crate::dbopen::DbView { host: s.app.vault.hosts[1].clone(), found, address: Default::default() });
+        std::thread::sleep(Duration::from_millis(100));
+        s.settle();
+        s.need("shop");
+        let buttons: Vec<_> = s.seen.iter().filter(|x| x.text.contains("Terminal")).map(|x| x.rect).collect();
+        assert_eq!(buttons.len(), 2);
+        for x in s.seen.iter().filter(|x| x.text.contains("PostgreSQL") || x.text.contains("a_database")) {
+            assert!(!buttons.iter().any(|b| b.intersects(x.rect)), "{} at {:?}", x.text, points);
+        }
+    }
+}
+
+#[test]
+fn questions_show_all_they_are_about() {
+    let v = vault();
+    for (size, points) in SIZES.iter().enumerate() {
+        let mut s = at(Page::Hosts, &v, size);
+        let shown = |s: &Win, wanted: &[String]| wanted.iter().all(|w| s.seen.iter().any(|x| x.whole && x.text.contains(w.as_str())));
+        let servers: Vec<String> = (20..25).map(|i| format!("machine-{i}")).collect();
+        s.app.confirm = Some(crate::confirm::Ask::new("Run on 5 servers?", "The command runs on:", "Run", crate::confirm::Act::Quit).items(servers.iter().map(|n| (n.clone(), true)).collect()).code("uptime"));
+        s.settle();
+        assert!(shown(&s, &servers), "servers at {:?}", points);
+        s.app.confirm = None;
+        let lines: Vec<String> = (20..28).map(|i| format!("echo line-{i}")).collect();
+        s.app.paste_confirm = Some((0, lines.join("\r"), false));
+        s.settle();
+        assert!(shown(&s, &lines), "pasted lines at {:?}", points);
+        s.app.paste_confirm = None;
+        let (reply, _answer) = std::sync::mpsc::channel();
+        s.app.shared.approvals.lock().push(Approval { call: String::new(), id: 7, tool: "write_file".into(), summary: "Write a file".into(), details: lines.join("\n"), warning: String::new(), hosts: "server-1".into(), production: true, repeat: false, until: Instant::now() + Duration::from_secs(100), reply });
+        s.settle();
+        assert!(shown(&s, &lines), "what the agent does at {:?}", points);
+        s.app.shared.approvals.lock().clear();
+    }
+}
+
+#[test]
 fn a_tunnel_without_a_name_is_named_after_its_port() {
     let mut s = at(Page::Forwarding, &vault(), 1);
     s.app.pages.fwd_edit = Some((PortForward { host_id: "h1".into(), dest_port: 5432, ..Default::default() }, true));

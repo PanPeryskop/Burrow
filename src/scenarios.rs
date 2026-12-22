@@ -588,7 +588,7 @@ fn edit_ui(app: &mut App, ui: &mut egui::Ui, mut s: Scenario, is_new: bool) {
             }
             if !app.vault.snippets.is_empty() {
                 crate::ui::menu_button(ui, "+ Add from a snippet", |ui| {
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    kit::list(260.0).show(ui, |ui| {
                         for sn in &app.vault.snippets {
                             if ui.button(&sn.name).clicked() {
                                 s.steps.push(Step { name: sn.name.clone(), command: sn.for_exec(&sn.command), ..Default::default() });
@@ -625,7 +625,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             ui.add_space(8.0);
         }
         ui.label(RichText::new("On these servers, one after another").size(12.5).color(pal::MUTED()));
-        egui::ScrollArea::vertical().id_salt("scenario-hosts").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+        kit::list(200.0).id_salt("scenario-hosts").auto_shrink([false, true]).show(ui, |ui| {
             for h in &app.vault.hosts {
                 let mut on = s.hosts.contains(&h.id);
                 ui.horizontal(|ui| {
@@ -713,7 +713,7 @@ fn row_ui(ui: &mut egui::Ui, id: (usize, usize, usize), step: &Step, row: &Row) 
     if has_output && open {
         egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().id_salt(("scenario-out-scroll", id)).max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+            kit::list(220.0).id_salt(("scenario-out-scroll", id)).auto_shrink([false, true]).show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(row.output.trim_end()).monospace().size(12.0).color(pal::TEXT())).wrap());
             });
         });
@@ -766,7 +766,7 @@ fn running_ui(app: &mut App, ui: &mut egui::Ui) -> bool {
                 }
                 egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().id_salt("scenario-ask").max_height(120.0).show(ui, |ui| {
+                    kit::list(120.0).id_salt("scenario-ask").show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(step.command.trim_end()).monospace().size(12.0).color(pal::TEXT())).wrap());
                     });
                 });

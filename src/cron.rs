@@ -420,7 +420,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             if jobs.is_empty() {
                 ui.label(RichText::new("Nothing is scheduled here yet.").color(pal::MUTED()));
             }
-            egui::ScrollArea::vertical().max_height(320.0_f32.min(ui.ctx().content_rect().height() * 0.45)).auto_shrink([false, true]).show(ui, |ui| {
+            kit::list(320.0_f32.min(ui.ctx().content_rect().height() * 0.45)).auto_shrink([false, true]).show(ui, |ui| {
                 for i in jobs {
                     let Line::Job { on, when, command } = v.lines[i].clone() else { continue };
                     kit::card_frame().inner_margin(8.0).show(ui, |ui| {
@@ -478,7 +478,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             }
             match v.run.result() {
                 Some(Ok(o)) => {
-                    egui::ScrollArea::vertical().id_salt("cron-run").max_height(120.0).show(ui, |ui| {
+                    kit::list(120.0).id_salt("cron-run").show(ui, |ui| {
                         ui.label(RichText::new(o).monospace().size(11.5).color(pal::TEXT()));
                     });
                 }

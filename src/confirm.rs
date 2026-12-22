@@ -116,7 +116,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         ui.add(egui::Label::new(RichText::new(&ask.text).color(pal::TEXT().gamma_multiply(0.9))).wrap());
         if !ask.items.is_empty() {
             ui.add_space(6.0);
-            egui::ScrollArea::vertical().id_salt("confirm-items").max_height(130.0).auto_shrink([false, true]).show(ui, |ui| {
+            kit::list(130.0).id_salt("confirm-items").auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().interact_size.y = 20.0;
                 ui.spacing_mut().item_spacing.y = 3.0;
                 for (name, production) in &ask.items {
@@ -133,7 +133,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             ui.add_space(6.0);
             egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().id_salt("confirm-code").max_height(140.0).show(ui, |ui| {
+                kit::list(140.0).id_salt("confirm-code").show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(&ask.code).monospace().size(12.0).color(pal::TEXT())).wrap());
                 });
             });

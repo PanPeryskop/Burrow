@@ -34,7 +34,7 @@ impl App {
                 });
                 ui.add_space(12.0);
                 let list_h = (ctx.content_rect().height() * 0.58).min((ctx.content_rect().height() - 160.0).max(100.0)).max(100.0);
-                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                kit::list(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if loading {
                         ui.horizontal(|ui| {
@@ -150,7 +150,7 @@ impl App {
             ui.label(RichText::new("Each line runs as a command as soon as it is pasted.").size(12.5).color(pal::MUTED()));
             ui.add_space(6.0);
             egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("paste-preview").max_height(220.0_f32.min((ctx.content_rect().height() - 210.0).max(90.0))).auto_shrink([false, true]).show(ui, |ui| {
+                kit::list(220.0_f32.min((ctx.content_rect().height() - 210.0).max(90.0))).id_salt("paste-preview").auto_shrink([false, true]).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for l in lines.iter().take(200) {
                         ui.label(RichText::new(*l).monospace().size(12.0).color(pal::TEXT()));
@@ -297,7 +297,7 @@ impl App {
             ui.add_space(10.0);
             egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                kit::list(160.0).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(&h.command).monospace().size(12.5).color(pal::TEXT())).wrap());
                 });
             });
@@ -416,7 +416,7 @@ impl App {
                 }
                 ui.add_space(6.0);
                 egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height((screen.height() * 0.4).min(320.0)).show(ui, |ui| {
+                    kit::list((screen.height() * 0.4).min(320.0)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(egui::Label::new(RichText::new(&ask.details).monospace().size(12.0).color(pal::TEXT())).wrap());
                     });

@@ -192,7 +192,7 @@ impl App {
                 if !self.recent.is_empty() {
                     ui.label(RichText::new("Messages").strong().color(pal::TEXT()));
                     ui.add_space(2.0);
-                    egui::ScrollArea::vertical().id_salt("recent-toasts").max_height(half_h).auto_shrink([false, true]).show(ui, |ui| {
+                    kit::list(half_h).id_salt("recent-toasts").auto_shrink([false, true]).show(ui, |ui| {
                         for t in self.recent.iter().take(20) {
                             ui.horizontal_top(|ui| {
                                 ui.label(RichText::new(&t.time).size(11.5).color(pal::MUTED()));
@@ -207,7 +207,7 @@ impl App {
                 if self.bell_entries.is_empty() {
                     ui.label(RichText::new("No agent activity yet. Connect an assistant under Agents > Access.").size(12.5).color(pal::MUTED()));
                 } else {
-                    egui::ScrollArea::vertical().id_salt("bell-agent-activity").max_height(half_h).auto_shrink([false, true]).show(ui, |ui| {
+                    kit::list(half_h).id_salt("bell-agent-activity").auto_shrink([false, true]).show(ui, |ui| {
                         for e in &self.bell_entries {
                             ui.horizontal(|ui| {
                                 let (icon, color) = if e.ok { ("\u{E182}", pal::OK()) } else { ("\u{E4F6}", pal::DANGER()) };
@@ -423,7 +423,7 @@ impl App {
                 if crowded {
                     crate::ui::menu_button(ui, egui_phosphor::regular::CARET_DOWN, |ui| {
                         ui.set_min_width(220.0);
-                        egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 120.0).max(120.0)).show(ui, |ui| {
+                        kit::list((ui.ctx().content_rect().height() - 120.0).max(120.0)).show(ui, |ui| {
                             for i in 1..self.tabs.len() {
                                 if ui.selectable_label(self.active == i, self.tab_name(i)).clicked() {
                                     self.active = i;

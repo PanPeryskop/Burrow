@@ -588,6 +588,10 @@ pub fn only_server(hosts: &[crate::model::Host]) -> String {
     }
 }
 
+pub fn list(most: f32) -> egui::ScrollArea {
+    egui::ScrollArea::vertical().max_height(most).min_scrolled_height(most)
+}
+
 pub fn small_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);

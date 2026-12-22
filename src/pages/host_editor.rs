@@ -50,7 +50,7 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
                     Ok(t) => (t, pal::OK()),
                     Err(t) => (t, pal::WARN()),
                 };
-                egui::ScrollArea::vertical().id_salt("checked").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
+                kit::list(110.0).id_salt("checked").auto_shrink([false, true]).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
                 });
             }

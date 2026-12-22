@@ -152,7 +152,7 @@ pub fn menu(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(2.0);
         let q = app.pages.pane_filter.to_lowercase();
         let hosts: Vec<Host> = app.vault.hosts.iter().filter(|h| q.is_empty() || h.display_name().to_lowercase().contains(&q) || h.address.contains(&q)).cloned().collect();
-        egui::ScrollArea::vertical().id_salt("pane-hosts").max_height(190.0).auto_shrink([false, true]).show(ui, |ui| {
+        kit::list(190.0).id_salt("pane-hosts").auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             for h in hosts {
                 let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::click());

@@ -954,7 +954,7 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
         if list.is_empty() {
             ui.label(RichText::new("No saved copies yet.").color(pal::MUTED()));
         }
-        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+        kit::list(260.0).show(ui, |ui| {
             for (p, size, name) in &list {
                 let sel = pick.as_ref() == Some(p);
                 if ui.selectable_label(sel, format!("{name}   {}", job::human(*size))).clicked() {

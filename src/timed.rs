@@ -258,7 +258,7 @@ pub fn editor(ui: &mut egui::Ui, s: &mut Snippet, hosts: &[Host]) {
                 n => format!("{n} servers"),
             };
             crate::ui::menu_button(ui, format!("{text}  {}", icon::CARET_DOWN), |ui| {
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                crate::ui::list(240.0).show(ui, |ui| {
                     for h in hosts {
                         let mut on = s.timer.hosts.contains(&h.id);
                         if ui.checkbox(&mut on, h.display_name()).changed() {
@@ -369,7 +369,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 };
                 egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().id_salt(("timed-out", &k)).max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
+                    crate::ui::list(160.0).id_salt(("timed-out", &k)).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         for (color, text) in shown.iter().take(400) {
                             ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0).color(*color)).wrap());
