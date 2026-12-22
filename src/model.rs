@@ -900,6 +900,7 @@ pub struct AppDef {
     pub branch: String,
     pub preview_of: String,
     pub remove_at: i64,
+    #[serde(default = "yes")]
     pub listen_everywhere: bool,
 }
 
@@ -1560,8 +1561,43 @@ fn blocked_for_agents(v: &Vault, p: &std::path::Path) -> bool {
     v.settings.agent.blocked_folders.iter().any(|b| comparable(PathBuf::from(b)) == comparable(p.to_path_buf()))
 }
 
+pub fn clean_remote(p: &str) -> String {
+    let p = p.trim();
+    let mut rooted = p.starts_with('/');
+    let mut parts: Vec<&str> = vec![];
+    for part in p.split('/') {
+        match (part, parts.last().copied()) {
+            ("" | ".", _) => {}
+            ("..", Some("~")) => {
+                rooted = true;
+                parts = vec!["home"];
+            }
+            ("..", None) if rooted => {}
+            ("..", None | Some("..")) => parts.push(".."),
+            ("..", Some(_)) => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    match (rooted, parts.is_empty()) {
+        (true, _) => format!("/{}", parts.join("/")),
+        (false, true) => ".".into(),
+        (false, false) => parts.join("/"),
+    }
+}
+
+pub fn holds_secrets(p: &str) -> bool {
+    let clean = clean_remote(p).to_lowercase();
+    let someones_home = |root: &str| clean.strip_prefix(root).is_some_and(|r| !r.contains('/'));
+    remote_private(&clean)
+        || matches!(clean.as_str(), "." | "~" | "/" | "/root" | "/home" | "/users" | "/etc" | "/etc/ssl" | "/etc/ssh")
+        || ["/home/", "/users/", "../"].iter().any(|r| someones_home(r))
+        || matches!(clean.rsplit('/').next(), Some(".." | ".config" | ".docker"))
+}
+
 pub fn remote_private(p: &str) -> bool {
-    let p = p.trim().trim_end_matches('/').to_lowercase();
+    let p = clean_remote(p).to_lowercase();
     let parts: Vec<&str> = p.split('/').collect();
     let name = parts.last().copied().unwrap_or_default();
     let open = |ends: &[&str]| ends.iter().any(|e| name.ends_with(e));

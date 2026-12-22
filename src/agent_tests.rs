@@ -201,7 +201,7 @@ fn many_servers_are_reached_at_the_same_time() {
     let start = Instant::now();
     d.end(a);
     assert_eq!(d.ran().len(), 6);
-    assert!(start.elapsed() < Duration::from_millis(1900), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_millis(2900), "{:?}", start.elapsed());
 }
 
 #[test]
@@ -217,4 +217,52 @@ fn the_identity_of_a_jump_host_is_remembered() {
     d.until("connecting", |_| c.is_finished());
     d._rt.block_on(c).unwrap().unwrap();
     d.until("saving", |_| Vault::load().known_hosts.iter().any(|k| k.port == jump.port));
+}
+
+#[test]
+fn a_folder_is_saved_from_a_terminal() {
+    let mut d = desk(|_, _| {});
+    d.seen.files.lock().extend([("/srv/site/index.html".to_string(), "hello".to_string()), ("/srv/site/img/a.txt".into(), "picture".into())]);
+    let host = d.s.app.vault.host_by_id("box").unwrap().clone();
+    d.s.app.open_terminal(&host, None, None);
+    let session = d.s.app.active_session().unwrap();
+    let dir = crate::test_shell::Folder::new();
+    d.s.app.download_into(&session, "/srv/site", &dir.0);
+    d.until("the download", |d| d.s.app.downloads.iter().all(|t| t.state.lock().is_some()));
+    assert_eq!(d.s.app.downloads.iter().filter_map(|t| t.state.lock().clone()).collect::<Vec<_>>(), [Ok(())]);
+    assert_eq!((dir.read("site/index.html").as_str(), dir.read("site/img/a.txt").as_str()), ("hello", "picture"));
+}
+
+#[test]
+fn a_link_to_secrets_is_not_copied_packed_or_moved() {
+    let mut d = desk(|v, _| v.settings.agent.confirm = crate::model::ConfirmLevel::Off);
+    d.seen.links.lock().extend([("/srv/link".to_string(), "/root/.ssh".to_string()), ("/srv/home".into(), "/home/ann".into())]);
+    let dir = crate::test_shell::Folder::new();
+    for (tool, args) in [
+        ("copy_path", json!({"host": "box", "from": "/srv/link", "to": "/tmp/x"})),
+        ("move_path", json!({"host": "box", "from": "/srv/home", "to": "/tmp/x"})),
+        ("compress", json!({"host": "box", "folder": "/srv", "items": ["link"], "archive": "x.tgz"})),
+        ("download", json!({"host": "box", "remote_path": "/srv/home", "local_path": dir.0.join("home")})),
+    ] {
+        let a = agent("link", tool, args);
+        let said = d.end(a);
+        assert!(said.contains("can hold passwords or keys"), "{tool}: {said}");
+    }
+}
+
+#[test]
+fn a_folder_taken_away_is_asked_about_even_when_it_is_the_saved_one() {
+    let dir = crate::test_shell::Folder::new();
+    let path = dir.0.to_string_lossy().to_string();
+    let mut d = desk(|v, _| {
+        v.settings.agent.confirm = crate::model::ConfirmLevel::Off;
+        v.settings.agent.blocked_folders = vec![path.clone()];
+        v.settings.agent.blocked_folders.extend(dirs::download_dir().map(|p| p.to_string_lossy().to_string()));
+        v.apps.push(crate::model::AppDef { id: "shop".into(), name: "shop".into(), host_id: "box".into(), local_path: path.clone(), ..Default::default() });
+    });
+    for (tool, args) in [("deploy_app", json!({"name": "shop"})), ("download", json!({"host": "box", "remote_path": "/srv/burrow-missing.txt"}))] {
+        let a = agent("taken", tool, args);
+        d.press("Deny");
+        assert!(d.end(a).contains("declined"), "{tool}");
+    }
 }

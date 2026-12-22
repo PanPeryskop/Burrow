@@ -108,13 +108,17 @@ impl App {
     }
 
     pub fn download_from(&mut self, s: &crate::ssh::TermSession, name: &str) {
+        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
+        self.download_into(s, name, &dir);
+    }
+
+    pub fn download_into(&mut self, s: &crate::ssh::TermSession, name: &str, dir: &std::path::Path) {
         let host = self.saved_host(s);
         let remote = remote_path(s.cwd().as_deref(), name);
         let Some(file) = local_name(name) else {
             self.toast(format!("{name} is not a file name Burrow can save"), false);
             return;
         };
-        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
         let mut local = dir.join(&file);
         let mut n = 1;
         while local.exists() {
@@ -128,7 +132,7 @@ impl App {
         self.shared.rt.spawn(async move {
             let work = async {
                 let (conn, _) = crate::ssh::open_sftp(&host, &vault).await?;
-                crate::transfer::download_file(&conn, &remote, &local, &prog).await
+                crate::transfer::download(&conn, &remote, &local, &prog).await
             };
             let stopped = async {
                 while !prog.cancel.load(std::sync::atomic::Ordering::Relaxed) {

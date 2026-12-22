@@ -1,3 +1,5 @@
+use crate::model::clean_remote;
+
 const WRAPPERS: &[(&str, &str)] = &[
     ("sudo", "ugpCcDRrtTU"),
     ("doas", "uC"),
@@ -35,7 +37,13 @@ const SYSTEM_FILE: &str = "Overwrites an important system file";
 const ACCESS_FILE: &str = "Changes who can log in or what runs by itself";
 const MAX_DEPTH: usize = 6;
 
+fn key_file(path: &str) -> bool {
+    KEY_FILES.contains(&clean_remote(path).as_str())
+}
+
 fn grants_access(path: &str) -> bool {
+    let path = clean_remote(path);
+    let path = path.as_str();
     ACCESS_FILES.contains(&path) || ACCESS_FOLDERS.iter().any(|f| path.starts_with(f)) || path.ends_with(".ssh/authorized_keys")
 }
 
@@ -43,7 +51,7 @@ fn file_reason(path: &str, append: bool) -> Option<&'static str> {
     if grants_access(path) {
         Some(ACCESS_FILE)
     } else {
-        (!append && KEY_FILES.contains(&path)).then_some(SYSTEM_FILE)
+        (!append && key_file(path)).then_some(SYSTEM_FILE)
     }
 }
 
@@ -173,8 +181,9 @@ fn has_long(args: &[String], names: &[&str]) -> bool {
 
 fn wide_target(args: &[String]) -> bool {
     args.iter().filter(|a| !a.starts_with('-')).any(|a| {
-        let t = a.trim_end_matches('/');
-        matches!(t, "" | "/" | "~" | "*" | "." | ".." | "/*" | "~/*" | "$HOME" | "${HOME}")
+        let clean = clean_remote(a);
+        let t = clean.strip_suffix("/*").unwrap_or(&clean);
+        matches!(t, "" | "/" | "~" | "*" | "." | ".." | "$HOME" | "${HOME}")
             || matches!(t, "/etc" | "/usr" | "/var" | "/home" | "/root" | "/boot" | "/bin" | "/sbin" | "/lib" | "/opt" | "/srv")
     })
 }
@@ -255,7 +264,7 @@ fn check_words(w: &[String], out: &mut Vec<&'static str>) {
             out.push(r);
         }
     };
-    let system_file = args.iter().any(|a| KEY_FILES.contains(&a.as_str()) || grants_access(a));
+    let system_file = args.iter().any(|a| key_file(a) || grants_access(a));
     match cmd {
         "rm" => {
             if system_file {
@@ -548,6 +557,24 @@ mod tests {
 
     fn risky(s: &str) -> bool {
         !check(s).is_empty()
+    }
+
+    #[test]
+    fn a_path_written_in_another_way_is_the_same_path() {
+        for (odd, plain) in [
+            ("rm -rf /etc/.", "rm -rf /etc"),
+            ("rm -rf //", "rm -rf /"),
+            ("rm -rf /home/../", "rm -rf /"),
+            ("rm -rf /srv/app/..", "rm -rf /srv"),
+            ("rm -rf ./..", "rm -rf .."),
+            ("chmod -R 700 /etc/*", "chmod -R 700 /etc"),
+            ("tee /etc//passwd", "tee /etc/passwd"),
+            ("cp x /etc/./shadow", "cp x /etc/shadow"),
+            ("echo x >> /home/ann/.ssh/../.ssh/authorized_keys", "echo x >> /home/ann/.ssh/authorized_keys"),
+        ] {
+            assert!(risky(plain));
+            assert_eq!(check(odd), check(plain), "{odd}");
+        }
     }
 
     #[test]

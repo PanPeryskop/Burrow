@@ -385,17 +385,20 @@ fn seconds(a: &Value) -> u64 {
 
 fn secret_in(name: &str, a: &Value) -> Option<String> {
     let private = |k: &str| a[k].as_str().filter(|p| model::remote_private(p)).map(String::from);
-    let whole = |k: &str| {
-        a[k].as_str().map(|p| p.trim().trim_end_matches('/')).filter(|p| matches!(*p, "" | "." | "~" | "/root" | "/home" | "/etc") || p.strip_prefix("/home/").is_some_and(|r| !r.contains('/'))).map(|p| if p.is_empty() { "/".into() } else { p.to_string() })
-    };
+    let holds = |k: &str| a[k].as_str().filter(|p| model::holds_secrets(p)).map(String::from);
     match name {
         "read_file" => private("path"),
-        "download" => private("remote_path").or_else(|| whole("remote_path")),
-        "copy_path" | "move_path" => private("from"),
-        "compress" => private("folder").or_else(|| str_list(a, "items").into_iter().find(|p| model::remote_private(p))),
+        "download" => holds("remote_path"),
+        "copy_path" | "move_path" => holds("from"),
+        "compress" => packed(a).into_iter().find(|p| model::holds_secrets(p)),
         "search_files" if !a["contains"].as_str().unwrap_or("").is_empty() => private("folder").or_else(|| private("name_pattern")),
         _ => commands_in(name, a).iter().flat_map(|c| c.split(|c: char| c.is_whitespace() || "\"'`;|&<>()=:,{}".contains(c)).map(String::from).collect::<Vec<_>>()).find(|w| model::remote_private(w)),
     }
+}
+
+fn packed(a: &Value) -> Vec<String> {
+    let folder = a["folder"].as_str().unwrap_or("");
+    str_list(a, "items").into_iter().map(|i| if i.starts_with(['/', '~']) { i } else { ssh::join_remote(folder, &i) }).collect()
 }
 
 fn pinned(v: &Vault, name: &str, a: &Value) -> Result<Value> {
@@ -774,13 +777,19 @@ impl Mcp {
     }
 
     fn local_warning(&self, v: &Vault, name: &str, a: &Value) -> Result<Option<String>> {
-        let path = match name {
-            "upload" | "sync_folder" | "download" => opt(a, "local_path"),
-            "deploy_app" => opt(a, "local_path"),
+        if !matches!(name, "upload" | "sync_folder" | "download" | "deploy_app") {
+            return Ok(None);
+        }
+        let given = opt(a, "local_path").filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+        let usual = || match name {
+            "deploy_app" => a["name"].as_str().and_then(|n| v.find_app(n)).map(|app| app.local_path.clone()).filter(|p| !p.is_empty()).map(std::path::PathBuf::from),
+            "download" => dirs::download_dir(),
             _ => None,
         };
-        let Some(path) = path.filter(|p| !p.is_empty()) else { return Ok(None) };
-        match model::agent_local_access(v, std::path::Path::new(&path), self.folder.as_deref(), dirs::home_dir().as_deref()) {
+        let chosen = given.is_some();
+        let Some(path) = given.or_else(usual) else { return Ok(None) };
+        match model::agent_local_access(v, &path, self.folder.as_deref(), dirs::home_dir().as_deref()) {
+            model::LocalAccess::Never(why) if !chosen => Ok(Some(why)),
             model::LocalAccess::Allowed => Ok(None),
             model::LocalAccess::Ask(why) => Ok(Some(why)),
             model::LocalAccess::Never(why) => bail!("{why}"),
@@ -824,8 +833,20 @@ impl Mcp {
     }
 
     fn no_hidden_secret(&self, v: &Vault, asked: &str, real: &str) -> Result<()> {
-        if !v.settings.agent.allow_secrets && model::remote_private(real) && !model::remote_private(asked) {
+        if !v.settings.agent.allow_secrets && !real.is_empty() && model::holds_secrets(real) && !model::holds_secrets(asked) {
             bail!("{asked} leads to {real}, which can hold passwords or keys. Ask for {real} directly, then the user can decide.");
+        }
+        Ok(())
+    }
+
+    async fn no_hidden_secrets(&mut self, v: &Vault, host: &Host, asked: &[String]) -> Result<()> {
+        if v.settings.agent.allow_secrets {
+            return Ok(());
+        }
+        let Ok(c) = self.sftp(host, v).await else { return Ok(()) };
+        for path in asked {
+            let real = c.sftp.canonicalize(path.clone()).await.unwrap_or_default();
+            self.no_hidden_secret(v, path, &real)?;
         }
         Ok(())
     }
@@ -1885,12 +1906,14 @@ impl Mcp {
             }
             "move_path" => {
                 let h = self.host(v, arg(a, "host")?)?;
+                self.no_hidden_secrets(v, &h, &[arg(a, "from")?.to_string()]).await?;
                 let c = self.sftp(&h, v).await?;
                 c.sftp.rename(arg(a, "from")?.to_string(), arg(a, "to")?.to_string()).await.map_err(|e| anyhow!("Move failed: {e}"))?;
                 Ok(json!({"moved_to": arg(a, "to")?}))
             }
             "copy_path" => {
                 let h = self.host(v, arg(a, "host")?)?;
+                self.no_hidden_secrets(v, &h, &[arg(a, "from")?.to_string()]).await?;
                 self.sh_ok(&h, v, &format!("cp -a -- {} {}", q(arg(a, "from")?), q(arg(a, "to")?))).await?;
                 Ok(json!({"copied_to": arg(a, "to")?}))
             }
@@ -1900,6 +1923,7 @@ impl Mcp {
                 if items.is_empty() {
                     bail!("items is required");
                 }
+                self.no_hidden_secrets(v, &h, &packed(a)).await?;
                 let archive = arg(a, "archive")?.to_string();
                 let low = archive.to_lowercase();
                 let zip = !(low.ends_with(".tar.gz") || low.ends_with(".tgz"));
@@ -2117,6 +2141,16 @@ mod tests {
             assert!(secret_in("download", &json!({"remote_path": p})).is_some(), "{p}");
         }
         assert!(secret_in("download", &json!({"remote_path": "/srv/app"})).is_none());
+        for p in ["/root/.", "/home//ann", "~/.", "~/", "/home/ann/..", "/home/ann/x/..", "/srv/../root", "./", "..", "../ann", "/etc/./", "//", "/root/.config", "~/.docker"] {
+            assert!(secret_in("download", &json!({"remote_path": p})).is_some(), "{p}");
+            assert!(secret_in("copy_path", &json!({"from": p, "to": "/tmp/x"})).is_some(), "copy {p}");
+            assert!(secret_in("move_path", &json!({"from": p, "to": "/tmp/x"})).is_some(), "move {p}");
+            assert!(secret_in("compress", &json!({"folder": "/srv", "items": [p], "archive": "x.zip"})).is_some() || !p.starts_with(['/', '~']), "compress {p}");
+        }
+        assert!(secret_in("compress", &json!({"folder": "/home", "items": ["ann"], "archive": "x.zip"})).is_some());
+        assert!(secret_in("compress", &json!({"folder": "/etc", "items": ["ssl/./private"], "archive": "x.zip"})).is_some());
+        assert!(secret_in("compress", &json!({"folder": "/home/ann", "items": ["site"], "archive": "x.zip"})).is_none());
+        assert!(secret_in("copy_path", &json!({"from": "/srv/app", "to": "/tmp/x"})).is_none());
         assert!(secret_in("read_file", &json!({"path": "/srv/app/.env"})).is_some());
         assert!(secret_in("copy_path", &json!({"from": "/home/ann/.ssh/id_rsa", "to": "/tmp/x"})).is_some());
     }
