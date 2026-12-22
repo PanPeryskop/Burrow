@@ -338,9 +338,10 @@ pub fn files(dir: &Path) -> Vec<(PathBuf, u64, String)> {
     v
 }
 
-pub fn prune(dir: &Path, keep: u32) {
+pub fn prune(dir: &Path, keep: u32, wanted: Option<&Path>) {
     let (safety, normal): (Vec<_>, Vec<_>) = files(dir).into_iter().partition(|f| f.2.contains(SAFETY));
-    for (p, _, _) in normal.into_iter().skip(keep.max(1) as usize).chain(safety.into_iter().skip(3)) {
+    let old = normal.into_iter().skip(keep.max(1) as usize).chain(safety.into_iter().skip(3));
+    for (p, _, _) in old.filter(|f| Some(f.0.as_path()) != wanted) {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -349,10 +350,10 @@ const SAFETY: &str = "_before-restore";
 
 static COPYING: Mutex<Vec<String>> = Mutex::new(vec![]);
 
-struct Copying(String);
+pub struct Copying(String);
 
 impl Copying {
-    fn start(id: &str) -> Result<Copying> {
+    pub fn start(id: &str) -> Result<Copying> {
         let mut all = COPYING.lock();
         if all.iter().any(|x| x == id) {
             bail!("This backup is running already. Try again when it ends.");
@@ -379,7 +380,15 @@ fn remove_unfinished(dir: &Path, idle: Duration) {
     }
 }
 
-async fn copy_now(job: &BackupJob, host: &Host, vault: &Vault, mark: &str) -> Result<u64> {
+struct Unfinished(PathBuf);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn copy_now(job: &BackupJob, host: &Host, vault: &Vault, mark: &str, wanted: Option<&Path>) -> Result<u64> {
     let dir = folder(vault, job);
     std::fs::create_dir_all(&dir).map_err(|e| anyhow!("Cannot create {}: {e}", dir.display()))?;
     crate::secure::restrict_dir(&dir);
@@ -393,15 +402,16 @@ async fn copy_now(job: &BackupJob, host: &Host, vault: &Vault, mark: &str) -> Re
     let name = format!("{stamp}{mark}.{}{}", ext(job.kind), if vault.backup_lock.on { sealed::EXT } else { "" });
     let fin = dir.join(&name);
     let part = dir.join(format!("{name}.part"));
+    let _unfinished = Unfinished(part.clone());
     let c = job::connect(host, vault).await?;
     let n = dump_to(&c.handle, &cmd, &part, job.kind, &vault.backup_lock).await?;
     std::fs::rename(&part, &fin)?;
-    prune(&dir, job.keep);
+    prune(&dir, job.keep, wanted);
     Ok(std::fs::metadata(&fin).map(|m| m.len()).unwrap_or(n))
 }
 
 pub async fn run(job: BackupJob, host: Host, vault: Vault) -> Result<String> {
-    let size = copy_now(&job, &host, &vault, "").await?;
+    let size = copy_now(&job, &host, &vault, "", None).await?;
     Ok(format!("Saved{} and checked, {}", if vault.backup_lock.on { ", encrypted" } else { "" }, job::human(size)))
 }
 
@@ -429,7 +439,7 @@ pub async fn restore(job: BackupJob, host: Host, vault: Vault, file: PathBuf, sa
     let (path, kind, keys) = (file.clone(), job.kind, vault.backup_lock.keys.clone());
     tokio::task::spawn_blocking(move || verify(&path, kind, &keys)).await??;
     if safety {
-        copy_now(&job, &host, &vault, SAFETY).await.map_err(|e| anyhow!("Nothing was restored, because the safety copy failed: {e}. Untick it to restore anyway."))?;
+        copy_now(&job, &host, &vault, SAFETY, Some(&file)).await.map_err(|e| anyhow!("Nothing was restored, because the safety copy failed: {e}. Untick it to restore anyway."))?;
     }
     let c = job::connect(&host, &vault).await?;
     feed_from(&c.handle, &cmd, &file, job.kind == BackupKind::Mysql, &vault.backup_lock.keys).await?;
@@ -478,7 +488,6 @@ pub fn start(app: &mut App, job: &BackupJob, scheduled: bool) {
     let mut stopped = st.stop.subscribe();
     let (running, done, ctx, vault, job) = (st.running.clone(), st.done.clone(), app.shared.ctx.clone(), app.vault.clone(), job.clone());
     app.shared.rt.spawn(async move {
-        let dir = folder(&vault, &job);
         let work = run(job.clone(), host, vault);
         let work = async move { if scheduled { crate::ssh::quietly(work).await } else { work.await } };
         let r = tokio::select! {
@@ -487,10 +496,7 @@ pub fn start(app: &mut App, job: &BackupJob, scheduled: bool) {
         };
         let (ok, note) = match r {
             Ok(n) => (true, n),
-            Err(e) => {
-                remove_unfinished(&dir, Duration::ZERO);
-                (false, e.to_string())
-            }
+            Err(e) => (false, e.to_string()),
         };
         running.lock().remove(&job.id);
         done.lock().push(Finished { id: job.id.clone(), ok, note, scheduled });
@@ -1069,11 +1075,23 @@ mod tests {
         for d in ["2026-01-01_000000.dump", "2026-01-02_000000.dump", "2026-01-03_000000.dump", "notes.txt"] {
             std::fs::write(dir.join(d), b"x").unwrap();
         }
-        prune(&dir, 2);
+        prune(&dir, 2, None);
         let left: Vec<String> = files(&dir).into_iter().map(|f| f.2).collect();
         assert_eq!(left, ["2026-01-03_000000.dump", "2026-01-02_000000.dump"]);
         assert!(dir.join("notes.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_copy_being_restored_is_never_cleaned_up() {
+        let dir = crate::test_shell::Folder::new();
+        let names = ["2026-01-01_000000.dump", "2026-01-02_000000.dump", "2026-01-01_000000_before-restore.dump", "2026-01-02_000000_before-restore.dump", "2026-01-03_000000_before-restore.dump", "2026-01-04_000000_before-restore.dump"];
+        for wanted in [names[0], names[2]] {
+            names.iter().for_each(|n| dir.write(n, "x"));
+            prune(&dir.0, 1, Some(&dir.0.join(wanted)));
+            assert!(dir.has(wanted), "{wanted}");
+            assert_eq!(files(&dir.0).len(), 5);
+        }
     }
 
     #[test]
