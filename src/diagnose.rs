@@ -141,9 +141,9 @@ mod tests {
 
     #[tokio::test]
     async fn finds_closed_ports() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
+        let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        held.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+        let port = held.local_addr().unwrap().as_socket().unwrap().port();
         let h = Host { address: "127.0.0.1".into(), port, ..Default::default() };
         let v = probe(h).await;
         assert!(v[0].text.contains("nothing listens"), "{v:?}");
