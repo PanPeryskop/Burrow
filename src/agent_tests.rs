@@ -271,7 +271,7 @@ fn a_folder_taken_away_is_asked_about_even_when_it_is_the_saved_one() {
     let mut d = desk(|v, _| {
         v.settings.agent.confirm = crate::model::ConfirmLevel::Off;
         v.settings.agent.blocked_folders = vec![path.clone()];
-        v.settings.agent.blocked_folders.extend(dirs::download_dir().map(|p| p.to_string_lossy().to_string()));
+        v.settings.agent.blocked_folders.push(crate::model::agent_downloads().to_string_lossy().to_string());
         v.apps.push(crate::model::AppDef { id: "shop".into(), name: "shop".into(), host_id: "box".into(), local_path: path.clone(), ..Default::default() });
     });
     for (tool, args) in [("deploy_app", json!({"name": "shop"})), ("download", json!({"host": "box", "remote_path": "/srv/burrow-missing.txt"}))] {

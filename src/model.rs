@@ -1532,9 +1532,13 @@ pub enum LocalAccess {
 const PRIVATE_NAMES: [&str; 26] = [".npmrc", ".pypirc", ".gitconfig", ".vault-token", ".mozilla", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".ssh", ".aws", ".gnupg", ".kube", ".azure", ".password-store", "gcloud", "keychains", "keyrings", ".netrc", "_netrc", ".git-credentials", ".pgpass"];
 const PRIVATE_PATHS: [&str; 22] = ["/.config/gh/", "/.config/git/", "/.config/fish/", "/.config/rclone/", "/.config/powershell/", "/documents/powershell/", "/documents/windowspowershell/", "/.cargo/credentials", "/google/chrome/", "/google-chrome", "/chromium/", "/bravesoftware/", "/microsoft/edge/", "/mozilla/firefox/", "/application support/firefox/", "/opera software/", "/start menu/programs/startup", "/.config/autostart", "/library/launchagents", "/microsoft/credentials", "/microsoft/protect", "/.docker/config.json"];
 
+pub fn agent_downloads() -> PathBuf {
+    dirs::download_dir().unwrap_or_else(std::env::temp_dir)
+}
+
 pub fn agent_folders(v: &Vault) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = v.settings.agent.folders.iter().chain(&v.settings.agent_chat.recent_folders).chain([&v.settings.agent_chat.folder]).chain(v.apps.iter().map(|a| &a.local_path)).filter(|p| !p.trim().is_empty()).map(PathBuf::from).collect();
-    out.extend(dirs::download_dir());
+    out.push(agent_downloads());
     out.push(std::env::temp_dir());
     out.retain(|p| !blocked_for_agents(v, p) || v.settings.agent.folders.iter().any(|f| std::path::Path::new(f) == p));
     out

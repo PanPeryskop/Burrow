@@ -783,7 +783,7 @@ impl Mcp {
         let given = opt(a, "local_path").filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
         let usual = || match name {
             "deploy_app" => a["name"].as_str().and_then(|n| v.find_app(n)).map(|app| app.local_path.clone()).filter(|p| !p.is_empty()).map(std::path::PathBuf::from),
-            "download" => dirs::download_dir(),
+            "download" => Some(model::agent_downloads()),
             _ => None,
         };
         let chosen = given.is_some();
@@ -1879,7 +1879,7 @@ impl Mcp {
                 let name = remote.trim_end_matches('/').rsplit('/').next().unwrap_or("download").to_string();
                 let mut local = match opt(a, "local_path").filter(|s| !s.is_empty()) {
                     Some(p) => std::path::PathBuf::from(p),
-                    None => dirs::download_dir().unwrap_or_else(std::env::temp_dir),
+                    None => model::agent_downloads(),
                 };
                 if local.is_dir() {
                     local = local.join(ssh::safe_local_name(&name)?);
