@@ -115,7 +115,10 @@ fn check_of(key: &Key) -> String {
 }
 
 pub fn stretch(password: &str, salt: &[u8], memory: u32, rounds: u32) -> Result<Key> {
-    let params = argon2::Params::new(memory.min(1024 * 1024), rounds.min(20), 1, Some(32)).map_err(|e| anyhow!("{e}"))?;
+    if !(MEMORY / 4..=MEMORY * 4).contains(&memory) || !(1..=ROUNDS * 4).contains(&rounds) {
+        bail!("the file is damaged, or it comes from a newer Burrow");
+    }
+    let params = argon2::Params::new(memory, rounds, 1, Some(32)).map_err(|e| anyhow!("{e}"))?;
     let mut out = [0u8; 32];
     argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params).hash_password_into(password.as_bytes(), salt, &mut out).map_err(|e| anyhow!("{e}"))?;
     Ok(out)

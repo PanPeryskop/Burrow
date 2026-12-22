@@ -530,6 +530,16 @@ mod tests {
     }
 
     #[test]
+    fn a_file_cannot_demand_a_lot_of_memory_or_time() {
+        for (field, value) in [("memory", 1024 * 1024), ("rounds", 20), ("memory", 0)] {
+            let mut file: serde_json::Value = serde_json::from_slice(&seal(&Contents::default(), "correct horse").unwrap()).unwrap();
+            file[field] = value.into();
+            let e = open(&serde_json::to_vec(&file).unwrap(), "correct horse").map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains("damaged") && !e.contains("password"), "{field} {value}: {e}");
+        }
+    }
+
+    #[test]
     fn exports_only_chosen_servers() {
         let v = Vault {
             hosts: vec![
