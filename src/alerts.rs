@@ -121,12 +121,39 @@ fn settled(mut now: Vec<Problem>, before: &[Problem]) -> Vec<Problem> {
     now
 }
 
-fn without_own_outage(found: Vec<Problem>, before: &[Problem], online: bool) -> Vec<Problem> {
+fn own_network(address: &str, port: u16) -> bool {
+    use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+    let private = |ip: IpAddr| match ip.to_canonical() {
+        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local() || a.octets()[0] == 100 && (64..128).contains(&a.octets()[1]),
+        IpAddr::V6(a) => a.is_loopback() || matches!(a.segments()[0] & 0xfe00, 0xfc00 | 0xfe00),
+    };
+    let reached = |to: std::net::SocketAddr| {
+        let here = if to.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let from = UdpSocket::bind(here).and_then(|s| s.connect(to).and_then(|_| s.local_addr()));
+        from.is_ok_and(|a| !a.ip().is_loopback() || to.ip().is_loopback())
+    };
+    (address.trim(), port).to_socket_addrs().is_ok_and(|mut all| all.any(|a| private(a.ip()) && reached(a)))
+}
+
+fn first_hop<'a>(v: &'a Vault, host: &'a Host) -> &'a Host {
+    let mut h = host;
+    for _ in 0..3 {
+        match v.host_by_id(&h.jump_host).or_else(|| v.find_host(&h.jump_host)).filter(|_| !h.jump_host.trim().is_empty()) {
+            Some(j) => h = j,
+            None => break,
+        }
+    }
+    h
+}
+
+fn without_own_outage(found: Vec<Problem>, before: &[Problem], online: bool, near: &[String]) -> Vec<Problem> {
     if online {
         return found;
     }
-    let mut now: Vec<Problem> = before.iter().filter(|p| p.key != "offline").cloned().collect();
-    now.push(Problem { key: "offline".into(), text: "This computer seems to have no internet, so nothing could be checked".into(), near: false });
+    let mut now: Vec<Problem> = found.into_iter().filter(|p| p.key.strip_prefix("down:").is_some_and(|id| near.iter().any(|n| n == id))).collect();
+    let kept: Vec<Problem> = before.iter().filter(|b| b.key != "offline" && !now.iter().any(|p| p.key == b.key)).cloned().collect();
+    now.extend(kept);
+    now.push(Problem { key: "offline".into(), text: "This computer seems to have no internet, so servers and sites outside your network could not be checked".into(), near: false });
     now
 }
 
@@ -185,8 +212,14 @@ pub async fn check_all(v: &Vault, certs: bool, before: &[Problem]) -> Vec<Proble
     let down = out.iter().filter(|p| p.key.starts_with("down:")).count();
     let closed = out.iter().any(|p| p.key.starts_with("app:")) && hosts == 0;
     if closed || hosts > 0 && down == hosts {
-        let reached = tokio::task::spawn_blocking(online).await.unwrap_or(true);
-        out = without_own_outage(out, before, reached);
+        let hops: Vec<(String, String, u16)> = v.hosts.iter().map(|h| (h.id.clone(), first_hop(v, h))).map(|(id, h)| (id, h.address.clone(), h.port)).collect();
+        let (reached, near) = tokio::task::spawn_blocking(move || match online() {
+            true => (true, vec![]),
+            false => (false, hops.into_iter().filter(|(_, address, port)| own_network(address, *port)).map(|(id, _, _)| id).collect()),
+        })
+        .await
+        .unwrap_or((true, vec![]));
+        out = without_own_outage(out, before, reached, &near);
     }
     let sites: Vec<String> = out.iter().filter_map(|p| p.key.strip_prefix("app:").map(String::from)).collect();
     out.retain(|p| !(p.text.contains(UNCHECKED) && p.key.strip_prefix("cert:").is_some_and(|d| sites.iter().any(|s| s == d))));
@@ -460,14 +493,25 @@ mod tests {
     }
 
     #[test]
+    fn servers_in_the_own_network_are_reported_without_internet() {
+        let p = |k: &str| Problem { key: k.into(), text: format!("{k} does not answer"), near: false };
+        let own = |now: &[Problem]| now.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+        let now = without_own_outage(vec![p("down:nas"), p("down:web"), p("app:x.com")], &[], false, &["nas".into()]);
+        assert_eq!(own(&now), ["down:nas", "offline"]);
+        assert!(own_network("127.0.0.1", 22));
+        assert!(!own_network("203.0.113.5", 22));
+        assert!(!own_network("no-such-name.invalid", 22));
+    }
+
+    #[test]
     fn no_internet_here_is_one_problem_not_many() {
         let p = |k: &str| Problem { key: k.into(), text: format!("{k} does not answer"), near: false };
         let before = [p("down:b")];
-        let now = without_own_outage(vec![p("down:a"), p("down:b"), p("app:x.com"), p("cert:y.com")], &before, false);
+        let now = without_own_outage(vec![p("down:a"), p("down:b"), p("app:x.com"), p("cert:y.com")], &before, false, &[]);
         let keys: Vec<&str> = now.iter().map(|p| p.key.as_str()).collect();
         assert_eq!(keys, ["down:b", "offline"]);
         assert!(news(&before, &now).1.is_empty());
-        assert_eq!(without_own_outage(vec![p("down:a")], &[], true), [p("down:a")]);
+        assert_eq!(without_own_outage(vec![p("down:a")], &[], true, &[]), [p("down:a")]);
     }
 
     #[test]
