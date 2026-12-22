@@ -11,7 +11,7 @@
 - Jump hosts have their identity saved and checked, like every other server.
 - When a team changes the address of a server, your saved password is no longer sent there.
 - Exports need a password of at least 12 characters and are harder to guess.
-- Python apps listen only on the server itself, unless you choose otherwise.
+- New Python apps listen only on the server itself, unless you choose otherwise. Apps you already have stay as they were.
 - Deploys and rollbacks on production ask first.
 
 ### Fixes
@@ -22,7 +22,7 @@
 - Unpacking an archive never replaces your files.
 - Undo stops when someone changed the same thing later, and undoes the server before your saved data.
 - Syncing keeps both changes when two computers edit different things about one server.
-- Alerts stay quiet when your own internet is down, and don't repeat for a disk that hovers around the limit.
+- Alerts about servers on the internet stay quiet when your own internet is down, and alerts don't repeat for a disk that hovers around the limit.
 - The end of a command's output is no longer cut off, and one failed connection no longer ends a tunnel.
 - Restoring a PostgreSQL backup either works completely or changes nothing.
 
