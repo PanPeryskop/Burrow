@@ -102,3 +102,37 @@ main = true
 [package.metadata.packager.nsis]
 installer-icon = "assets/icon.ico"
 installer-mode = "currentUser"
+preinstall-section = '''
+Section WaitForFile
+  ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    Return
+  ${EndIf}
+  nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
+  Pop $R0
+  ${If} $R0 = 0
+  ${AndIfNot} ${Silent}
+  ${AndIf} $PassiveMode != 1
+    MessageBox MB_OKCANCEL "$(appRunningOkKill)" IDOK agreed
+    Abort "$(appRunning)"
+    agreed:
+  ${EndIf}
+  ${For} $R1 1 60
+    nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
+    Pop $R0
+    ${If} $R0 = 0
+      nsis_tauri_utils::KillProcess "${MAINBINARYNAME}.exe"
+      Pop $R0
+    ${EndIf}
+    ClearErrors
+    FileOpen $R2 "$INSTDIR\${MAINBINARYNAME}.exe" a
+    ${IfNot} ${Errors}
+      FileClose $R2
+      Return
+    ${EndIf}
+    Sleep 250
+  ${Next}
+  Delete "$INSTDIR\${MAINBINARYNAME}.old"
+  Rename "$INSTDIR\${MAINBINARYNAME}.exe" "$INSTDIR\${MAINBINARYNAME}.old"
+  Delete /REBOOTOK "$INSTDIR\${MAINBINARYNAME}.old"
+SectionEnd
+'''
