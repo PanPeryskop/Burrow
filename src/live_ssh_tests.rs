@@ -239,7 +239,7 @@ fn planned_changes_wait_for_the_user() {
     let test = vault();
     let set = |on: bool| {
         Vault::change(|v| {
-            v.hosts = if on { test.hosts.clone() } else { vec![] };
+            v.hosts = if on { test.hosts.iter().map(|h| Host { agent_access: true, ..h.clone() }).collect() } else { vec![] };
             v.keys = if on { test.keys.clone() } else { vec![] };
             v.known_hosts = vec![];
             v.settings.agent.dry_run = on;
