@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The icon beside the clock shows the Burrow logo. Until now Windows showed an empty default icon.
+- macOS and Linux have the icon too: in the menu bar on macOS, beside the clock on Linux desktops that show such icons. Closing the window keeps everything running there as well. On a desktop without such icons, for example GNOME without the AppIndicator extension, Burrow stays in the taskbar while there is something to do, as before.
+- Only one Burrow runs at a time. Starting it again, also with `burrow` in a console, a link or a `.burrow` file, brings up the window that is already open, even when it waits for the master password.
+- An update waits until the old Burrow has closed instead of stopping with "Error opening file for writing".
+
 ## 1.3.0
 
 - Closing the window keeps Burrow running beside the clock, so tunnels, terminals, scheduled backups and alerts keep working. Until now this happened only with alerts on. On macOS and Linux it stays in the taskbar while a tunnel, scheduled backups or alerts are on. You can turn it off in **Settings > General**.
