@@ -997,6 +997,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(at("b")).unwrap(), "b");
         rename_local(&at("a"), &at("c")).unwrap();
         assert!(matches!(save_local(&at("b"), "new", "other", local_stamp(&at("b")), false), Err(SaveProblem::Changed)));
+        let long = "n".repeat(240);
+        std::fs::write(at(&long), "old").unwrap();
+        assert!(save_local(&at(&long), "new", "old", local_stamp(&at(&long)), false).is_ok());
+        assert_eq!(std::fs::read_to_string(at(&long)).unwrap(), "new");
         assert!(save_local(&at("b"), "new", "other", local_stamp(&at("b")), true).is_ok());
         assert!(copy_into(std::slice::from_ref(&dir), &dir, &Progress::default()).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

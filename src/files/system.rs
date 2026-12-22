@@ -315,11 +315,16 @@ pub(super) fn replace_file(path: &str, data: &[u8]) -> std::io::Result<()> {
     let Ok(real) = std::fs::canonicalize(path) else { return std::fs::write(path, data) };
     let name = real.file_name().unwrap_or_default().to_string_lossy().to_string();
     let staged = real.with_file_name(format!(".{name}.burrow-{}", crate::model::new_id()));
-    let made = std::fs::copy(&real, &staged).and_then(|_| {
+    if let Err(e) = std::fs::copy(&real, &staged) {
+        let _ = std::fs::remove_file(&staged);
+        let full = matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded);
+        return if full { Err(e) } else { std::fs::write(&real, data) };
+    }
+    let made = (|| {
         let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&staged)?;
         f.write_all(data)?;
         f.sync_all()
-    });
+    })();
     if let Err(e) = made {
         let _ = std::fs::remove_file(&staged);
         return Err(e);
