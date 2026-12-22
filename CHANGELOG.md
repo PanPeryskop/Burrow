@@ -28,6 +28,9 @@
 - The safety copy made before a restore no longer pushes out the backup you are restoring.
 - Going back to an older version of an app never picks a newer one.
 - A link to a file on a server opens the file.
+- Questions show everything they are about: all the servers a command runs on, all the lines you paste, and what an AI agent wants to write.
+- Text found in the file editor is marked.
+- The list of databases no longer hides the description under the buttons.
 
 ### Easier
 - On Windows, Burrow keeps watching from an icon beside the clock when you close the window.
