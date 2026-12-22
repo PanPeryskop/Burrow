@@ -124,11 +124,21 @@ pub fn clean_domain(input: &str) -> Option<(String, u16)> {
     ok.then(|| (host.to_lowercase(), port))
 }
 
+fn connect(all: &[std::net::SocketAddr]) -> Result<TcpStream> {
+    let mut why = anyhow!("could not find the server");
+    for addr in all.iter().take(4) {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(8)) {
+            Ok(s) => return Ok(s),
+            Err(e) => why = anyhow!("could not connect: {e}"),
+        }
+    }
+    Err(why)
+}
+
 fn handshake(host: &str, port: u16, config: rustls::ClientConfig) -> Result<rustls::ClientConnection> {
     let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("not a domain name"))?;
     let mut conn = rustls::ClientConnection::new(Arc::new(config), name)?;
-    let addr = (host, port).to_socket_addrs()?.next().ok_or_else(|| anyhow!("could not find {host}"))?;
-    let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(8)).map_err(|e| anyhow!("could not connect: {e}"))?;
+    let mut sock = connect(&(host, port).to_socket_addrs()?.collect::<Vec<_>>())?;
     sock.set_read_timeout(Some(Duration::from_secs(8)))?;
     sock.set_write_timeout(Some(Duration::from_secs(8)))?;
     while conn.is_handshaking() {
@@ -229,6 +239,14 @@ pub fn domains(vault: &crate::model::Vault) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_address_of_a_site_is_tried() {
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert!(connect(&[closed, open.local_addr().unwrap()]).is_ok());
+        assert!(connect(&[closed]).is_err());
+    }
 
     #[test]
     fn reads_domains() {
