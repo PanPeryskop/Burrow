@@ -315,17 +315,8 @@ fn handle(shared: &Arc<Shared>, method: &str, p: &Value) -> Result<Value> {
         "open_link" => {
             let link = crate::links::Link::parse(p["link"].as_str().unwrap_or(""))?;
             shared.requests.lock().push(UiRequest::Link(link, p["trusted"].as_bool() == Some(true)));
-            crate::tray::open_window(&shared.ctx);
-            shared.ctx.request_repaint();
+            crate::tray::press(crate::tray::Act::Open);
             Ok(json!({}))
-        }
-        "show_hidden" => {
-            let shown = crate::tray::hidden();
-            if shown {
-                crate::tray::open_window(&shared.ctx);
-                shared.ctx.request_repaint();
-            }
-            Ok(json!({"shown": shown}))
         }
         _ if closed => Err(anyhow!(LOCKED_TEXT)),
         "agent_call" => Ok(shared.rt.block_on(crate::mcp::call_in_window(p))),
@@ -519,10 +510,6 @@ pub fn refuse_when_locked() -> Result<()> {
         bail!(LOCKED_TEXT);
     }
     Ok(())
-}
-
-pub fn show_hidden_window() -> bool {
-    bridge_call_for("show_hidden", json!({}), Duration::from_secs(3)).is_ok_and(|v| v["shown"].as_bool() == Some(true))
 }
 
 pub fn bridge_call(method: &str, params: Value) -> Result<Value> {

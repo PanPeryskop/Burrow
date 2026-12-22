@@ -631,6 +631,12 @@ impl App {
                 AppEvent::Toast(t, ok) => self.toast(t, ok),
             }
         }
+        for w in crate::instance::wishes() {
+            match w {
+                crate::instance::Wish::File(f) => crate::bundle_page::start_import(self, f),
+                crate::instance::Wish::Link(l, trusted) => crate::links::take(self, l, trusted),
+            }
+        }
         let reqs: Vec<UiRequest> = std::mem::take(&mut *self.shared.requests.lock());
         for r in reqs {
             match r {
@@ -832,6 +838,8 @@ impl App {
     }
 }
 
+const TRAY_NOTE: &str = if cfg!(target_os = "macos") { "It is in the menu bar now. Click its icon to open it or quit." } else { "It is beside the clock now. Click its icon to open it, right-click to quit." };
+
 fn next_look(busy: bool, idle: Duration) -> Duration {
     Duration::from_secs(if busy || idle < Duration::from_secs(10) { 1 } else { 5 })
 }
@@ -854,14 +862,13 @@ fn make_drag_icon() -> Vec<u8> {
 
 impl App {
     fn beside_the_clock(&mut self, ctx: &egui::Context) {
-        use crate::tray::{self, Act};
+        use crate::tray;
         if self.quitting {
             return;
         }
-        tray::place(ctx);
-        let act = tray::pressed();
+        let quit = tray::attend(ctx);
         let wanted = tray::hidden() && (!self.shared.approvals.lock().is_empty() || crate::ask::open());
-        if act == Some(Act::Quit) {
+        if quit {
             let left = self.unfinished();
             if left.is_empty() {
                 tray::remove();
@@ -869,7 +876,7 @@ impl App {
             }
             self.confirm = Some(crate::confirm::Ask::new("Close Burrow?", "These are still open or running:", "Close Burrow", crate::confirm::Act::Quit).items(left));
         }
-        if act.is_some() || wanted {
+        if quit || wanted {
             tray::open_window(ctx);
         }
     }
@@ -891,7 +898,7 @@ impl App {
             None => !self.close_held,
         };
         let closing = !self.quitting && ctx.input(|i| i.viewport().close_requested());
-        let tray = closing && keep && crate::tray::hide();
+        let tray = closing && keep && crate::tray::placed();
         let stays = tray || (closing && keep && hold && self.works_in_background());
         if closing && !stays {
             let left = self.unfinished();
@@ -907,8 +914,11 @@ impl App {
         if closing && stays {
             self.close_held = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(if tray { egui::ViewportCommand::Visible(false) } else { egui::ViewportCommand::Minimized(true) });
+            if !tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             if tray {
+                crate::tray::hide(ctx);
                 self.close_held = false;
             }
             if !std::mem::replace(&mut self.hidden_note, true) {
@@ -917,7 +927,7 @@ impl App {
                     1 => "1 tunnel stays on. ".into(),
                     n => format!("{n} tunnels stay on. "),
                 };
-                let place = if tray { "It is beside the clock now. Click its icon to open it, right-click to quit." } else { "It stays in the taskbar. Close it from the taskbar to quit." };
+                let place = if tray { TRAY_NOTE } else { "It stays in the taskbar. Close it from the taskbar to quit." };
                 crate::alerts::notify("Burrow is still running", &format!("{tunnels}{place}"));
             }
         }

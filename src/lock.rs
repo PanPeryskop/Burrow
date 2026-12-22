@@ -263,6 +263,8 @@ impl eframe::App for Gate {
             } else {
                 app.logic(ctx, frame);
             }
+        } else if crate::tray::attend(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -292,6 +294,7 @@ impl eframe::App for Gate {
         if let Stage::Open(app) = &mut self.stage {
             app.on_exit(gl);
         }
+        crate::tray::remove();
     }
 }
 

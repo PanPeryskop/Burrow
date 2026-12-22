@@ -38,6 +38,7 @@ mod folder_sync;
 mod hello;
 mod history;
 mod imports;
+mod instance;
 mod integrations;
 mod job;
 mod keys;
@@ -134,11 +135,14 @@ fn main() {
 
     if let Some(f) = args.iter().skip(1).find(|a| a.to_lowercase().ends_with(".burrow")) {
         let _ = bundle::OPEN_FILE.set(f.clone());
-    } else if shared::show_hidden_window() {
-        return;
     }
     #[cfg(unix)]
     if args.len() == 1 && cli::leave_console() {
+        return;
+    }
+    let link = links::AT_START.get().map(|(l, trusted)| instance::Wish::Link(l.clone(), *trusted));
+    let file = bundle::OPEN_FILE.get().map(|f| instance::Wish::File(f.into()));
+    if !instance::first(link.or(file).as_ref()) {
         return;
     }
     #[cfg(windows)]
@@ -168,7 +172,6 @@ fn start() -> Result<(), String> {
     }
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
     let r = eframe::run_native("Burrow", options, Box::new(move |cc| Ok(Box::new(lock::Gate::new(&cc.egui_ctx, handle)))));
-    tray::remove();
     drop(rt);
     r.map_err(|e| e.to_string())
 }

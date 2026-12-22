@@ -464,10 +464,12 @@ fn running_card(app: &mut App, ui: &mut egui::Ui) -> bool {
         });
         ui.add_space(6.0);
         changed |= ui.checkbox(&mut s.alerts.keep_running, "Keep running in the background when I close the window").changed();
-        ui.label(RichText::new(if cfg!(windows) {
+        ui.label(RichText::new(if cfg!(target_os = "macos") {
+            "Burrow stays in the menu bar instead of closing, so tunnels, terminals, sync, scheduled backups and alerts keep working. Click its icon to open it or quit."
+        } else if cfg!(windows) || crate::tray::placed() {
             "Burrow stays beside the clock instead of closing, so tunnels, terminals, sync, scheduled backups and alerts keep working. Click its icon to open it, right-click it to quit."
         } else {
-            "Burrow stays in the taskbar while a tunnel, scheduled backups or alerts are on. Close it from the taskbar to quit."
+            "Your desktop has no place for icons beside the clock, so Burrow stays in the taskbar while a tunnel, scheduled backups or alerts are on. Close it from there to quit."
         }).size(12.0).color(pal::MUTED()));
         ui.add_space(6.0);
         crate::cli::command_option(app, ui);

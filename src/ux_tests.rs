@@ -605,12 +605,16 @@ fn the_icon_is_there_while_burrow_runs() {
 fn starting_burrow_again_opens_the_hidden_window() {
     use egui::ViewportCommand as Cmd;
     let mut s = at(Page::Hosts, &vault(), 1);
-    let ask = || crate::shared::bridge_call_for("show_hidden", serde_json::json!({}), Duration::from_secs(5)).unwrap()["shown"].as_bool();
-    assert_eq!(ask(), Some(false));
+    assert!(crate::instance::first(None));
+    assert!(!crate::instance::first(None));
+    s.pass(vec![]);
+    assert!(s.commands.contains(&Cmd::Focus), "{:?}", s.commands);
     s.close_window();
     assert!(crate::tray::hidden());
-    assert_eq!(ask(), Some(true));
+    let link = crate::links::Link::parse("burrow://files/server-1").unwrap();
+    assert!(!crate::instance::first(Some(&crate::instance::Wish::Link(link, true))));
     s.pass(vec![]);
+    assert_eq!(s.app.tabs.len(), 2);
     assert!(s.commands.contains(&Cmd::Visible(true)) && !crate::tray::hidden(), "{:?}", s.commands);
 }
 
