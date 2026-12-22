@@ -31,6 +31,8 @@
 - Questions show everything they are about: all the servers a command runs on, all the lines you paste, and what an AI agent wants to write.
 - Text found in the file editor is marked.
 - The list of databases no longer hides the description under the buttons.
+- `burrow run` always says why the window refused a command, also when you pipe a file into it.
+- On a computer without a Downloads folder, a download by an AI agent follows the folders you took away from agents.
 
 ### Easier
 - On Windows, Burrow keeps watching from an icon beside the clock when you close the window.
