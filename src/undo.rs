@@ -1041,6 +1041,7 @@ mod tests {
 
     #[test]
     fn saved_settings_stay_when_the_server_part_fails() {
+        let _one = crate::ui_tests::ONE_WINDOW.lock();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let snippet = Snippet { id: model::new_id(), name: "from the agent".into(), ..Default::default() };
         Vault::change(|v| {
