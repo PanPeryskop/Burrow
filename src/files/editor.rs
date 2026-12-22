@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const EDIT_LIMIT: u64 = 1_000_000;
+const MARKED: usize = 100;
 
 pub(super) fn local_stamp(path: &str) -> Option<u32> {
     let t = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
@@ -69,6 +70,11 @@ fn find_bar(ui: &mut egui::Ui, ed: &mut Editor) {
     }
 }
 
+pub(super) fn marks(galley: &egui::Galley, hits: &[usize], len: usize) -> Vec<Rect> {
+    let spot = |i: usize| galley.pos_from_cursor(egui::text::CCursor::new(i));
+    hits.iter().map(|i| Rect::from_min_max(spot(*i).min, spot(i + len).max)).filter(|r| r.is_positive()).collect()
+}
+
 fn text_area(ui: &mut egui::Ui, ed: &mut Editor) {
     let digits = ed.lines.max(1).to_string().len().max(2) as f32;
     let gutter = digits * 8.0 + 14.0;
@@ -88,6 +94,15 @@ fn text_area(ui: &mut egui::Ui, ed: &mut Editor) {
                 }
                 starts = row.ends_with_newline;
                 line += starts as usize;
+            }
+            if let Some(f) = ed.find.as_ref().filter(|f| f.searched == f.query) {
+                let now = f.at.saturating_sub(1);
+                let first = now.saturating_sub(MARKED);
+                let near = &f.hits[first..f.hits.len().min(now + MARKED)];
+                for (i, r) in marks(&out.galley, near, f.query.chars().count()).into_iter().enumerate() {
+                    let strength = if first + i == now { 0.45 } else { 0.2 };
+                    ui.painter().rect_filled(r.translate(out.galley_pos.to_vec2()), 2.0, pal::WARN().gamma_multiply(strength));
+                }
             }
             if let Some(f) = ed.find.as_mut().filter(|f| f.jump) {
                 f.jump = false;

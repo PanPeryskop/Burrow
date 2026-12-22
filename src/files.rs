@@ -1034,6 +1034,20 @@ mod tests {
     }
 
     #[test]
+    fn found_text_is_marked_where_it_stands() {
+        let ctx = egui::Context::default();
+        let mut found = vec![];
+        ctx.run_ui(Default::default(), |ui| {
+            let galley = ui.painter().layout_no_wrap("one two\ntwo three".into(), egui::FontId::monospace(12.0), egui::Color32::WHITE);
+            found = editor::marks(&galley, &find_all("one two\ntwo three", "two"), 3);
+        })
+        .textures_delta
+        .clear();
+        let [a, b] = found[..] else { panic!("{found:?}") };
+        assert!(a.left() > b.left() && a.top() < b.top() && (a.width() - b.width()).abs() < 1.0 && b.left() == 0.0 && a.width() > 10.0, "{found:?}");
+    }
+
+    #[test]
     fn unpacking_never_replaces_files() {
         use crate::test_shell::{run, Folder};
         let dir = Folder::new();
