@@ -172,6 +172,12 @@ Drag files between your computer and a server. Edit them in place, or open them 
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/files-dark.webp"><img src="docs/images/files-light.webp" alt="Two photos are dragged from a local project to a folder on the server and show up in the transfer list"></picture>
 </p>
 
+Search in a file, change it and save. If someone else changed it in the meantime, Burrow asks before it replaces anything.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/edit-dark.webp"><img src="docs/images/edit-light.webp" alt="server.js is opened from the server, the search finds the port, it is changed from 3000 to 8080 and saved"></picture>
+</p>
+
 Whole folders travel as one compressed stream, so thousands of small files go over in seconds.
 
 <p align="center">
@@ -209,6 +215,14 @@ A tunnel opens a database or a web panel on a server as if it ran on your comput
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/jump-dark.svg"><img src="docs/images/jump-light.svg" width="49%" alt="A connection goes through web-1 to db-1, which is only reachable inside a private network"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/twostep-dark.svg"><img src="docs/images/twostep-light.svg" width="49%" alt="The server asks for a verification code, the code is typed in and the connection opens"></picture>
+</p>
+
+## Look inside a database
+
+Burrow finds PostgreSQL and MySQL on a server, also in Docker. Open a table, sort it, ask a question in SQL or save it as CSV. It only reads, so nothing can be changed by accident.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/database-dark.webp"><img src="docs/images/database-light.webp" alt="The shop database is found in Docker, the orders table is opened and sorted by total, highest first"></picture>
 </p>
 
 ## Find anything with Ctrl+K
@@ -324,7 +338,7 @@ burrow run web "uptime"        run a command and show what it prints here
 Four themes, one of them light, any accent color, and an interface size slider. A fifth one has high contrast, and everything works from the keyboard and with a screen reader.
 
 <p align="center">
-  <img src="docs/images/themes.webp" alt="The four themes and several accent colors are switched in Settings">
+  <img src="docs/images/themes.webp" alt="Dark and light themes and several accent colors are switched in Settings">
 </p>
 
 ## Install
