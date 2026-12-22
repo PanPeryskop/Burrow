@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 
 - Closing the window keeps Burrow running beside the clock, so tunnels, terminals, scheduled backups and alerts keep working. Until now this happened only with alerts on. On macOS and Linux it stays in the taskbar while a tunnel, scheduled backups or alerts are on. You can turn it off in **Settings > General**.
 - On Windows the Burrow icon is beside the clock all the time Burrow runs. Click it to bring up the window, right-click it to quit.
