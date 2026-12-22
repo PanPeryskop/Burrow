@@ -177,6 +177,20 @@ fn the_console_works_through_the_window() {
 }
 
 #[test]
+fn a_refusal_reaches_a_console_that_is_still_sending() {
+    let d = desk(|v, _| v.settings.console.run = true);
+    let mut stream = crate::shared::bridge_open("console_run", json!({"host": "box", "command": "rm -rf /var", "yes": false}), Some(Duration::from_secs(5))).unwrap();
+    for _ in 0..20 {
+        let _ = writeln!(stream, "{}", json!({"in": "dHlwZWQ="}));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut line = String::new();
+    std::io::BufReader::new(stream).read_line(&mut line).unwrap();
+    assert!(line.contains("--yes"), "{line}");
+    assert!(d.ran().is_empty());
+}
+
+#[test]
 fn a_locked_window_says_that_an_agent_waits() {
     let mut d = desk(|_, _| {});
     d.s.app.shared.locked.store(crate::shared::LOCKED, Ordering::Relaxed);

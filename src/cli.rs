@@ -281,6 +281,17 @@ pub fn through_window(name: &str, command: &str, yes: bool, mut input: impl std:
     bail!("The Burrow window was closed before the command ended")
 }
 
+fn hang_up(mut reader: std::io::BufReader<std::net::TcpStream>) {
+    let wait = std::time::Duration::from_secs(2);
+    let _ = reader.get_ref().shutdown(std::net::Shutdown::Write);
+    let _ = reader.get_ref().set_read_timeout(Some(wait));
+    let start = std::time::Instant::now();
+    while start.elapsed() < wait {
+        let Ok(n @ 1..) = reader.fill_buf().map(|b| b.len()) else { return };
+        reader.consume(n);
+    }
+}
+
 pub fn run_in_window(shared: &crate::shared::Shared, p: &serde_json::Value, reader: std::io::BufReader<std::net::TcpStream>, writer: std::net::TcpStream) {
     let _ = reader.get_ref().set_read_timeout(None);
     let writer = std::sync::Arc::new(parking_lot::Mutex::new(writer));
@@ -299,6 +310,7 @@ pub fn run_in_window(shared: &crate::shared::Shared, p: &serde_json::Value, read
         Ok(r) => r,
         Err(e) => {
             let _ = say(json!({"error": format!("{e:#}")}));
+            hang_up(reader);
             return;
         }
     };
