@@ -152,7 +152,7 @@ pub fn menu(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(2.0);
         let q = app.pages.pane_filter.to_lowercase();
         let hosts: Vec<Host> = app.vault.hosts.iter().filter(|h| q.is_empty() || h.display_name().to_lowercase().contains(&q) || h.address.contains(&q)).cloned().collect();
-        egui::ScrollArea::vertical().id_salt("pane-hosts").max_height(190.0).auto_shrink([false, true]).show(ui, |ui| {
+        kit::list(190.0).id_salt("pane-hosts").auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             for h in hosts {
                 let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::click());
@@ -307,7 +307,7 @@ impl App {
             .filter(|s| s.state() == SessState::Connected && s.tmux.is_none())
             .map(|s| (s.host.display_name(), self.is_production(&s)))
             .collect();
-        if live.is_empty() || !self.vault.settings.confirm_close {
+        if live.is_empty() || !self.must_ask(live.iter().any(|l| l.1)) {
             for id in ids {
                 self.close_pane(id);
             }
@@ -315,8 +315,9 @@ impl App {
         }
         let title = if live.len() == 1 { "Close this terminal?" } else { "Close these terminals?" };
         let text = "It ends, with anything still running in it:";
+        let can_skip = !live.iter().any(|l| l.1);
         let mut ask = crate::confirm::Ask::new(title, text, "Close", crate::confirm::Act::ClosePanes(ids)).items(live);
-        ask.dont_ask = Some(false);
+        ask.dont_ask = can_skip.then_some(false);
         self.confirm = Some(ask);
     }
 
@@ -556,7 +557,7 @@ impl App {
             let find = |typed: &str| self.commands.suggest(&s.host.id, typed);
             let st = &self.vault.settings;
             let suggest: Option<&dyn Fn(&str) -> Option<String>> = if st.suggest_commands && st.remember_commands && s.local.is_none() { Some(&find) } else { None };
-            let opts = term::TermOpts { suggest, guard, ai: self.vault.settings.ai.enabled, frozen, ..term::TermOpts::from_settings(&self.vault.settings) };
+            let opts = term::TermOpts { suggest, guard, ai: self.vault.settings.ai.enabled, frozen, confirm_paste: self.vault.settings.confirm_paste || self.receivers(&s).iter().any(|t| self.is_production(t)), ..term::TermOpts::from_settings(&self.vault.settings) };
             let theme = self.vault.settings.term_theme.min(self.themes.len() - 1);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
             let out = term::show(&mut child, &s, &mut view, &self.themes[theme], self.vault.settings.font_size, opts);

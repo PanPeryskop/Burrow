@@ -372,11 +372,11 @@ pub fn side_agent_tab(app: &mut App, ui: &mut egui::Ui, s: &Arc<TermSession>) {
         };
         ui.label(RichText::new(text).size(11.5).color(color));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("×").on_hover_text("Close the agent").clicked() {
+            if crate::ui::small_button(ui, "×").on_hover_text("Close the agent").clicked() {
                 close = true;
             }
             if matches!(state, SessState::Closed(_)) {
-                if ui.small_button("\u{E036}").on_hover_text("Start it again").clicked() {
+                if crate::ui::small_button(ui, "\u{E036}").on_hover_text("Start it again").clicked() {
                     restart = true;
                 }
             } else if ui.button("Stop").clicked() {

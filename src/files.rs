@@ -17,6 +17,8 @@ mod pane;
 mod system;
 mod transfers;
 
+pub use transfers::{settle, transfer_list, transfers_height};
+
 use editor::*;
 pub use system::*;
 
@@ -325,6 +327,7 @@ enum Msg {
     EditorLoaded(u64, Option<u32>, Result<String>),
     EditorSaved(u64, String, std::result::Result<Option<u32>, SaveProblem>),
     OpenLocal(String),
+    Followed(usize, u64, Entry),
     ExternalReady(usize, String, PathBuf, Arc<SftpConn>, Option<u32>),
     DragReady(Result<Vec<PathBuf>>),
     PickedUpload(usize, Vec<PathBuf>),
@@ -347,6 +350,12 @@ pub struct Transfer {
     pub started: Instant,
     pub finished_at: Option<Instant>,
     retry: Option<Retry>,
+}
+
+impl Transfer {
+    pub fn new(label: String) -> Transfer {
+        Transfer { label, prog: Default::default(), state: Default::default(), started: Instant::now(), finished_at: None, retry: None }
+    }
 }
 
 #[derive(Clone)]
@@ -373,6 +382,8 @@ struct Editor {
     path: String,
     text: String,
     original: String,
+    changed: bool,
+    lines: usize,
     loading: bool,
     saving: bool,
     close_after: bool,
@@ -381,11 +392,61 @@ struct Editor {
     error: Option<String>,
     root: bool,
     unread: bool,
+    find: Option<FindText>,
+}
+
+fn delete_words(local: bool) -> (&'static str, bool) {
+    if local {
+        ("Move to trash", false)
+    } else {
+        ("Delete forever", true)
+    }
+}
+
+fn find_all(text: &str, q: &str) -> Vec<usize> {
+    let fold = |t: &str| t.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
+    let (text, q) = (fold(text), fold(q));
+    if q.is_empty() {
+        return vec![];
+    }
+    let mut out = vec![];
+    let mut i = 0;
+    while i + q.len() <= text.len() {
+        if text[i..i + q.len()] == q[..] {
+            out.push(i);
+            i += q.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct FindText {
+    query: String,
+    searched: String,
+    hits: Vec<usize>,
+    at: usize,
+    jump: bool,
+    focus: bool,
 }
 
 impl Editor {
+    fn new(id: u64, pane: usize, remote: Option<Arc<SftpConn>>, path: String) -> Editor {
+        Editor { id, pane, remote, path, text: String::new(), original: String::new(), changed: false, lines: 0, loading: true, saving: false, close_after: false, changed_elsewhere: false, stamp: None, error: None, root: false, unread: true, find: None }
+    }
+
     fn dirty(&self) -> bool {
-        self.text != self.original
+        self.changed
+    }
+
+    fn look(&mut self) {
+        self.changed = self.text != self.original;
+        self.lines = self.text.lines().count();
+        if let Some(f) = self.find.as_mut() {
+            f.searched.clear();
+        }
     }
 }
 
@@ -594,7 +655,7 @@ impl FilesTab {
     fn spawn_op<F, Fut>(&mut self, label: impl Into<String>, refresh: [bool; 2], f: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<String>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<String>> + Send + 'static,
     {
         let id = self.begin_op(label.into());
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
@@ -716,6 +777,7 @@ impl FilesTab {
                             Ok(t) => {
                                 ed.text = t.clone();
                                 ed.original = t;
+                                ed.look();
                                 ed.unread = false;
                             }
                             Err(e) => ed.error = Some(e.to_string()),
@@ -728,6 +790,7 @@ impl FilesTab {
                     match r {
                         Ok(stamp) => {
                             ed.original = text;
+                            ed.look();
                             ed.stamp = stamp;
                             ed.error = None;
                             ed.changed_elsewhere = false;
@@ -777,6 +840,8 @@ impl FilesTab {
                     }
                 }
                 Msg::OpenLocal(p) => open_with_system(&p),
+                Msg::Followed(i, round, e) if self.panes[i].round == round => self.open_entry(i, e, cx),
+                Msg::Followed(..) => {}
                 Msg::ExternalReady(pane, remote, local, conn, stamp) => {
                     let name = crate::remote_edit::file_name(&remote);
                     let opened = match crate::remote_edit::launch(&cx.vault.settings.external_editor, &local) {
@@ -807,11 +872,7 @@ impl FilesTab {
                 }
             }
         }
-        for t in self.transfers.iter_mut() {
-            if t.finished_at.is_none() && t.state.lock().is_some() {
-                t.finished_at = Some(Instant::now());
-            }
-        }
+        settle(&mut self.transfers);
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, cx: &mut FilesCx) {
@@ -938,8 +999,12 @@ mod tests {
         assert!(rename_local(&at("a"), &at("b")).is_err());
         assert_eq!(std::fs::read_to_string(at("b")).unwrap(), "b");
         rename_local(&at("a"), &at("c")).unwrap();
-        assert!(matches!(save_local(&at("b"), "new", Some(1), false), Err(SaveProblem::Changed)));
-        assert!(save_local(&at("b"), "new", Some(1), true).is_ok());
+        assert!(matches!(save_local(&at("b"), "new", "other", local_stamp(&at("b")), false), Err(SaveProblem::Changed)));
+        let long = "n".repeat(240);
+        std::fs::write(at(&long), "old").unwrap();
+        assert!(save_local(&at(&long), "new", "old", local_stamp(&at(&long)), false).is_ok());
+        assert_eq!(std::fs::read_to_string(at(&long)).unwrap(), "new");
+        assert!(save_local(&at("b"), "new", "other", local_stamp(&at("b")), true).is_ok());
         assert!(copy_into(std::slice::from_ref(&dir), &dir, &Progress::default()).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         let taken: HashSet<String> = ["a copy.txt".to_string()].into();
@@ -966,5 +1031,89 @@ mod tests {
         std::fs::create_dir_all(dir.join("inner")).unwrap();
         move_to_trash(std::slice::from_ref(&dir)).unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn found_text_is_marked_where_it_stands() {
+        let ctx = egui::Context::default();
+        let mut found = vec![];
+        ctx.run_ui(Default::default(), |ui| {
+            let galley = ui.painter().layout_no_wrap("one two\ntwo three".into(), egui::FontId::monospace(12.0), egui::Color32::WHITE);
+            found = editor::marks(&galley, &find_all("one two\ntwo three", "two"), 3);
+        })
+        .textures_delta
+        .clear();
+        let [a, b] = found[..] else { panic!("{found:?}") };
+        assert!(a.left() > b.left() && a.top() < b.top() && (a.width() - b.width()).abs() < 1.0 && b.left() == 0.0 && a.width() > 10.0, "{found:?}");
+    }
+
+    #[test]
+    fn unpacking_never_replaces_files() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("config.php", "packed");
+        assert_eq!(run(&dir, "tar -czf site.tar.gz config.php").code, 0);
+        dir.write("config.php", "mine");
+        for folder in ["site", "site-2"] {
+            let r = run(&dir, &extract_into_cmd(".", "site.tar.gz"));
+            assert_eq!(r.code, 0, "{}", r.err);
+            assert_eq!(dir.read("config.php"), "mine");
+            assert_eq!(dir.read(&format!("{folder}/config.php")), "packed");
+            assert_eq!(r.out.trim(), folder);
+        }
+        assert_eq!(extract_local(&dir.0.to_string_lossy(), "site.tar.gz").unwrap(), "site-3");
+        assert_eq!(dir.read("config.php"), "mine");
+        assert_eq!(dir.read("site-3/config.php"), "packed");
+    }
+
+    #[test]
+    fn a_broken_archive_leaves_no_empty_folder() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("site.tar.gz", "not an archive");
+        assert_ne!(run(&dir, &extract_into_cmd(".", "site.tar.gz")).code, 0);
+        assert!(extract_local(&dir.0.to_string_lossy(), "site.tar.gz").is_err());
+        assert!(!dir.has("site"));
+    }
+
+    #[test]
+    fn a_failed_local_save_keeps_the_old_file() {
+        let dir = crate::test_shell::Folder::new();
+        dir.write("a.txt", "old");
+        let at = dir.0.join("a.txt").to_string_lossy().to_string();
+        assert!(save_local(&at, "new", "old", None, false).is_ok());
+        assert_eq!(dir.read("a.txt"), "new");
+        let left = std::fs::read_dir(&dir.0).unwrap().count();
+        assert_eq!(left, 2);
+    }
+
+    #[test]
+    fn deleting_on_a_server_looks_different() {
+        assert_eq!(delete_words(true), ("Move to trash", false));
+        assert_eq!(delete_words(false), ("Delete forever", true));
+    }
+
+    #[test]
+    fn the_editor_has_line_numbers_and_search() {
+        assert_eq!(find_all("Ala ma kota, ala", "ala"), [0, 13]);
+        assert_eq!(find_all("zażółć żółć", "żółć"), [2, 7]);
+        assert!(find_all("abc", "").is_empty());
+        let mut s = crate::ui_tests::Screen::new(crate::ui_tests::SIZES[1], &crate::ui_tests::vault(), crate::app::App::new);
+        s.app.open_sftp(None);
+        s.settle();
+        let text: String = (1..=120).map(|i| format!("line{i} port\n")).collect();
+        let Some(crate::app::Tab::Files(f)) = s.app.tabs.last_mut() else { panic!() };
+        f.editor = Some(Editor { text: text.clone(), original: text, ..Editor::new(1, 0, None, "notes.txt".into()) });
+        f.editor.as_mut().unwrap().loading = false;
+        s.settle();
+        for n in ["1", "2", "7"] {
+            assert!(s.seen.iter().any(|x| x.text == n), "no line number {n}");
+        }
+        assert!(!s.seen.iter().any(|x| x.text == "119"));
+        s.keys(egui::Modifiers::COMMAND, Key::F);
+        s.type_in("line118");
+        s.key(Key::Enter);
+        s.need("1 of 1");
+        assert!(s.seen.iter().any(|x| x.text == "118"), "the match is not on the screen");
     }
 }

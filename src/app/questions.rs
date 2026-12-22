@@ -1,4 +1,11 @@
-use super::*;impl App {
+use super::*;fn more_lines(ui: &mut egui::Ui, all: usize, shown: usize) {
+    if all > shown {
+        let n = all - shown;
+        ui.label(RichText::new(format!("and {n} more line{}", if n == 1 { "" } else { "s" })).size(12.0).color(pal::WARN()));
+    }
+}
+
+impl App {
     pub(super) fn notes_ui(&mut self, ctx: &egui::Context) {
         let (open, loading, releases, error) = {
             let s = self.notes.state.lock();
@@ -27,7 +34,7 @@ use super::*;impl App {
                 });
                 ui.add_space(12.0);
                 let list_h = (ctx.content_rect().height() * 0.58).min((ctx.content_rect().height() - 160.0).max(100.0)).max(100.0);
-                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                kit::list(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if loading {
                         ui.horizontal(|ui| {
@@ -103,6 +110,7 @@ use super::*;impl App {
             let preview = model::fill_snippet(&ask.snippet.command, &ask.values);
             ui.add_space(6.0);
             ui.label(RichText::new(preview.lines().take(6).collect::<Vec<_>>().join("\n")).monospace().size(12.0).color(pal::MUTED()));
+            more_lines(ui, preview.lines().count(), 6);
             ui.add_space(8.0);
             let enter = submitted || crate::a11y::enter(ui);
             ui.horizontal(|ui| {
@@ -135,24 +143,30 @@ use super::*;impl App {
     pub(super) fn paste_confirm_ui(&mut self, ctx: &egui::Context) {
         let Some((sess, text, mut dont_ask)) = self.paste_confirm.take() else { return };
         let lines: Vec<&str> = text.trim_end_matches('\r').split('\r').collect();
+        let production = self.shared.session(sess).is_some_and(|s| self.receivers(&s).iter().any(|t| self.is_production(t)));
         let mut answer = None;
         crate::changes_page::modal_fixed(ctx, "paste-confirm", |ui| {
             ui.label(RichText::new(format!("Paste {} lines?", lines.len())).strong().size(16.0).color(pal::TEXT()));
             ui.label(RichText::new("Each line runs as a command as soon as it is pasted.").size(12.5).color(pal::MUTED()));
             ui.add_space(6.0);
             egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("paste-preview").max_height(220.0_f32.min((ctx.content_rect().height() - 210.0).max(90.0))).auto_shrink([false, true]).show(ui, |ui| {
+                kit::list(220.0_f32.min((ctx.content_rect().height() - 210.0).max(90.0))).id_salt("paste-preview").auto_shrink([false, true]).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for l in lines.iter().take(200) {
                         ui.label(RichText::new(*l).monospace().size(12.0).color(pal::TEXT()));
                     }
                 });
             });
+            more_lines(ui, lines.len(), 200);
             ui.add_space(6.0);
-            ui.checkbox(&mut dont_ask, "Don't ask again");
+            if production {
+                kit::prod_badge(ui);
+            } else {
+                crate::confirm::dont_ask_again(ui, &mut dont_ask);
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add(kit::primary_button("Paste")).clicked() {
+                if ui.add(kit::primary_button("Paste")).clicked() || !production && crate::a11y::enter(ui) {
                     answer = Some(true);
                 }
                 if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -283,7 +297,7 @@ use super::*;impl App {
             ui.add_space(10.0);
             egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                kit::list(160.0).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(&h.command).monospace().size(12.5).color(pal::TEXT())).wrap());
                 });
             });
@@ -340,9 +354,21 @@ use super::*;impl App {
         };
         if self.approval_seen.as_ref().map(|s| s.0) != Some(ask.id) {
             self.approval_seen = Some((ask.id, Instant::now()));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            crate::tray::open_window(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+        }
+        if self.approval_aside == Some(ask.id) {
+            let left = ask.until.saturating_duration_since(Instant::now()).as_secs();
+            ctx.request_repaint_after(Duration::from_secs(1));
+            egui::Window::new("approval-aside").title_bar(false).order(egui::Order::Foreground).resizable(false).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -14.0]).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}  An agent waits for you, {}:{:02} left", egui_phosphor::regular::ROBOT, left / 60, left % 60)).color(pal::WARN()));
+                    if ui.add(kit::primary_button("Answer")).clicked() {
+                        self.approval_aside = None;
+                    }
+                });
+            });
+            return;
         }
         let settled = self.approval_seen.as_ref().is_some_and(|s| s.1.elapsed() > Duration::from_millis(700));
         let left = ask.until.saturating_duration_since(Instant::now()).as_secs();
@@ -390,7 +416,7 @@ use super::*;impl App {
                 }
                 ui.add_space(6.0);
                 egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height((screen.height() * 0.4).min(320.0)).show(ui, |ui| {
+                    kit::list((screen.height() * 0.4).min(320.0)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(egui::Label::new(RichText::new(&ask.details).monospace().size(12.0).color(pal::TEXT())).wrap());
                     });
@@ -401,7 +427,7 @@ use super::*;impl App {
                     if ui.add_enabled(settled, egui::Button::new(RichText::new("Allow").strong().color(pal::on(allow_fill))).fill(allow_fill).min_size(Vec2::new(110.0, 32.0))).clicked() {
                         answer = Some(crate::shared::Answer::Once);
                     }
-                    if ui.add(egui::Button::new("Deny").min_size(Vec2::new(90.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if ui.add(egui::Button::new("Deny (Esc)").min_size(Vec2::new(90.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         answer = Some(crate::shared::Answer::No);
                     }
                     if ask.repeat {
@@ -418,7 +444,7 @@ use super::*;impl App {
         if settings {
             self.active = 0;
             self.page = Page::Agents;
-            answer = Some(crate::shared::Answer::No);
+            self.approval_aside = Some(ask.id);
         }
         if let Some(reply) = answer {
             let mut list = self.shared.approvals.lock();
@@ -434,12 +460,13 @@ use super::*;impl App {
             return;
         }
         let screen = ctx.content_rect();
+        let edge = if self.active == 0 && self.page == Page::Hosts && self.editor.is_some() { self.editor_left } else { screen.right() };
         let mut y = screen.bottom() - 16.0;
         let mut gone = None;
         let shown: Vec<Toast> = self.toasts.iter().rev().take(4).cloned().collect();
         for t in shown {
-            let r = egui::Area::new(egui::Id::unique(("toast", t.id))).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_BOTTOM).fixed_pos(Pos2::new(screen.right() - 16.0, y)).show(ctx, |ui| {
-                let wrap_w = (screen.width() - 90.0).clamp(180.0, 360.0);
+            let r = egui::Area::new(egui::Id::unique(("toast", t.id))).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_BOTTOM).fixed_pos(Pos2::new(edge - 16.0, y)).show(ctx, |ui| {
+                let wrap_w = (edge - 90.0).clamp(180.0, 360.0);
                 let g = ui.painter().layout(t.text.clone(), egui::FontId::proportional(13.5), Color32::WHITE, wrap_w);
                 let (r, resp) = ui.allocate_exact_size(g.size() + Vec2::new(46.0, 20.0), Sense::CLICK);
                 crate::a11y::announce(&resp, &t.text, !t.ok);

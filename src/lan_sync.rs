@@ -42,6 +42,7 @@ fn local_fields(c: &str) -> &'static [&'static str] {
     }
 }
 
+pub const MIN_PASSWORD: usize = 8;
 const MAX_PROBES: usize = 16;
 const FAR: &str = "1.1.1.1";
 const COMMON_NETS: [[u8; 3]; 19] = [
@@ -214,6 +215,7 @@ pub struct Summary {
     pub updated: usize,
     pub removed: usize,
     pub conflicts: usize,
+    pub lost: Vec<String>,
 }
 
 impl Summary {
@@ -231,7 +233,17 @@ impl Summary {
                 parts.push(format!("{n} {what}"));
             }
         }
-        parts.join(", ")
+        let mut text = parts.join(", ");
+        if !self.lost.is_empty() {
+            text.push_str(&format!(". Changed on both sides, the later change was kept. Replaced: {}", self.lost_text()));
+        }
+        text
+    }
+
+    pub fn lost_text(&self) -> String {
+        let more = self.lost.len().saturating_sub(5);
+        let shown = self.lost.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        if more > 0 { format!("{shown} and {more} more") } else { shown }
     }
 }
 
@@ -408,6 +420,12 @@ pub fn merge(local: &Items, remote: &Items, base: Option<&Hashes>, remote_newer:
                     } else if before == Some(&lh) {
                         merged.insert(id.clone(), rv.clone());
                         sum.updated += 1;
+                    } else if let (Some(fields), true) = (base.and_then(|b| b.get(&fields_key(c))), before.is_some()) {
+                        let (picked, lost) = merge_by_field(c, id, lv, rv, fields, remote_newer);
+                        sum.updated += (hash_value(c, &picked) != lh) as usize;
+                        sum.conflicts += !lost.is_empty() as usize;
+                        sum.lost.extend(lost);
+                        merged.insert(id.clone(), picked);
                     } else {
                         let (winner, other) = if remote_newer { (rv, lv) } else { (lv, rv) };
                         let picked = if before.is_none() && c != "settings" { fill_blanks(winner, other) } else { winner.clone() };
@@ -881,6 +899,51 @@ pub fn load_bases() -> HashMap<String, Hashes> {
     std::fs::read(base_path()).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
 }
 
+pub fn field_hash(v: &Value) -> String {
+    hex(&sha2::Sha256::digest(serde_json::to_vec(v).unwrap_or_default())[..6])
+}
+
+pub fn shared_fields<'a>(c: &'a str, v: &'a Value) -> impl Iterator<Item = (&'a String, &'a Value)> {
+    v.as_object().into_iter().flatten().filter(move |(k, _)| !local_fields(c).contains(&k.as_str()))
+}
+
+pub fn name_of(v: &Value) -> String {
+    ["label", "name", "host", "address"].iter().filter_map(|k| v[*k].as_str()).find(|s| !s.is_empty()).unwrap_or("settings").to_string()
+}
+
+fn fields_key(c: &str) -> String {
+    format!("{c}/fields")
+}
+
+pub fn base_of(items: &Items) -> Hashes {
+    let mut out = hashes(items);
+    for (c, list) in items {
+        let fields = list.iter().flat_map(|(id, v)| shared_fields(c, v).map(move |(k, v)| (format!("{id}\n{k}"), field_hash(v)))).collect();
+        out.insert(fields_key(c), fields);
+    }
+    out
+}
+
+fn merge_by_field(c: &str, id: &str, ours: &Value, theirs: &Value, base: &BTreeMap<String, String>, theirs_newer: bool) -> (Value, Vec<String>) {
+    let (mut out, mut lost) = (ours.clone(), vec![]);
+    let names: std::collections::BTreeSet<&String> = shared_fields(c, ours).chain(shared_fields(c, theirs)).map(|(k, _)| k).collect();
+    for k in names {
+        let (o, t) = (field_hash(&ours[k.as_str()]), field_hash(&theirs[k.as_str()]));
+        let before = base.get(&format!("{id}\n{k}"));
+        if o == t || before == Some(&t) {
+            continue;
+        }
+        let both = before != Some(&o);
+        if both {
+            lost.push(format!("{}: {k}", name_of(if theirs_newer { ours } else { theirs })));
+        }
+        if !both || theirs_newer {
+            out[k.as_str()] = theirs[k.as_str()].clone();
+        }
+    }
+    (out, lost)
+}
+
 pub fn save_base(peer: &str, h: Hashes) {
     let mut all = load_bases();
     all.insert(peer.to_string(), h);
@@ -901,7 +964,7 @@ fn udp_socket() -> Result<std::net::UdpSocket> {
 
 impl Hub {
     pub fn configure(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context, s: &model::SyncSettings) {
-        let want = (s.enabled && s.password.chars().count() >= crate::bundle::MIN_PASSWORD).then(|| (s.password.clone(), s.mode));
+        let want = (s.enabled && s.password.chars().count() >= crate::lan_sync::MIN_PASSWORD).then(|| (s.password.clone(), s.mode));
         {
             let mut g = self.inner.lock();
             if g.config == want || g.deriving {
@@ -1122,7 +1185,7 @@ impl Hub {
         let Some(me) = self.begin(&peer.id) else { return };
         let (hub, ctx, peer) = (self.clone(), ctx.clone(), peer.clone());
         rt.spawn(async move {
-            let h = hashes(&data.items);
+            let h = base_of(&data.items);
             let r = ask(peer.addr, &me, "push", Some(data)).await.map(|_| h).map_err(|e| e.to_string());
             let mut g = hub.inner.lock();
             g.busy.remove(&peer.id);
@@ -1275,7 +1338,7 @@ pub fn combine(vault: &Vault, saved_at: i64, remote: &SyncData, old_base: Option
     let mut theirs = remote.items.clone();
     let settled = !remote.based_on.is_empty() && remote.based_on == digest(&local);
     let renames = line_up(&mut local, &mut theirs, if settled { None } else { old_base });
-    let own = settled.then(|| hashes(&local));
+    let own = settled.then(|| base_of(&local));
     let base = own.as_ref().or(old_base);
     let newer = remote.saved_at > saved_at;
     let (mut merged, mut summary) = merge(&local, &theirs, base, newer);
@@ -1286,7 +1349,7 @@ pub fn combine(vault: &Vault, saved_at: i64, remote: &SyncData, old_base: Option
     let mut out = vault.clone();
     rename_in_vault(&mut out, &renames);
     apply_items(&mut out, &merged);
-    Taken { vault: out, renames, base: hashes(&theirs), summary, held }
+    Taken { vault: out, renames, base: base_of(&theirs), summary, held }
 }
 
 fn take_in(app: &mut crate::app::App, peer: &str, name: &str, remote: &SyncData) -> Summary {
@@ -1534,7 +1597,7 @@ mod tests {
     #[test]
     fn two_computers_with_the_same_servers_lose_nothing() {
         use crate::model::{AppDef, BackupJob, PortForward, SshKey};
-        let host = |id: &str, label: &str, key: &str| Host { id: id.into(), label: label.into(), address: "1.2.3.4".into(), username: "root".into(), key_id: key.into(), ..Default::default() };
+        let host = |id: &str, label: &str, key: &str| Host { id: id.into(), label: label.into(), address: "1.2.3.4".into(), username: "root".into(), key_id: key.into(), agent_access: true, ..Default::default() };
         let key = |id: &str, fp: &str| SshKey { id: id.into(), name: id.into(), fingerprint: fp.into(), private_key: "x".into(), ..Default::default() };
         let mut a = Vault { hosts: vec![host("h9", "web", "ka")], keys: vec![key("ka", "SHA256:same")], ..Default::default() };
         a.hosts[0].agent_access = false;
@@ -1584,7 +1647,7 @@ mod tests {
         apply_items(&mut v, &m);
         let names: Vec<&str> = v.snippets.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["a local", "b remote", "d"]);
-        assert_eq!(s, Summary { added: 1, updated: 1, removed: 1, conflicts: 0 });
+        assert_eq!(s, Summary { added: 1, updated: 1, removed: 1, conflicts: 0, lost: vec![] });
         let (_, again) = merge(&items_of(&v), &items_of(&remote), Some(&hashes(&items_of(&remote))), false);
         assert_eq!(again.total(), 0);
     }
@@ -1793,5 +1856,23 @@ mod tests {
             assert!(ask(addr, &c, "push", Some(SyncData::default())).await.is_ok());
         });
         assert!(private(Ipv4Addr::new(192, 168, 1, 5)) && private(Ipv4Addr::new(10, 0, 0, 1)) && !private(Ipv4Addr::new(8, 8, 8, 8)));
+    }
+
+    #[test]
+    fn different_fields_of_one_thing_are_both_kept() {
+        let start = vault_with(&[("1", "a")]);
+        let base = base_of(&items_of(&start));
+        let (mut local, mut remote) = (start.clone(), start.clone());
+        local.snippets[0].name = "mine".into();
+        remote.snippets[0].command = "uptime".into();
+        for newer in [true, false] {
+            let (m, s) = merge(&items_of(&local), &items_of(&remote), Some(&base), newer);
+            assert_eq!((m["snippets"]["1"]["name"].as_str(), m["snippets"]["1"]["command"].as_str()), (Some("mine"), Some("uptime")));
+            assert_eq!((s.conflicts, s.updated), (0, 1));
+        }
+        remote.snippets[0].name = "theirs".into();
+        let (m, s) = merge(&items_of(&local), &items_of(&remote), Some(&base), true);
+        assert_eq!((m["snippets"]["1"]["name"].as_str(), m["snippets"]["1"]["command"].as_str()), (Some("theirs"), Some("uptime")));
+        assert_eq!(s.lost, ["mine: name"]);
     }
 }

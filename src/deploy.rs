@@ -1,15 +1,3 @@
-//! Deploying apps to servers, shared by the MCP tools and the Apps page.
-//!
-//! Layout on the server (base defaults to ~/apps/<name>):
-//!   base/releases/<timestamp>/   one folder per deploy
-//!   base/current -> releases/..  what is running
-//!   base/shared/.env             environment, linked into every release
-//!   base/shared/ecosystem.config.cjs, base/shared/venv
-//!
-//! Node and Python apps run under pm2, static sites are served by Caddy, and
-//! Docker projects run with `docker compose`. A deploy that fails its health
-//! check is rolled back to the previous release automatically.
-
 use crate::model::{self, now, AppDef, AppKind, Host, Vault};
 use crate::ssh::{self, shell_quote as q, SshHandle};
 use anyhow::{anyhow, bail, Context, Result};
@@ -20,9 +8,6 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-// ---------- background jobs ----------
-
-/// A long-running operation (deploy, server setup) with a live log.
 pub struct Job {
     pub id: String,
     pub title: String,
@@ -95,7 +80,6 @@ impl Job {
     }
 }
 
-/// Run `work` in the background on `rt`; the returned job shows its progress.
 pub fn spawn<F, Fut>(rt: &tokio::runtime::Handle, title: &str, work: F) -> Arc<Job>
 where
     F: FnOnce(Arc<Job>) -> Fut,
@@ -115,14 +99,10 @@ where
     job
 }
 
-// ---------- remote helpers ----------
-
-/// Run through a login shell so PATH includes nvm, ~/.local/bin, etc.
 pub async fn run(h: &SshHandle, cmd: &str, secs: u64) -> Result<ssh::ExecResult> {
     ssh::exec(h, &format!("bash -lc {}", q(cmd)), Duration::from_secs(secs), None).await
 }
 
-/// Run a step, log it, and fail with the command's error output if it fails.
 async fn step(h: &SshHandle, job: &Job, label: &str, cmd: &str, secs: u64) -> Result<String> {
     job.log(format!("> {label}"));
     let r = tokio::select! {
@@ -144,7 +124,6 @@ async fn step(h: &SshHandle, job: &Job, label: &str, cmd: &str, secs: u64) -> Re
     Ok(r.stdout)
 }
 
-/// `sudo -n` unless already root. Used for Caddy, apt and firewall changes.
 const SUDO: &str = "S=$([ \"$(id -u)\" = 0 ] || echo 'sudo -n');";
 
 async fn sftp_on(h: &SshHandle) -> Result<russh_sftp::client::SftpSession> {
@@ -237,8 +216,6 @@ pub fn base_dir(app: &AppDef, home: &str) -> String {
     }
 }
 
-// ---------- local files: ignore rules, detection, packing ----------
-
 const DEFAULT_IGNORES: &[&str] = &[
     ".git", "node_modules", ".venv", "venv", "__pycache__", "*.pyc", "target", ".env", ".env.*", "!.env.example", "!.env.sample", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa", "id_ed25519", "id_ecdsa", ".aws", ".ssh", ".DS_Store", "Thumbs.db", ".burrow", ".idea", ".vscode",
 ];
@@ -282,7 +259,6 @@ impl Ignore {
         rel.match_indices('/').any(|(i, _)| self.ignored(&rel[..i], true)) || self.ignored(rel, false)
     }
 
-    /// `rel` uses forward slashes, relative to the project root.
     pub fn ignored(&self, rel: &str, is_dir: bool) -> bool {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         let mut out = false;
@@ -299,7 +275,6 @@ impl Ignore {
     }
 }
 
-/// Glob match with `*` (within a segment), `**` (across segments) and `?`.
 fn wildcard(p: &str, t: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (p.chars().collect(), t.chars().collect());
     fn m(p: &[char], t: &[char]) -> bool {
@@ -319,7 +294,6 @@ fn wildcard(p: &str, t: &str) -> bool {
     m(&p, &t)
 }
 
-/// Files to ship, as (relative path with '/', absolute path).
 pub fn collect_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     if !root.is_dir() {
         bail!("{} is not a folder on this computer", root.display());
@@ -429,15 +403,11 @@ fn human(n: u64) -> String {
     crate::files::human_size(n)
 }
 
-// ---------- the deploy itself ----------
-
 struct Plan {
     kind: AppKind,
     install: Option<String>,
     build: Option<String>,
-    /// Command pm2 runs (Node/Python).
     start: Option<String>,
-    /// Folder Caddy serves (Static), relative to the release.
     static_root: String,
     compose_file: Option<String>,
 }
@@ -484,11 +454,12 @@ fn plan_for(app: &AppDef, files: &[(String, PathBuf)]) -> Result<Plan> {
                 p.install = Some(if has(files, "requirements.txt") { "pip install -q -r requirements.txt" } else { "pip install -q ." }.into());
             }
             if p.start.is_none() {
+                let listen = if app.listen_everywhere { "0.0.0.0" } else { "127.0.0.1" };
                 let reqs = format!("{}\n{}", read_local(files, "requirements.txt"), read_local(files, "pyproject.toml")).to_lowercase();
                 p.start = Some(if reqs.contains("uvicorn") && has(files, "main.py") {
-                    "uvicorn main:app --host 0.0.0.0 --port $PORT".into()
+                    format!("uvicorn main:app --host {listen} --port $PORT")
                 } else if reqs.contains("gunicorn") && has(files, "app.py") {
-                    "gunicorn -b 0.0.0.0:$PORT app:app".into()
+                    format!("gunicorn -b {listen}:$PORT app:app")
                 } else if has(files, "main.py") {
                     "python main.py".into()
                 } else if has(files, "app.py") {
@@ -599,7 +570,6 @@ fn ecosystem(app: &AppDef, base: &str, start: &str, python: bool) -> String {
     format!("module.exports = {};\n", serde_json::to_string_pretty(&cfg).unwrap_or_default())
 }
 
-/// Where Burrow keeps its Caddy sites; the main Caddyfile imports this folder.
 const CADDY_DIR: &str = "/etc/caddy/burrow";
 
 fn caddy_site(app: &AppDef, kind: AppKind, base: &str, static_root: &str) -> String {
@@ -674,12 +644,23 @@ fn qp(base: &str, rest: &str) -> String {
     q(&format!("{base}{rest}"))
 }
 
+fn leftovers_cmd(slug: &str, base: &str) -> String {
+    format!(
+        "for s in TERM KILL; do n=0; \
+         for p in $(grep -lsxzF -e {} /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3); do \
+         grep -qsxzF -e name={slug} /proc/$p/environ && ! grep -qs '^PM2' /proc/$p/comm && kill -$s $p 2>/dev/null && n=1; done; \
+         [ $n = 1 ] || break; sleep 1; done",
+        q(&format!("pm_cwd={base}/current"))
+    )
+}
+
 fn start_cmd(app: &AppDef, kind: AppKind, base: &str, compose_file: Option<&str>) -> String {
     let slug = app.slug();
     match kind {
         AppKind::Node | AppKind::Python => format!(
-            "E={}; if grep -q '\"exec_mode\": \"cluster\"' \"$E\" 2>/dev/null && pm2 describe {slug} 2>/dev/null | grep -q cluster_mode; then pm2 reload \"$E\" --update-env; else pm2 delete {slug} >/dev/null 2>&1; pm2 start \"$E\"; fi && pm2 save >/dev/null",
-            qp(base, "/shared/ecosystem.config.cjs")
+            "E={}; if grep -q '\"exec_mode\": \"cluster\"' \"$E\" 2>/dev/null && pm2 describe {slug} 2>/dev/null | grep -q cluster_mode; then pm2 reload \"$E\" --update-env; else pm2 delete {slug} >/dev/null 2>&1; {}; pm2 start \"$E\"; fi && pm2 save >/dev/null",
+            qp(base, "/shared/ecosystem.config.cjs"),
+            leftovers_cmd(&slug, base)
         ),
         AppKind::Compose => {
             let f = q(compose_file.unwrap_or("burrow.compose.yml"));
@@ -727,7 +708,6 @@ async fn app_logs_raw(s: &Session, app: &AppDef, kind: AppKind, lines: u32) -> S
     run(&s.h, &cmd, 30).await.map(|r| r.stdout + &r.stderr).unwrap_or_default()
 }
 
-/// What a deploy would do, without touching the server.
 pub fn plan(app: &AppDef) -> Result<Value> {
     check_domain(&app.domain)?;
     check_remote_dir(&app.remote_dir)?;
@@ -835,6 +815,10 @@ async fn build_release(job: &Job, s: &Session, app: &AppDef, p: &Plan, base: &st
     Ok(())
 }
 
+fn releases_cmd(base: &str) -> String {
+    format!("LC_ALL=C ls -1r {} 2>/dev/null", qp(base, "/releases"))
+}
+
 fn left_out_text(names: &[String]) -> String {
     format!("Not sent, because they may hold secrets: {}. If the app needs one, add a line like !{} to .burrowignore", names.join(", "), names[0])
 }
@@ -855,6 +839,9 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) ->
     let skipped = left_out(source.path());
     if !skipped.is_empty() {
         job.log(left_out_text(&skipped));
+    }
+    if p.kind == AppKind::Python && app.listen_everywhere && app.start_command.trim().is_empty() {
+        job.log("The app answers on every address of the server. To reach it only through a domain or a tunnel, turn off \"Reachable without a domain\" in its settings.");
     }
     let count = files.len();
     let listed = files.clone();
@@ -877,7 +864,6 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) ->
         job.log(format!("Using the free port {port}"));
     }
 
-    // what the server needs for this kind of app
     let mut need: Vec<&str> = match p.kind {
         AppKind::Node => vec!["node", "npm", "pm2"],
         AppKind::Python => vec!["python3", "pm2"],
@@ -939,7 +925,6 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) ->
         Ok(())
     }
     .await;
-    // static sites behind a domain are served on 443 by Caddy, not on the port
     let check_port = !(p.kind == AppKind::Static && !app.domain.trim().is_empty());
     let (ok, code) = if started.is_err() {
         (false, "start failed".to_string())
@@ -1044,14 +1029,12 @@ fn kind_of(app: &AppDef) -> AppKind {
     }
 }
 
-// ---------- managing deployed apps ----------
-
 pub async fn status(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
     let s = open(host, vault).await?;
     let base = base_dir(app, &s.home);
     let kind = kind_of(app);
     let slug = app.slug();
-    let releases: Vec<String> = run(&s.h, &format!("ls -1t {} 2>/dev/null", qp(&base, "/releases")), 20).await?.stdout.lines().map(String::from).collect();
+    let releases: Vec<String> = run(&s.h, &releases_cmd(&base), 20).await?.stdout.lines().map(String::from).collect();
     let current = run(&s.h, &format!("readlink {} 2>/dev/null", qp(&base, "/current")), 20).await?.stdout.trim().rsplit('/').next().unwrap_or("").to_string();
     let process = match kind {
         AppKind::Node | AppKind::Python => {
@@ -1059,7 +1042,8 @@ pub async fn status(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
             let list: Value = serde_json::from_str(r.stdout.trim()).unwrap_or(json!([]));
             list.as_array()
                 .and_then(|a| a.iter().find(|p| p["name"] == json!(slug)))
-                .map(|p| json!({"status": p["pm2_env"]["status"], "restarts": p["pm2_env"]["restart_time"], "memory_mb": p["monit"]["memory"].as_u64().map(|m| m / 1_048_576), "cpu": p["monit"]["cpu"]}))
+                .map(|p| json!({"status": p["pm2_env"]["status"], "restarts": p["pm2_env"]["restart_time"], "memory_mb": p["monit"]["memory"].as_u64().map(|m| m / 1_048_576), "cpu": p["monit"]["cpu"],
+                    "running_secs": p["pm2_env"]["pm_uptime"].as_i64().map(|ms| (crate::clock::unix() - ms / 1000).max(0))}))
                 .unwrap_or(json!({"status": "not running"}))
         }
         AppKind::Compose => json!({"containers": run(&s.h, &format!("docker compose -p {slug} ps 2>&1"), 30).await?.stdout}),
@@ -1067,12 +1051,58 @@ pub async fn status(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
     };
     let (up, code) = health(&s, app.port, health_path(app), 4, strict(app, kind)).await;
     Ok(json!({"app": app.name, "kind": kind.label(), "host": host.display_name(), "folder": base, "current_release": current, "releases": releases,
-        "process": process, "responding": up, "http_status": code, "domain": app.domain, "last_deploy": app.last_deploy, "last_status": app.last_status}))
+        "process": process, "port": app.port, "responding": up, "http_status": code, "domain": app.domain, "last_deploy": app.last_deploy, "last_status": app.last_status}))
 }
 
 pub async fn logs(host: &Host, vault: &Vault, app: &AppDef, lines: u32) -> Result<String> {
     let s = open(host, vault).await?;
     Ok(app_logs_raw(&s, app, kind_of(app), lines.clamp(10, 2000)).await)
+}
+
+fn how_long(secs: u64) -> String {
+    let (n, unit) = match secs {
+        0..=119 => return "about a minute".into(),
+        120..=7_199 => (secs / 60, "minutes"),
+        7_200..=172_799 => (secs / 3_600, "hours"),
+        _ => (secs / 86_400, "days"),
+    };
+    format!("{n} {unit}")
+}
+
+pub fn tell(v: &Value) -> Vec<String> {
+    let text = |k: &str| v[k].as_str().unwrap_or_default();
+    let p = &v["process"];
+    let mut out = vec![];
+    match (v["restarted"].as_str(), p["status"].as_str()) {
+        (Some(name), _) => out.push(format!("{name} was restarted")),
+        (_, Some("online")) => {
+            let since = p["running_secs"].as_u64().map(|s| format!(" for {}", how_long(s))).unwrap_or_default();
+            out.push(format!("{} is running on {}{since}", text("app"), text("host")));
+        }
+        (_, Some(status)) => out.push(format!("{} is not running on {} ({status})", text("app"), text("host"))),
+        _ => out.push(format!("{} on {}", text("app"), text("host"))),
+    }
+    let code = v["http_status"].as_str().map(String::from).or_else(|| v["http_status"].as_u64().map(|c| c.to_string())).filter(|c| !c.is_empty()).map(|c| format!(" (HTTP {c})")).unwrap_or_default();
+    out.push(format!("It {} on port {}{code}", if v["responding"] == json!(true) { "answers" } else { "does not answer" }, v["port"]));
+    if !text("current_release").is_empty() {
+        let older = v["releases"].as_array().map_or(0, |r| r.iter().skip_while(|r| r.as_str() != Some(text("current_release"))).count().saturating_sub(1));
+        let back = match older {
+            0 => "no older one to go back to".to_string(),
+            1 => "1 older one to go back to".to_string(),
+            n => format!("{n} older ones to go back to"),
+        };
+        out.push(format!("Release {}, {back}", text("current_release")));
+    }
+    if let (Some(mb), Some(cpu)) = (p["memory_mb"].as_u64(), p["cpu"].as_f64()) {
+        out.push(format!("{mb} MB of memory, {cpu:.0}% of the processor, restarted {} times", p["restarts"].as_u64().unwrap_or(0)));
+    }
+    if let Some(list) = p["containers"].as_str() {
+        out.extend(list.lines().map(String::from));
+    }
+    if !text("domain").is_empty() {
+        out.push(format!("Address: https://{}", text("domain")));
+    }
+    out
 }
 
 pub async fn restart(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
@@ -1089,14 +1119,14 @@ pub async fn restart(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> 
         bail!("restart failed: {}", r.stderr.trim());
     }
     let (up, code) = health(&s, app.port, health_path(app), 30, strict(app, kind)).await;
-    Ok(json!({"restarted": app.name, "responding": up, "http_status": code}))
+    Ok(json!({"restarted": app.name, "port": app.port, "responding": up, "http_status": code}))
 }
 
 pub async fn rollback(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, to: Option<String>) -> Result<Value> {
     let s = open(&host, &vault).await?;
     let base = base_dir(&app, &s.home);
     let kind = kind_of(&app);
-    let releases: Vec<String> = run(&s.h, &format!("ls -1t {} 2>/dev/null", qp(&base, "/releases")), 20).await?.stdout.lines().map(String::from).collect();
+    let releases: Vec<String> = run(&s.h, &releases_cmd(&base), 20).await?.stdout.lines().map(String::from).collect();
     let current = run(&s.h, &format!("readlink {} 2>/dev/null", qp(&base, "/current")), 20).await?.stdout.trim().rsplit('/').next().unwrap_or("").to_string();
     let target = match to.filter(|t| !t.trim().is_empty()) {
         Some(t) => releases.iter().find(|r| **r == t).cloned().ok_or_else(|| anyhow!("No release {t}. Releases: {}", releases.join(", ")))?,
@@ -1120,6 +1150,7 @@ pub async fn remove(host: &Host, vault: &Vault, app: &AppDef, delete_files: bool
     let slug = app.slug();
     let mut cmds = vec![
         format!("pm2 delete {slug} >/dev/null 2>&1 && pm2 save >/dev/null 2>&1"),
+        leftovers_cmd(&slug, &base),
         format!("[ -d {cur} ] && cd {cur} && docker compose -p {slug} down >/dev/null 2>&1", cur = qp(&base, "/current")),
         format!("{SUDO} [ -f {CADDY_DIR}/{slug}.caddy ] && $S rm -f {CADDY_DIR}/{slug}.caddy && $S systemctl reload caddy"),
     ];
@@ -1132,7 +1163,6 @@ pub async fn remove(host: &Host, vault: &Vault, app: &AppDef, delete_files: bool
     Ok(json!({"removed": app.name, "files_deleted": delete_files, "folder": base}))
 }
 
-/// Rewrite .env (and the pm2 config) after env changes and restart the app.
 pub async fn apply_env(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
     check_env(&app.env)?;
     let s = open(host, vault).await?;
@@ -1146,7 +1176,6 @@ pub async fn apply_env(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value
         AppKind::Node | AppKind::Python => {
             let eco_path = format!("{base}/shared/ecosystem.config.cjs");
             let old = run(&s.h, &format!("cat {}", q(&eco_path)), 20).await?.stdout;
-            // keep the start command the last deploy used
             let start = old
                 .split("module.exports = ")
                 .nth(1)
@@ -1204,6 +1233,9 @@ pub async fn expose(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, open_p
         write_caddy_site(&s, &job, &app, &caddy_site(&app, kind, &base, &root)).await?;
         done.push(format!("https://{} now points at the app (the certificate is issued on the first visit; the domain's DNS must point at this server)", app.domain.trim()));
     }
+    if open_port && app.domain.trim().is_empty() && !app.listen_everywhere && app.start_command.trim().is_empty() && (app.kind == AppKind::Python || app.detected_kind == AppKind::Python) {
+        done.push("Python apps listen only on the server itself. To open the port to others, turn on \"Reachable without a domain\" in the app's settings and deploy again.".into());
+    }
     if open_port || !app.domain.trim().is_empty() {
         let ports = if app.domain.trim().is_empty() { app.port.to_string() } else { "80,443".to_string() };
         let fw = format!("{SUDO} if command -v ufw >/dev/null && $S ufw status | grep -q 'Status: active'; then for p in $(echo {ports} | tr ',' ' '); do $S ufw allow $p/tcp >/dev/null; done; echo opened; else echo no-ufw; fi");
@@ -1215,8 +1247,6 @@ pub async fn expose(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, open_p
     }
     Ok(json!({"app": app.name, "done": done}))
 }
-
-// ---------- server setup ----------
 
 pub const COMPONENTS: [&str; 4] = ["node", "pm2", "caddy", "docker"];
 
@@ -1264,7 +1294,6 @@ pub async fn prepare_server(job: Arc<Job>, host: Host, vault: Vault, components:
         bail!("Automatic setup supports Debian and Ubuntu. On {os}, install these yourself: {}", missing.join(", "));
     }
     let pre = format!("{SUDO} export DEBIAN_FRONTEND=noninteractive; set -e;");
-    // node before pm2: pm2 is installed with npm
     let mut order: Vec<String> = missing.clone();
     order.sort_by_key(|c| COMPONENTS.iter().position(|x| x == c).unwrap_or(9));
     for c in &order {
@@ -1285,10 +1314,10 @@ pub async fn prepare_server(job: Arc<Job>, host: Host, vault: Vault, components:
     Ok(json!({"installed_now": order, "os": os}))
 }
 
-// ---------- sync a folder (incremental) ----------
+fn listing_cmd(folder: &str) -> String {
+    format!("cd {} && {{ if stat -c %s . >/dev/null 2>&1; then find . -type f -exec stat -c '%n\t%s\t%Y' {{}} +; else find . -type f -exec stat -f '%N%t%z%t%m' {{}} +; fi; }} | sed 's|^\\./||'", q(folder))
+}
 
-/// Upload only new or changed files (by size and modification time), optionally
-/// deleting remote files that no longer exist locally.
 pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str, delete: bool) -> Result<Value> {
     let files = collect_files(local)?;
     let count = files.len();
@@ -1309,7 +1338,7 @@ pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str,
         bail!("Refusing to delete files in {remote}: sync into the project's own folder (e.g. ~/site) when delete is on.");
     }
     run(&s.h, &format!("mkdir -p -- {}", q(&remote)), 20).await?;
-    let listing = run(&s.h, &format!("cd {} && find . -type f -printf '%P\\t%s\\t%T@\\n'", q(&remote)), 120).await?.stdout;
+    let listing = run(&s.h, &listing_cmd(&remote), 120).await?.stdout;
     let mut remote_files = std::collections::HashMap::new();
     for l in listing.lines() {
         let mut it = l.split('\t');
@@ -1328,7 +1357,6 @@ pub async fn sync_folder(host: &Host, vault: &Vault, local: &Path, remote: &str,
     }
     let mut bytes = 0u64;
     if !changed.is_empty() {
-        // one archive for all changed files is far faster than file-by-file SFTP
         let archive = pack(changed.clone()).await?;
         bytes = archive.len() as u64;
         write_remote(&s.sftp, &format!("{remote}/.burrow-sync.tgz"), &archive).await?;
@@ -1428,6 +1456,22 @@ mod tests {
         assert!(answers(404, false) && !answers(404, true) && !answers(403, true) && answers(301, true) && !answers(500, false) && !answers(0, false));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_of_a_stopped_app_keeps_running() {
+        let start = |name: &str, cwd: &str| std::process::Command::new("sleep").arg("30").env("name", name).env("pm_cwd", cwd).spawn().unwrap();
+        let base = format!("/tmp/it's {}", crate::model::new_id());
+        let current = format!("{base}/current");
+        let (mut left, mut other, mut elsewhere) = (start("shop", &current), start("shop-2", &current), start("shop", "/srv/shop/current"));
+        assert!(std::process::Command::new("bash").arg("-c").arg(leftovers_cmd("shop", &base)).status().unwrap().success());
+        assert!(left.try_wait().unwrap().is_some());
+        for p in [&mut other, &mut elsewhere] {
+            assert!(p.try_wait().unwrap().is_none());
+            p.kill().unwrap();
+            p.wait().unwrap();
+        }
+    }
+
     #[test]
     fn ecosystem_quotes_values() {
         let app = AppDef { name: "My App".into(), port: 4000, env: vec![("TOKEN".into(), "a\"b".into())], ..Default::default() };
@@ -1497,5 +1541,50 @@ mod tests {
         assert_eq!(detect_kind(&f(&["Dockerfile", "package.json"])).unwrap(), AppKind::Compose);
         assert_eq!(detect_kind(&f(&["dist/index.html"])).unwrap(), AppKind::Static);
         assert!(detect_kind(&f(&["notes.txt"])).is_err());
+    }
+
+    #[test]
+    fn apps_saved_before_the_choice_existed_stay_reachable() {
+        let old: AppDef = serde_json::from_str(r#"{"name": "api", "kind": "Python"}"#).unwrap();
+        assert!(old.listen_everywhere);
+        assert!(!AppDef::default().listen_everywhere);
+        let saved: AppDef = serde_json::from_value(serde_json::to_value(AppDef::default()).unwrap()).unwrap();
+        assert!(!saved.listen_everywhere);
+    }
+
+    #[test]
+    fn going_back_picks_an_older_release_even_when_the_app_writes_into_it() {
+        let dir = crate::test_shell::Folder::new();
+        let script = format!("for r in 20260103-1 20260101-1 20260102-1; do mkdir -p app/releases/$r; sleep 0.1; touch app/releases/$r; done; {}", releases_cmd("app"));
+        let out = crate::test_shell::run(&dir, &script).out;
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["20260103-1", "20260102-1", "20260101-1"]);
+    }
+
+    #[test]
+    fn python_apps_listen_only_on_the_server_itself() {
+        let dir = crate::test_shell::Folder::new();
+        dir.write("main.py", "app = 1");
+        dir.write("requirements.txt", "uvicorn");
+        let steps = plan(&AppDef { name: "api".into(), local_path: dir.0.to_string_lossy().into(), ..Default::default() }).unwrap().to_string();
+        assert!(steps.contains("--host 127.0.0.1") && !steps.contains("0.0.0.0"), "{steps}");
+    }
+
+    #[test]
+    fn files_are_listed_with_basic_tools() {
+        let f = crate::test_shell::Folder::new();
+        f.write("in/sub/a b.txt", "hello");
+        let r = crate::test_shell::run(&f, &format!("find() {{ for a in \"$@\"; do [ \"$a\" != -printf ] || return 9; done; command find \"$@\"; }}; {}", listing_cmd("in")));
+        let line: Vec<&str> = r.out.trim_end().split('\t').collect();
+        assert_eq!(line[..2], ["sub/a b.txt", "5"], "{} {}", r.out, r.err);
+        assert!(line[2].parse::<f64>().unwrap() > 1.0e9);
+    }
+
+    #[test]
+    fn the_state_of_an_app_is_told_in_sentences() {
+        let v = json!({"app": "shop", "host": "web", "kind": "Node.js", "port": 3000, "current_release": "20261201-1", "releases": ["20261201-1", "20261101-1"], "process": {"status": "online", "restarts": 2, "memory_mb": 80, "cpu": 1.0, "running_secs": 3 * 86_400 + 60}, "responding": true, "http_status": "200", "domain": "shop.example"});
+        assert_eq!(tell(&v), ["shop is running on web for 3 days", "It answers on port 3000 (HTTP 200)", "Release 20261201-1, 1 older one to go back to", "80 MB of memory, 1% of the processor, restarted 2 times", "Address: https://shop.example"]);
+        let v = json!({"app": "shop", "host": "web", "port": 3000, "current_release": "", "releases": [], "process": {"status": "errored"}, "responding": false, "http_status": ""});
+        assert_eq!(tell(&v), ["shop is not running on web (errored)", "It does not answer on port 3000"]);
+        assert_eq!(tell(&json!({"restarted": "shop", "port": 3000, "responding": true, "http_status": "200"})), ["shop was restarted", "It answers on port 3000 (HTTP 200)"]);
     }
 }

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 pub struct Problem {
     pub key: String,
     pub text: String,
+    #[serde(default)]
+    pub near: bool,
 }
 
 #[derive(Default)]
@@ -41,28 +43,28 @@ pub fn parse_status(host: &Host, out: &str, a: &AlertSettings) -> Vec<Problem> {
             "disk" if a.disk => {
                 let Some((mount, pct)) = rest.rsplit_once('|') else { continue };
                 if let Ok(p) = pct.trim().parse::<u32>() {
-                    if p >= a.disk_percent {
-                        v.push(Problem { key: format!("disk:{id}:{mount}"), text: format!("{name}: disk {mount} is {p}% full") });
+                    if p + DISK_CALM > a.disk_percent {
+                        v.push(Problem { key: format!("disk:{id}:{mount}"), text: format!("{name}: disk {mount} is {p}% full"), near: p < a.disk_percent });
                     }
                 }
             }
             "failed" if a.services => {
                 let unit = rest;
-                v.push(Problem { key: format!("failed:{id}:{unit}"), text: format!("{name}: {unit} failed") });
+                v.push(Problem { key: format!("failed:{id}:{unit}"), text: format!("{name}: {unit} failed"), near: false });
             }
             "docker" if a.services => {
                 let Some((cname, status)) = rest.split_once('|') else { continue };
                 let code = status.strip_prefix("Exited (").and_then(|r| r.split(')').next()).and_then(|c| c.parse::<i32>().ok());
                 if status.starts_with("Restarting") {
-                    v.push(Problem { key: format!("docker:{id}:{cname}"), text: format!("{name}: container {cname} keeps restarting") });
+                    v.push(Problem { key: format!("docker:{id}:{cname}"), text: format!("{name}: container {cname} keeps restarting"), near: false });
                 } else if code.is_some_and(|c| ![0, 130, 137, 143].contains(&c)) {
-                    v.push(Problem { key: format!("docker:{id}:{cname}"), text: format!("{name}: container {cname} stopped with an error") });
+                    v.push(Problem { key: format!("docker:{id}:{cname}"), text: format!("{name}: container {cname} stopped with an error"), near: false });
                 }
             }
             "pm2" if a.services => {
                 if let Ok(list) = crate::services::parse_pm2(rest) {
                     for s in list.into_iter().filter(|s| s.failed) {
-                        v.push(Problem { key: format!("pm2:{id}:{}", s.name), text: format!("{name}: pm2 app {} is {}", s.name, s.status) });
+                        v.push(Problem { key: format!("pm2:{id}:{}", s.name), text: format!("{name}: pm2 app {} is {}", s.name, s.status), near: false });
                     }
                 }
             }
@@ -87,8 +89,8 @@ async fn check_host(host: Host, vault: Vault, a: AlertSettings) -> Vec<Problem> 
             }
             parse_status(&host, &out.stdout, &a)
         }
-        Ok(Err(e)) if a.down => vec![Problem { key: format!("down:{}", host.id), text: format!("{} does not answer: {}", host.display_name(), first_line(&e.to_string())) }],
-        Err(_) if a.down => vec![Problem { key: format!("down:{}", host.id), text: format!("{} does not answer", host.display_name()) }],
+        Ok(Err(e)) if a.down => vec![Problem { key: format!("down:{}", host.id), text: format!("{} does not answer: {}", host.display_name(), first_line(&e.to_string())), near: false }],
+        Err(_) if a.down => vec![Problem { key: format!("down:{}", host.id), text: format!("{} does not answer", host.display_name()), near: false }],
         _ => vec![],
     }
 }
@@ -102,24 +104,81 @@ pub fn check_site(domain: String) -> Option<Problem> {
     match ureq::get(&url).timeout(Duration::from_secs(12)).call() {
         Ok(_) => None,
         Err(ureq::Error::Status(code, _)) if code < 500 => None,
-        Err(ureq::Error::Status(code, _)) => Some(Problem { key: format!("app:{domain}"), text: format!("{domain} answers with error {code}") }),
-        Err(e) => Some(Problem { key: format!("app:{domain}"), text: format!("{domain} does not open: {}", first_line(&e.to_string())) }),
+        Err(ureq::Error::Status(code, _)) => Some(Problem { key: format!("app:{domain}"), text: format!("{domain} answers with error {code}"), near: false }),
+        Err(e) => Some(Problem { key: format!("app:{domain}"), text: format!("{domain} does not open: {}", first_line(&e.to_string())), near: false }),
     }
 }
 
+const UNCHECKED: &str = "could not be checked";
+const DISK_CALM: u32 = 3;
+
+fn cert_unchecked(domain: &str, why: &str) -> Option<Problem> {
+    Some(Problem { key: format!("cert:{domain}"), text: format!("Certificate of {domain} {UNCHECKED}: {}", first_line(why)), near: false })
+}
+
+fn settled(mut now: Vec<Problem>, before: &[Problem]) -> Vec<Problem> {
+    now.retain(|p| !p.near || before.iter().any(|b| b.key == p.key));
+    now
+}
+
+fn own_network(address: &str, port: u16) -> bool {
+    use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+    let private = |ip: IpAddr| match ip.to_canonical() {
+        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local() || a.octets()[0] == 100 && (64..128).contains(&a.octets()[1]),
+        IpAddr::V6(a) => a.is_loopback() || matches!(a.segments()[0] & 0xfe00, 0xfc00 | 0xfe00),
+    };
+    let reached = |to: std::net::SocketAddr| {
+        let here = if to.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let from = UdpSocket::bind(here).and_then(|s| s.connect(to).and_then(|_| s.local_addr()));
+        from.is_ok_and(|a| !a.ip().is_loopback() || to.ip().is_loopback())
+    };
+    (address.trim(), port).to_socket_addrs().is_ok_and(|mut all| all.any(|a| private(a.ip()) && reached(a)))
+}
+
+fn first_hop<'a>(v: &'a Vault, host: &'a Host) -> &'a Host {
+    let mut h = host;
+    for _ in 0..3 {
+        match v.host_by_id(&h.jump_host).or_else(|| v.find_host(&h.jump_host)).filter(|_| !h.jump_host.trim().is_empty()) {
+            Some(j) => h = j,
+            None => break,
+        }
+    }
+    h
+}
+
+fn without_own_outage(found: Vec<Problem>, before: &[Problem], online: bool, near: &[String]) -> Vec<Problem> {
+    if online {
+        return found;
+    }
+    let mut now: Vec<Problem> = found.into_iter().filter(|p| p.key.strip_prefix("down:").is_some_and(|id| near.iter().any(|n| n == id))).collect();
+    let kept: Vec<Problem> = before.iter().filter(|b| b.key != "offline" && !now.iter().any(|p| p.key == b.key)).cloned().collect();
+    now.extend(kept);
+    now.push(Problem { key: "offline".into(), text: "This computer seems to have no internet, so servers and sites outside your network could not be checked".into(), near: false });
+    now
+}
+
+fn online() -> bool {
+    use std::net::ToSocketAddrs;
+    ["github.com:443", "1.1.1.1:443"].iter().filter_map(|a| a.to_socket_addrs().ok()).flatten().take(4).any(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(4)).is_ok())
+}
+
 fn check_cert(domain: String) -> Option<Problem> {
-    let (expires, problem) = crate::certs::check(&domain).ok()?;
+    let (expires, problem) = match crate::certs::check(&domain) {
+        Ok(c) => c,
+        Err(e) => return cert_unchecked(&domain, &e.to_string()),
+    };
     let days = crate::clock::days_until(expires);
     if let Some(p) = problem {
-        return Some(Problem { key: format!("cert:{domain}"), text: format!("Certificate of {domain}: {p}") });
+        return Some(Problem { key: format!("cert:{domain}"), text: format!("Certificate of {domain}: {p}"), near: false });
     }
     (days < crate::certs::WARN_DAYS).then(|| Problem {
         key: format!("cert:{domain}"),
         text: if days < 0 { format!("Certificate of {domain} has expired") } else { format!("Certificate of {domain} expires in {days} days") },
+        near: false,
     })
 }
 
-pub async fn check_all(v: &Vault, certs: bool) -> Vec<Problem> {
+pub async fn check_all(v: &Vault, certs: bool, before: &[Problem]) -> Vec<Problem> {
     let a = v.settings.alerts.clone();
     let gate = Arc::new(tokio::sync::Semaphore::new(8));
     let mut tasks = tokio::task::JoinSet::new();
@@ -149,6 +208,22 @@ pub async fn check_all(v: &Vault, certs: bool) -> Vec<Problem> {
     while let Some(r) = tasks.join_next().await {
         out.extend(r.unwrap_or_default());
     }
+    let hosts = v.hosts.iter().filter(|h| !a.skip_hosts.contains(&h.id)).count();
+    let down = out.iter().filter(|p| p.key.starts_with("down:")).count();
+    let closed = out.iter().any(|p| p.key.starts_with("app:")) && hosts == 0;
+    if closed || hosts > 0 && down == hosts {
+        let hops: Vec<(String, String, u16)> = v.hosts.iter().map(|h| (h.id.clone(), first_hop(v, h))).map(|(id, h)| (id, h.address.clone(), h.port)).collect();
+        let (reached, near) = tokio::task::spawn_blocking(move || match online() {
+            true => (true, vec![]),
+            false => (false, hops.into_iter().filter(|(_, address, port)| own_network(address, *port)).map(|(id, _, _)| id).collect()),
+        })
+        .await
+        .unwrap_or((true, vec![]));
+        out = without_own_outage(out, before, reached, &near);
+    }
+    let sites: Vec<String> = out.iter().filter_map(|p| p.key.strip_prefix("app:").map(String::from)).collect();
+    out.retain(|p| !(p.text.contains(UNCHECKED) && p.key.strip_prefix("cert:").is_some_and(|d| sites.iter().any(|s| s == d))));
+    out = settled(out, before);
     out.retain(|p| !a.ignore.contains(&p.key));
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
@@ -191,19 +266,20 @@ pub fn start(rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Watcher {
             w2.status.lock().checking = true;
             ctx.request_repaint();
             let certs = certs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(12 * 3600));
-            let mut now = check_all(&v, certs).await;
+            let before: Vec<Problem> = std::fs::read_to_string(seen_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let mut now = check_all(&v, certs, &before).await;
             if certs {
-                certs_at = Some(Instant::now());
+                let again = now.iter().any(|p| p.key == "offline" || p.text.contains(UNCHECKED));
+                certs_at = (!again).then(Instant::now);
                 cert_problems = now.iter().filter(|p| p.key.starts_with("cert:")).cloned().collect();
             } else {
-                now.extend(cert_problems.iter().cloned());
+                now.extend(cert_problems.iter().filter(|c| !now.iter().any(|p| p.key == c.key)).cloned().collect::<Vec<_>>());
             }
             let down_now: Vec<String> = now.iter().filter(|p| p.key.starts_with("down:")).map(|p| p.key.clone()).collect();
             if !kicked {
                 now.retain(|p| !p.key.starts_with("down:") || down_before.contains(&p.key));
             }
             down_before = down_now;
-            let before: Vec<Problem> = std::fs::read_to_string(seen_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             let (fresh, back) = news(&before, &now);
             match fresh.len() {
                 0 => {}
@@ -228,30 +304,38 @@ pub fn start(rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Watcher {
     w
 }
 
+#[cfg(windows)]
+fn windows_toast(title: &str, body: &str) -> windows::core::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    const SENDER: &str = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
+    let xml = XmlDocument::new()?;
+    xml.LoadXml(&HSTRING::from(toast_xml(title, body)))?;
+    let toast = ToastNotification::CreateToastNotification(&xml)?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(SENDER))?.Show(&toast)
+}
+
+#[cfg(any(windows, test))]
+fn toast_xml(title: &str, body: &str) -> String {
+    let clean = |t: &str| t.chars().filter(|c| !c.is_control() || *c == '\n').collect::<String>().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;");
+    format!("<toast><visual><binding template='ToastGeneric'><text>{}</text><text>{}</text></binding></visual></toast>", clean(title), clean(body))
+}
+
+#[cfg(test)]
+pub static SENT: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(vec![]);
+
 pub fn notify(title: &str, body: &str) {
+    #[cfg(test)]
+    if !title.is_empty() {
+        SENT.lock().push(format!("{title}: {body}"));
+        return;
+    }
     let (title, body) = (title.to_string(), body.to_string());
     std::thread::spawn(move || {
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            let script = r#"$ErrorActionPreference='Stop'
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
-$t = [Security.SecurityElement]::Escape($env:BURROW_TITLE)
-$b = [Security.SecurityElement]::Escape($env:BURROW_BODY)
-$x = New-Object Windows.Data.Xml.Dom.XmlDocument
-$x.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>")
-$n = [Windows.UI.Notifications.ToastNotification]::new($x)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($n)"#;
-            use base64::Engine;
-            let wide: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-            let encoded = base64::engine::general_purpose::STANDARD.encode(wide);
-            let _ = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
-                .env("BURROW_TITLE", &title)
-                .env("BURROW_BODY", &body)
-                .creation_flags(0x0800_0000)
-                .status();
+            let _ = windows_toast(&title, &body);
         }
         #[cfg(target_os = "macos")]
         {
@@ -305,7 +389,7 @@ pub fn card(app: &mut crate::app::App, ui: &mut egui::Ui) {
         for p in shown {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{}  {}", egui_phosphor::regular::WARNING, p.text)).color(pal::WARN()));
-                if ui.small_button("Ignore").on_hover_text("Don't warn about this again").clicked() {
+                if crate::ui::small_button(ui, "Ignore").on_hover_text("Don't warn about this again").clicked() {
                     a.ignore.push(p.key.clone());
                     changed = true;
                 }
@@ -326,11 +410,11 @@ pub fn card(app: &mut crate::app::App, ui: &mut egui::Ui) {
                 changed |= ui.checkbox(&mut a.apps, "Sites of your apps").changed();
                 changed |= ui.checkbox(&mut a.certs, "Certificates").changed();
             });
-            changed |= ui.checkbox(&mut a.keep_running, "Closing the window keeps Burrow running in the taskbar").changed();
+            changed |= ui.checkbox(&mut a.keep_running, if cfg!(windows) { "Closing the window keeps Burrow running beside the clock" } else { "Closing the window keeps Burrow running in the taskbar" }).changed();
             if !a.ignore.is_empty() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{} ignored", a.ignore.len())).size(12.5).color(pal::MUTED()));
-                    if ui.small_button("Warn about them again").clicked() {
+                    if crate::ui::small_button(ui, "Warn about them again").clicked() {
                         a.ignore.clear();
                         changed = true;
                     }
@@ -386,9 +470,66 @@ mod tests {
 
     #[test]
     fn tells_new_problems_and_recoveries() {
-        let p = |k: &str| Problem { key: k.into(), text: format!("{k} does not answer") };
+        let p = |k: &str| Problem { key: k.into(), text: format!("{k} does not answer"), near: false };
         let (fresh, back) = news(&[p("down:a"), p("disk:b:/")], &[p("disk:b:/"), p("failed:c:x")]);
         assert_eq!(fresh, [p("failed:c:x")]);
         assert_eq!(back, [p("down:a")]);
+    }
+
+    #[test]
+    fn a_disk_near_the_limit_is_reported_once() {
+        let host = Host { id: "h".into(), label: "web".into(), ..Default::default() };
+        let a = AlertSettings::default();
+        let limit = a.disk_percent;
+        let mut before: Vec<Problem> = vec![];
+        let mut told = 0;
+        for p in [limit - 1, limit, limit - 1, limit, limit - 2, limit] {
+            let now = settled(parse_status(&host, &format!("disk|/|{p}\n"), &a), &before);
+            told += news(&before, &now).0.len();
+            before = now;
+        }
+        assert_eq!(told, 1);
+        assert!(settled(parse_status(&host, &format!("disk|/|{}\n", limit - 3), &a), &before).is_empty());
+    }
+
+    #[test]
+    fn servers_in_the_own_network_are_reported_without_internet() {
+        let p = |k: &str| Problem { key: k.into(), text: format!("{k} does not answer"), near: false };
+        let own = |now: &[Problem]| now.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+        let now = without_own_outage(vec![p("down:nas"), p("down:web"), p("app:x.com")], &[], false, &["nas".into()]);
+        assert_eq!(own(&now), ["down:nas", "offline"]);
+        assert!(own_network("127.0.0.1", 22));
+        assert!(!own_network("203.0.113.5", 22));
+        assert!(!own_network("no-such-name.invalid", 22));
+    }
+
+    #[test]
+    fn no_internet_here_is_one_problem_not_many() {
+        let p = |k: &str| Problem { key: k.into(), text: format!("{k} does not answer"), near: false };
+        let before = [p("down:b")];
+        let now = without_own_outage(vec![p("down:a"), p("down:b"), p("app:x.com"), p("cert:y.com")], &before, false, &[]);
+        let keys: Vec<&str> = now.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, ["down:b", "offline"]);
+        assert!(news(&before, &now).1.is_empty());
+        assert_eq!(without_own_outage(vec![p("down:a")], &[], true, &[]), [p("down:a")]);
+    }
+
+    #[test]
+    fn a_certificate_that_cannot_be_checked_is_shown() {
+        let p = cert_unchecked("x.com", "connection refused").unwrap();
+        assert_eq!(p.key, "cert:x.com");
+        assert!(p.text.contains("could not be checked") && p.text.contains("connection refused"));
+    }
+
+    #[test]
+    fn server_names_cannot_break_a_notification() {
+        assert_eq!(toast_xml("a<b & \u{1b}'c'", "x\ny"), "<toast><visual><binding template='ToastGeneric'><text>a&lt;b &amp; &apos;c&apos;</text><text>x\ny</text></binding></visual></toast>");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "shows a real notification"]
+    fn windows_shows_a_notification() {
+        windows_toast("Burrow", "Test notification").unwrap();
     }
 }

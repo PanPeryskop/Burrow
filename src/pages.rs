@@ -44,19 +44,21 @@ pub struct PageState {
     pub fwd_edit: Option<(PortForward, bool)>,
     pub snip_edit: Option<(Snippet, bool)>,
     pub scenarios: crate::scenarios::State,
-    pub scenarios_tab: bool,
+    pub server: String,
     pub timed: crate::timed::State,
     pub imports: crate::imports::State,
     pub first_run: crate::first_run::State,
     pub folder_sync: crate::folder_sync::State,
     pub team: crate::team::State,
-    pub run_hosts: HashSet<String>,
+    pub run_from: String,
+    pub run_hosts: std::collections::HashMap<String, HashSet<String>>,
     pub run_results: Arc<Mutex<Vec<(String, String, bool)>>>,
     pub agent_log: Vec<model::AgentLogEntry>,
     pub agent_log_at: Option<Instant>,
     pub agent_log_job: crate::job::Job<Vec<model::AgentLogEntry>>,
     pub pick_agent_folder: crate::job::Job<Option<std::path::PathBuf>>,
     pub settings_tab: u8,
+    pub share_by: Option<u8>,
     pub fwd_restart: Option<PortForward>,
     pub key_job: crate::job::Job<model::SshKey>,
     pub key_import_job: crate::job::Job<Option<(model::SshKey, bool)>>,
@@ -91,7 +93,6 @@ pub struct PageState {
     pub custom_editor: bool,
 }
 
-/// One-click MCP setup state, filled in by a background thread.
 #[derive(Default)]
 pub struct McpUi {
     pub statuses: Option<Vec<(Client, Status)>>,
@@ -109,6 +110,7 @@ pub fn vault(app: &mut App, ui: &mut egui::Ui) {
 
     if app.page == Page::Hosts && app.editor.is_some() {
         let editor_w = (ui.available_width() * 0.48).clamp(240.0, if compact { 330.0 } else { 360.0 });
+        app.editor_left = ui.max_rect().right() - editor_w;
         egui::Panel::right("host-editor")
             .exact_size(editor_w)
             .resizable(false)
@@ -128,7 +130,8 @@ pub fn vault(app: &mut App, ui: &mut egui::Ui) {
             Page::Forwarding => forwarding_page(app, ui),
             Page::Snippets => snippets_page(app, ui),
             Page::KnownHosts => known_hosts_page(app, ui),
-            Page::Logs => logs_page(app, ui),
+            Page::Scenarios => scenarios_page(app, ui),
+            Page::Connections => logs_page(app, ui),
             Page::Apps => crate::apps_page::apps_page(app, ui),
             Page::Monitor => crate::apps_page::monitor_page(app, ui),
             Page::Dates => crate::calendar::page(app, ui),
@@ -150,9 +153,9 @@ pub type Group = (&'static str, &'static str, &'static [(Page, &'static str)]);
 pub const MENU: [Group; 7] = {
     use egui_phosphor::regular as icon;
     [
-        (icon::HARD_DRIVES, "Servers", &[(Page::Hosts, "Servers"), (Page::Forwarding, "Tunnels"), (Page::Snippets, "Snippets"), (Page::Logs, "History")]),
+        (icon::HARD_DRIVES, "Servers", &[(Page::Hosts, "Servers"), (Page::Forwarding, "Tunnels"), (Page::Snippets, "Snippets"), (Page::Scenarios, "Scenarios"), (Page::Connections, "Connections")]),
         (icon::ROCKET_LAUNCH, "Apps", &[(Page::Apps, "Apps")]),
-        (icon::PULSE, "Monitoring", &[(Page::Monitor, "Overview"), (Page::Services, "Services"), (Page::LiveLogs, "Logs"), (Page::Inventory, "Server state"), (Page::Dates, "Dates")]),
+        (icon::PULSE, "Monitoring", &[(Page::Monitor, "Overview"), (Page::Services, "Services"), (Page::LiveLogs, "Live logs"), (Page::Inventory, "Server state"), (Page::Dates, "Dates")]),
         (icon::SHIELD_CHECK, "Security", &[(Page::Security, "Checkup"), (Page::Keychain, "Keys"), (Page::KnownHosts, "Known servers")]),
         (icon::ARCHIVE, "Backups", &[(Page::Backups, "Backups")]),
         (icon::ROBOT, "Agents", &[(Page::AgentChat, "Chat"), (Page::Agents, "Access"), (Page::Changes, "Changes")]),
@@ -164,12 +167,21 @@ fn group_of(page: Page) -> usize {
     MENU.iter().position(|g| g.2.iter().any(|(p, _)| *p == page)).unwrap_or(0)
 }
 
+pub const ALWAYS_SHOWN: [&str; 2] = ["Servers", "Settings"];
+
+fn hidden(app: &App, title: &str) -> bool {
+    !ALWAYS_SHOWN.contains(&title) && app.vault.settings.hidden_pages.iter().any(|h| h == title)
+}
+
 pub fn head(app: &mut App, ui: &mut egui::Ui, sub: &str, right: impl FnOnce(&mut App, &mut egui::Ui)) {
     let tabs = MENU[group_of(app.page)].2;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
+        ui.spacing_mut().item_spacing.x = if ui.available_width() < 440.0 { 0.0 } else { 16.0 };
         for (page, name) in tabs {
             let here = app.page == *page;
+            if !here && hidden(app, name) {
+                continue;
+            }
             if tabs.len() == 1 {
                 ui.label(RichText::new(*name).size(if kit::compact(ui.ctx()) { 18.0 } else { 20.0 }).color(pal::TEXT()));
             } else if kit::title_tab(ui, name, here).clicked() && !here {
@@ -187,8 +199,30 @@ pub fn head(app: &mut App, ui: &mut egui::Ui, sub: &str, right: impl FnOnce(&mut
     ui.add_space(if kit::short(ui.ctx()) { 6.0 } else { 10.0 });
 }
 
+pub fn one_server(app: &mut App) -> Option<Host> {
+    let hosts = &app.vault.hosts;
+    let host = hosts.iter().find(|h| h.id == app.pages.server).or(hosts.first()).cloned()?;
+    app.pages.server = host.id.clone();
+    Some(host)
+}
+
+pub fn server_bar(app: &mut App, ui: &mut egui::Ui, host: &Host) -> bool {
+    let mut pick = host.id.clone();
+    let tight = ui.available_width() < 800.0;
+    kit::server_pick(ui, "one-server", if tight { 180.0 } else { 220.0 }, &app.vault.hosts, &mut pick);
+    crate::ui::menu_button(ui, format!("{}  {}", if tight { "Open" } else { "Open on this server" }, egui_phosphor::regular::CARET_DOWN), |ui| {
+        ui.set_min_width(240.0);
+        egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 190.0).max(200.0)).show(ui, |ui| host_actions(app, ui, host));
+    });
+    let changed = pick != host.id;
+    app.pages.server = pick;
+    changed
+}
+
 fn nav_item(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool) {
     let (icon, name, pages) = MENU[index];
+    let pages: Vec<&(Page, &str)> = pages.iter().filter(|p| !hidden(app, p.1)).collect();
+    let Some(first) = pages.first().map(|p| p.0) else { return };
     let here = group_of(app.page) == index;
     let height = if compact { 50.0 } else { 36.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
@@ -209,7 +243,7 @@ fn nav_item(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool) {
     }
     let resp = if pages.len() > 1 { resp.on_hover_text(pages.iter().map(|p| p.1).collect::<Vec<_>>().join(", ")) } else { resp };
     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !here {
-        app.page = pages[0].0;
+        app.page = first;
     }
 }
 
@@ -261,7 +295,6 @@ fn field(ui: &mut egui::Ui, label: &str) {
     ui.label(RichText::new(label).size(12.0).color(pal::MUTED()));
 }
 
-/// A rounded card with an optional bold title, like the original's editor groups.
 fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new().fill(pal::PANEL2()).corner_radius(10.0).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -275,7 +308,6 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(12.0);
 }
 
-/// A bordered input with a small icon and the hint inside it.
 fn boxed(ui: &mut egui::Ui, icon: &str, hint: &str, value: &mut String, password: bool, accent: bool) -> egui::Response {
     let id = ui.next_auto_id();
     let focused = ui.memory(|m| m.has_focus(id));
@@ -351,6 +383,6 @@ mod tests {
         let mut all: Vec<Page> = MENU.iter().flat_map(|g| g.2.iter().map(|p| p.0)).collect();
         let n = all.len();
         all.dedup();
-        assert_eq!((n, all.len()), (18, 18));
+        assert_eq!((n, all.len()), (19, 19));
     }
 }

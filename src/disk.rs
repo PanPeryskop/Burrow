@@ -254,7 +254,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(RichText::new(format!("Measuring {}. On a big disk this can take a minute.", v.path)).color(pal::MUTED()));
-                    if ui.small_button("Stop").clicked() {
+                    if crate::ui::small_button(ui, "Stop").clicked() {
                         v.listing.cancel();
                     }
                 });

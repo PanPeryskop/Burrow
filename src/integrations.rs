@@ -1,7 +1,3 @@
-//! One-click MCP setup for AI clients: Claude Code, Claude Desktop, Codex,
-//! Cursor, Windsurf and Antigravity (agy). Each client's own config format is edited in
-//! place; other settings are kept and a `.bak` copy is written first.
-
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -11,11 +7,9 @@ pub const SERVER: &str = "burrow";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
-    /// The client doesn't seem to be installed on this computer.
     Missing,
     NotAdded,
     Added,
-    /// Added, but pointing at another copy of Burrow.
     Outdated,
 }
 
@@ -92,8 +86,6 @@ impl Client {
         }
     }
 
-    /// Config files for clients that use the common `{"mcpServers": {...}}` JSON shape.
-    /// Only returns files for clients that are installed.
     fn json_files(self) -> Vec<PathBuf> {
         let home = dirs::home_dir().unwrap_or_default();
         let in_dir = |dir: PathBuf, file: &str| if dir.exists() { vec![dir.join(file)] } else { vec![] };
@@ -116,7 +108,6 @@ fn claude_desktop_dirs() -> Vec<PathBuf> {
         if classic.exists() || classic_app.exists() {
             v.push(classic);
         }
-        // Microsoft Store build keeps its config inside the package folder.
         if let Ok(rd) = std::fs::read_dir(dirs::data_local_dir().unwrap_or_default().join("Packages")) {
             for e in rd.flatten() {
                 if e.file_name().to_string_lossy().starts_with("Claude_") {
@@ -127,7 +118,6 @@ fn claude_desktop_dirs() -> Vec<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        // macOS: ~/Library/Application Support/Claude, Linux: ~/.config/Claude
         let d = dirs::config_dir().unwrap_or_default().join("Claude");
         if d.exists() {
             v.push(d);
@@ -135,8 +125,6 @@ fn claude_desktop_dirs() -> Vec<PathBuf> {
     }
     v
 }
-
-// ---------- JSON clients ----------
 
 fn read_json(path: &Path) -> Result<Value> {
     match std::fs::read_to_string(path) {
@@ -168,7 +156,6 @@ fn json_status(files: &[PathBuf], exe: &str) -> Result<Status> {
     Ok(best)
 }
 
-/// Add (`Some(exe)`) or remove (`None`) our server in a `{"mcpServers": {...}}` file.
 fn json_write(path: &Path, exe: Option<&str>) -> Result<()> {
     let mut v = read_json(path)?;
     if !v.is_object() {
@@ -211,17 +198,14 @@ fn same_path(a: &str, b: &str) -> bool {
     }
 }
 
-// ---------- Claude Code (its own CLI) ----------
-
 fn claude(args: &[&str]) -> Result<std::process::Output> {
-    // `claude` is often a .cmd shim on Windows, which only `cmd /C` can start.
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         let found = crate::local::find_program("claude").ok_or_else(|| anyhow!("could not run claude: it was not found"))?;
         let mut c = Command::new(found);
         c.args(args);
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
+        c.creation_flags(0x0800_0000);
         c
     };
     #[cfg(not(windows))]
@@ -251,8 +235,6 @@ fn claude_code_status(exe: &str) -> Result<Status> {
     if !installed {
         return Ok(Status::Missing);
     }
-    // ~/.claude.json holds user-scope servers; reading it is much faster than
-    // `claude mcp get`, which starts the server to health-check it.
     let cfg = read_json(&dirs::home_dir().unwrap_or_default().join(".claude.json")).unwrap_or(json!({}));
     Ok(match cfg["mcpServers"][SERVER]["command"].as_str() {
         Some(c) if same_path(c, exe) => Status::Added,
@@ -260,8 +242,6 @@ fn claude_code_status(exe: &str) -> Result<Status> {
         None => Status::NotAdded,
     })
 }
-
-// ---------- Codex (~/.codex/config.toml) ----------
 
 fn codex_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".codex")
@@ -305,7 +285,6 @@ fn codex_status(exe: &str) -> Result<Status> {
     })
 }
 
-/// The `[mcp_servers.burrow]` table (header to the next table), if present.
 fn toml_block(text: &str) -> Option<String> {
     let start = text.lines().position(|l| l.trim() == CODEX_HEADER)?;
     let lines: Vec<&str> = text.lines().collect();
@@ -319,7 +298,6 @@ fn codex_write(exe: Option<&str>) -> Result<()> {
     }
     let path = codex_dir().join("config.toml");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    // drop our existing table, keep everything else as written
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = vec![];
     let mut skipping = false;
@@ -342,7 +320,7 @@ fn codex_write(exe: Option<&str>) -> Result<()> {
         if !out.is_empty() {
             out.push(String::new());
         }
-        let quoted = serde_json::to_string(exe)?; // a JSON string is a valid TOML basic string
+        let quoted = serde_json::to_string(exe)?;
         out.push(CODEX_HEADER.into());
         out.push(format!("command = {quoted}"));
         out.push("args = [\"--mcp\"]".into());

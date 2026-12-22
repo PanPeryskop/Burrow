@@ -90,7 +90,7 @@ pub fn card(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.checkbox(&mut st.some_hosts, "Only some servers").on_hover_text("Hand a few servers to a colleague: only their keys, tunnels, apps and history go along");
         if st.some_hosts {
-            egui::ScrollArea::vertical().id_salt("bundle-hosts").max_height(140.0).show(ui, |ui| {
+            kit::list(140.0).id_salt("bundle-hosts").show(ui, |ui| {
                 for (id, name) in &hosts {
                     let mut on = st.hosts.contains(id);
                     if ui.checkbox(&mut on, name).changed() {

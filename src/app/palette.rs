@@ -1,4 +1,19 @@
-use super::*;impl App {
+use super::*;
+
+const MOST_SERVERS: usize = 60;
+
+fn rank(title: &str, q: &str) -> u8 {
+    let title = title.trim_start_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    match title.find(q) {
+        Some(0) if title.len() == q.len() => 0,
+        Some(0) => 1,
+        Some(_) if title.contains(&format!(" {q}")) => 2,
+        Some(_) => 3,
+        None => 4,
+    }
+}
+
+impl App {
     pub(super) fn palette_ui(&mut self, ctx: &egui::Context) {
         let Some((mut q, mut sel)) = self.palette.take() else { return };
         enum Item {
@@ -21,9 +36,13 @@ use super::*;impl App {
                 items.push((format!("\u{E2DE} Connect to {}", h.target()), "quick connect".into(), Item::Quick(h)));
             }
         }
-        for h in self.vault.hosts.iter().filter(|h| h.matches(&q)) {
+        let mut hosts: Vec<&Host> = self.vault.hosts.iter().filter(|h| h.matches(&q)).collect();
+        hosts.sort_by(|a, b| b.last_connected.cmp(&a.last_connected));
+        for h in hosts.into_iter().take(MOST_SERVERS) {
             items.push((format!("\u{E3D0} {}", h.display_name()), h.target(), Item::Connect(h.clone())));
-            items.push((format!("\u{E24A} Files on {}", h.display_name()), "SFTP".into(), Item::Sftp(h.clone())));
+            if !q.trim().is_empty() {
+                items.push((format!("\u{E24A} Files on {}", h.display_name()), "SFTP".into(), Item::Sftp(h.clone())));
+            }
         }
         let ql = q.trim().to_lowercase();
         for w in self.vault.settings.workspaces.iter().filter(|w| !ql.is_empty() && (w.name.to_lowercase().contains(&ql) || "workspace".contains(&ql))) {
@@ -38,6 +57,9 @@ use super::*;impl App {
         if ql.len() >= 2 {
             use egui_phosphor::regular as ic;
             for h in &self.vault.hosts {
+                if items.len() > 6 * MOST_SERVERS {
+                    break;
+                }
                 let host_hit = h.matches(&q);
                 let tools = [
                     (ic::HARD_DRIVES, "Disk usage on", "what fills the disk", 1u8, "disk usage space clean"),
@@ -69,7 +91,7 @@ use super::*;impl App {
                 }
             }
         }
-        for s in self.vault.snippets.iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q.to_lowercase())) {
+        for s in self.vault.snippets.iter().filter(|s| !ql.is_empty() && s.name.to_lowercase().contains(&q.to_lowercase())) {
             items.push((format!("\u{E860}  {}", s.name), "paste snippet into terminal".into(), Item::Saved(s.clone())));
         }
         if let Some(s) = self.active_session().filter(|s| s.local.is_none() && q.trim().len() >= 2) {
@@ -82,8 +104,9 @@ use super::*;impl App {
             ("Keys", Page::Keychain),
             ("Tunnels (port forwarding)", Page::Forwarding),
             ("Snippets", Page::Snippets),
+            ("Scenarios", Page::Scenarios),
             ("Known servers", Page::KnownHosts),
-            ("Connection history", Page::Logs),
+            ("Connection history", Page::Connections),
             ("Apps", Page::Apps),
             ("Monitoring", Page::Monitor),
             ("Services (pm2, Docker, systemd)", Page::Services),
@@ -101,6 +124,9 @@ use super::*;impl App {
             if q.is_empty() || name.to_lowercase().contains(&q.to_lowercase()) {
                 items.push((format!("\u{E272} {name}"), "open".into(), Item::Action(name, page)));
             }
+        }
+        if !ql.is_empty() {
+            items.sort_by_key(|i| if matches!(i.2, Item::Quick(_)) { 0 } else { rank(&i.0, &ql) });
         }
         let mut chosen: Option<usize> = None;
         let mut close = false;
@@ -154,8 +180,11 @@ use super::*;impl App {
                 sel = sel.min(items.len().saturating_sub(1));
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for (k, (title, sub, _)) in items.iter().enumerate() {
+                    for (k, (title, sub, item)) in items.iter().enumerate() {
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                        if k != sel && !ui.is_rect_visible(rect) {
+                            continue;
+                        }
                         let resp = resp.choice(egui::accesskit::Role::ListBoxOption, &format!("{title}, {sub}"), k == sel);
                         if k == sel || resp.hovered() {
                             ui.painter().rect_filled(rect, 6.0, pal::SELECTED());
@@ -165,7 +194,10 @@ use super::*;impl App {
                         let title_max_x = (rect.right() - sub_w - 22.0).max(rect.left() + 60.0);
                         let title_clip = Rect::from_min_max(rect.min, Pos2::new(title_max_x, rect.max.y)).intersect(ui.clip_rect());
                         let sub_clip = Rect::from_min_max(Pos2::new(title_max_x + 4.0, rect.min.y), rect.max).intersect(ui.clip_rect());
-                        ui.painter().with_clip_rect(title_clip).text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.0), pal::TEXT());
+                        let name = ui.painter().with_clip_rect(title_clip).text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.0), pal::TEXT());
+                        if matches!(item, Item::Connect(h) | Item::Sftp(h) if h.production) {
+                            ui.painter().with_clip_rect(title_clip).text(name.right_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, "PROD", egui::FontId::proportional(10.0), pal::DANGER());
+                        }
                         ui.painter().with_clip_rect(sub_clip).text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, sub, sub_font, pal::MUTED());
                         if resp.clicked() {
                             chosen = Some(k);
@@ -216,6 +248,7 @@ use super::*;impl App {
                         self.page = page;
                         if name.starts_with("Move to") {
                             self.pages.settings_tab = 4;
+                            self.pages.share_by = Some(3);
                         }
                         if name == "New server" {
                             self.new_host();

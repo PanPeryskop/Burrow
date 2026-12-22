@@ -1,7 +1,3 @@
-//! The vault: everything the user saves (hosts, keys, snippets, forwards...).
-//! Stored as JSON in the user's app-data folder and shared by the window and the
-//! MCP server, so agents and the user always see the same data.
-
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -32,21 +28,23 @@ pub struct Host {
     pub tags: Vec<String>,
     pub color: [u8; 3],
     pub notes: String,
-    /// Snippet run automatically after the terminal opens.
     pub startup_snippet: String,
     pub favorite: bool,
-    /// Whether AI agents (MCP) may use this host.
+    #[serde(default = "yes")]
     pub agent_access: bool,
     pub agent_read_only: bool,
     pub agent_full_until: i64,
     pub agent_confirm: Option<ConfirmLevel>,
     pub keepalive_secs: u32,
-    /// Saved host to tunnel through (ProxyJump), by id. Empty: connect directly.
     pub jump_host: String,
     pub last_connected: String,
     pub connect_count: u32,
     pub production: bool,
     pub mac: String,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Host {
@@ -67,7 +65,7 @@ impl Default for Host {
             notes: String::new(),
             startup_snippet: String::new(),
             favorite: false,
-            agent_access: true,
+            agent_access: false,
             agent_read_only: false,
             agent_full_until: 0,
             agent_confirm: None,
@@ -111,7 +109,6 @@ impl Host {
         }
         s.to_uppercase()
     }
-    /// Parse "user@host:port" into a throwaway host for quick connect.
     pub fn parse_quick(s: &str) -> Option<Host> {
         let s = s.trim().trim_start_matches("ssh ").trim();
         if s.is_empty() || s.contains(' ') {
@@ -273,9 +270,7 @@ impl Default for Snippet {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ForwardKind {
-    /// Local port -> (through server) -> destination host:port
     Local,
-    /// Local SOCKS5 proxy that tunnels everything through the server.
     Dynamic,
     Remote,
 }
@@ -321,6 +316,13 @@ impl Default for PortForward {
 }
 
 impl PortForward {
+    pub fn auto_name(&self) -> String {
+        match self.kind {
+            ForwardKind::Dynamic => format!("SOCKS proxy {}", self.bind_port),
+            _ => format!("Port {}", self.dest_port),
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self.kind {
             ForwardKind::Local => format!(
@@ -414,6 +416,7 @@ pub struct AgentSettings {
     pub allow_app_control: bool,
     pub allow_deploy: bool,
     pub folders: Vec<String>,
+    pub blocked_folders: Vec<String>,
     pub per_server: bool,
     pub dry_run: bool,
 }
@@ -431,6 +434,7 @@ impl Default for AgentSettings {
             allow_app_control: true,
             allow_deploy: true,
             folders: vec![],
+            blocked_folders: vec![],
             per_server: false,
             dry_run: false,
         }
@@ -496,6 +500,8 @@ pub struct Settings {
     pub term_theme: usize,
     pub scrollback: usize,
     pub confirm_close: bool,
+    pub list_view: bool,
+    pub hidden_pages: Vec<String>,
     pub search_key_in_terminal: bool,
     pub copy_on_select: bool,
     pub check_updates: bool,
@@ -706,6 +712,8 @@ impl Default for Settings {
             term_theme: 0,
             scrollback: 5000,
             confirm_close: true,
+            list_view: false,
+            hidden_pages: vec![],
             search_key_in_terminal: false,
             copy_on_select: false,
             check_updates: true,
@@ -834,11 +842,8 @@ impl Default for BackupJob {
     }
 }
 
-/// Worked out once: this used to call `create_dir_all` every time, and it runs
-/// from per-frame code (vault mtime checks, log reads).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum AppKind {
-    /// Detect from the project files on deploy.
     #[default]
     Auto,
     Node,
@@ -868,7 +873,6 @@ impl AppKind {
     }
 }
 
-/// An app deployed to a server with `deploy_app` (or the Apps page).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppDef {
@@ -876,9 +880,7 @@ pub struct AppDef {
     pub name: String,
     pub host_id: String,
     pub kind: AppKind,
-    /// Project folder on this computer.
     pub local_path: String,
-    /// Folder on the server; empty means ~/apps/<name>.
     pub remote_dir: String,
     pub port: u16,
     pub health_path: String,
@@ -888,7 +890,6 @@ pub struct AppDef {
     pub domain: String,
     pub env: Vec<(String, String)>,
     pub keep_releases: u32,
-    /// What the last deploy actually used (resolved from Auto).
     pub detected_kind: AppKind,
     pub current_release: String,
     pub last_deploy: String,
@@ -899,6 +900,8 @@ pub struct AppDef {
     pub branch: String,
     pub preview_of: String,
     pub remove_at: i64,
+    #[serde(default = "yes")]
+    pub listen_everywhere: bool,
 }
 
 impl Default for AppDef {
@@ -928,12 +931,12 @@ impl Default for AppDef {
             branch: String::new(),
             preview_of: String::new(),
             remove_at: 0,
+            listen_everywhere: false,
         }
     }
 }
 
 impl AppDef {
-    /// A name safe for folders, pm2 and Docker: lowercase letters, digits, dashes.
     pub fn slug(&self) -> String {
         let s: String = self.name.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         let s = s.trim_matches('-').to_string();
@@ -965,8 +968,6 @@ pub fn data_dir() -> PathBuf {
     .clone()
 }
 
-/// The app used to be called Shellport. Copy its vault and logs into the new
-/// folder once, so nothing is lost. The old folder is left in place as a backup.
 fn migrate_old_data(old: &std::path::Path, new: &std::path::Path) {
     if new.join("vault.json").exists() || !old.join("vault.json").exists() {
         return;
@@ -1125,7 +1126,6 @@ impl Vault {
         }
     }
 
-    /// First-run content: a couple of handy snippets, no hosts.
     pub fn starter() -> Vault {
         let mut v = Vault::default();
         for (name, cmd, desc) in [
@@ -1278,8 +1278,6 @@ impl Vault {
     }
 }
 
-// ---------- Encrypted backup (export / import) ----------
-
 #[derive(Serialize, Deserialize)]
 struct Backup {
     format: String,
@@ -1342,7 +1340,6 @@ pub fn import_encrypted(text: &str, password: &str) -> Result<Vault> {
     Ok(serde_json::from_slice(&plain)?)
 }
 
-/// Merge another vault into this one (by id; newer entries are added, existing kept).
 pub fn merge(into: &mut Vault, other: Vault) -> usize {
     let mut n = 0;
     for h in other.hosts {
@@ -1425,14 +1422,25 @@ pub fn parse_known_hosts(text: &str) -> Vec<KnownHost> {
     out
 }
 
-fn merge_list<T: Clone + PartialEq, K: PartialEq>(base: &[T], ours: Vec<T>, theirs: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+fn merge_fields<T: Serialize + serde::de::DeserializeOwned>(base: &T, ours: &T, theirs: &T) -> Option<T> {
+    use serde_json::Value;
+    let (Value::Object(b), Value::Object(o), Value::Object(mut out)) = (serde_json::to_value(base).ok()?, serde_json::to_value(ours).ok()?, serde_json::to_value(theirs).ok()?) else { return None };
+    for (k, v) in o {
+        if b.get(&k) != Some(&v) {
+            out.insert(k, v);
+        }
+    }
+    serde_json::from_value(Value::Object(out)).ok()
+}
+
+fn merge_list<T: Clone + PartialEq + Serialize + serde::de::DeserializeOwned, K: PartialEq>(base: &[T], ours: Vec<T>, theirs: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
     let find = |list: &[T], k: &K| list.iter().position(|x| key(x) == *k);
     let mut out = Vec::with_capacity(theirs.len().max(ours.len()));
     for t in &theirs {
         let k = key(t);
         match (find(base, &k), find(&ours, &k)) {
             (Some(_), None) => {}
-            (Some(b), Some(o)) => out.push(if ours[o] == base[b] { t.clone() } else { ours[o].clone() }),
+            (Some(b), Some(o)) => out.push(if ours[o] == base[b] { t.clone() } else { merge_fields(&base[b], &ours[o], t).unwrap_or_else(|| ours[o].clone()) }),
             (None, Some(o)) => out.push(ours[o].clone()),
             (None, None) => out.push(t.clone()),
         }
@@ -1451,17 +1459,10 @@ fn merge_list<T: Clone + PartialEq, K: PartialEq>(base: &[T], ours: Vec<T>, thei
 }
 
 fn merge_settings(base: &Settings, ours: Settings, theirs: Settings) -> Settings {
-    use serde_json::Value;
     if ours == *base {
         return theirs;
     }
-    let (Ok(Value::Object(b)), Ok(Value::Object(o)), Ok(Value::Object(mut out))) = (serde_json::to_value(base), serde_json::to_value(&ours), serde_json::to_value(&theirs)) else { return ours };
-    for (k, v) in o {
-        if b.get(&k) != Some(&v) {
-            out.insert(k, v);
-        }
-    }
-    serde_json::from_value(Value::Object(out)).unwrap_or(ours)
+    merge_fields(base, &ours, &theirs).unwrap_or(ours)
 }
 
 pub fn merge3(base: &Vault, ours: Vault, theirs: Vault) -> Vault {
@@ -1528,15 +1529,101 @@ pub enum LocalAccess {
     Never(String),
 }
 
-const PRIVATE_NAMES: [&str; 13] = [".ssh", ".aws", ".gnupg", ".kube", ".azure", ".password-store", "gcloud", "keychains", "keyrings", ".netrc", "_netrc", ".git-credentials", ".pgpass"];
-const PRIVATE_PATHS: [&str; 6] = ["/start menu/programs/startup", "/.config/autostart", "/library/launchagents", "/microsoft/credentials", "/microsoft/protect", "/.docker/config.json"];
+const PRIVATE_NAMES: [&str; 26] = [".npmrc", ".pypirc", ".gitconfig", ".vault-token", ".mozilla", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".ssh", ".aws", ".gnupg", ".kube", ".azure", ".password-store", "gcloud", "keychains", "keyrings", ".netrc", "_netrc", ".git-credentials", ".pgpass"];
+const PRIVATE_PATHS: [&str; 22] = ["/.config/gh/", "/.config/git/", "/.config/fish/", "/.config/rclone/", "/.config/powershell/", "/documents/powershell/", "/documents/windowspowershell/", "/.cargo/credentials", "/google/chrome/", "/google-chrome", "/chromium/", "/bravesoftware/", "/microsoft/edge/", "/mozilla/firefox/", "/application support/firefox/", "/opera software/", "/start menu/programs/startup", "/.config/autostart", "/library/launchagents", "/microsoft/credentials", "/microsoft/protect", "/.docker/config.json"];
+
+pub fn agent_downloads() -> PathBuf {
+    dirs::download_dir().unwrap_or_else(std::env::temp_dir)
+}
 
 pub fn agent_folders(v: &Vault) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = v.settings.agent.folders.iter().chain(&v.settings.agent_chat.recent_folders).chain([&v.settings.agent_chat.folder]).chain(v.apps.iter().map(|a| &a.local_path)).filter(|p| !p.trim().is_empty()).map(PathBuf::from).collect();
-    out.extend(dirs::download_dir());
+    out.push(agent_downloads());
     out.push(std::env::temp_dir());
-    out.extend(std::env::current_dir().ok().filter(|d| !std::env::var_os("SystemRoot").is_some_and(|w| comparable(d.clone()).starts_with(comparable(PathBuf::from(w))))));
+    out.retain(|p| !blocked_for_agents(v, p) || v.settings.agent.folders.iter().any(|f| std::path::Path::new(f) == p));
     out
+}
+
+pub fn agent_local_access(v: &Vault, p: &std::path::Path, folder: Option<&std::path::Path>, home: Option<&std::path::Path>) -> LocalAccess {
+    let mut folders = agent_folders(v);
+    let system = std::env::var_os("SystemRoot").map(|w| comparable(PathBuf::from(w)));
+    folders.extend(folder.map(PathBuf::from).filter(|d| !blocked_for_agents(v, d) && !system.as_ref().is_some_and(|w| comparable(d.clone()).starts_with(w))));
+    let access = local_access(p, &folders, home);
+    if access != LocalAccess::Allowed {
+        return access;
+    }
+    let full = resolve_path(p).map(comparable).unwrap_or_default();
+    let nearest = |all: &[PathBuf]| all.iter().filter_map(|f| resolve_path(f)).map(comparable).filter(|f| full.starts_with(f)).map(|f| f.components().count()).max();
+    let blocked: Vec<PathBuf> = v.settings.agent.blocked_folders.iter().map(PathBuf::from).collect();
+    if nearest(&blocked) > nearest(&folders) {
+        return LocalAccess::Ask(format!("Uses {}, in a folder you took away from agents", p.display()));
+    }
+    access
+}
+
+fn blocked_for_agents(v: &Vault, p: &std::path::Path) -> bool {
+    v.settings.agent.blocked_folders.iter().any(|b| comparable(PathBuf::from(b)) == comparable(p.to_path_buf()))
+}
+
+pub fn clean_remote(p: &str) -> String {
+    let p = p.trim();
+    let mut rooted = p.starts_with('/');
+    let mut parts: Vec<&str> = vec![];
+    for part in p.split('/') {
+        match (part, parts.last().copied()) {
+            ("" | ".", _) => {}
+            ("..", Some("~")) => {
+                rooted = true;
+                parts = vec!["home"];
+            }
+            ("..", None) if rooted => {}
+            ("..", None | Some("..")) => parts.push(".."),
+            ("..", Some(_)) => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    match (rooted, parts.is_empty()) {
+        (true, _) => format!("/{}", parts.join("/")),
+        (false, true) => ".".into(),
+        (false, false) => parts.join("/"),
+    }
+}
+
+pub fn holds_secrets(p: &str) -> bool {
+    let clean = clean_remote(p).to_lowercase();
+    let someones_home = |root: &str| clean.strip_prefix(root).is_some_and(|r| !r.contains('/'));
+    remote_private(&clean)
+        || matches!(clean.as_str(), "." | "~" | "/" | "/root" | "/home" | "/users" | "/etc" | "/etc/ssl" | "/etc/ssh")
+        || ["/home/", "/users/", "../"].iter().any(|r| someones_home(r))
+        || matches!(clean.rsplit('/').next(), Some(".." | ".config" | ".docker"))
+}
+
+pub fn remote_private(p: &str) -> bool {
+    let p = clean_remote(p).to_lowercase();
+    let parts: Vec<&str> = p.split('/').collect();
+    let name = parts.last().copied().unwrap_or_default();
+    let open = |ends: &[&str]| ends.iter().any(|e| name.ends_with(e));
+    if parts.iter().any(|c| matches!(*c, ".aws" | ".gnupg" | ".kube" | ".azure" | ".password-store" | "gcloud")) || p.contains(".config/rclone") || p.contains(".config/gh") || p.contains(".docker/config.json") || p.contains("/etc/ssl/private") {
+        return true;
+    }
+    if parts.contains(&".ssh") {
+        return !(matches!(name, "authorized_keys" | "config" | "known_hosts") || open(&[".pub"]));
+    }
+    if matches!(name, ".netrc" | ".pgpass" | ".git-credentials" | ".npmrc" | ".pypirc" | ".my.cnf" | ".vault-token" | ".bash_history" | ".zsh_history") {
+        return true;
+    }
+    if p.contains("etc/") && matches!(name, "shadow" | "gshadow" | "shadow-" | "gshadow-") || p.contains("/proc/") && name == "environ" {
+        return true;
+    }
+    if name == ".env" || name.starts_with(".env.") {
+        return !open(&[".example", ".sample", ".template", ".dist"]);
+    }
+    if ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "ssh_host_"].iter().any(|k| name.starts_with(k)) || open(&[".key", ".p12", ".pfx"]) {
+        return !open(&[".pub"]);
+    }
+    name.ends_with(".pem") && !p.contains("certs/") && !name.contains("cert") && !name.contains("chain")
 }
 
 pub fn local_access(p: &std::path::Path, folders: &[PathBuf], home: Option<&std::path::Path>) -> LocalAccess {
@@ -1560,8 +1647,6 @@ pub fn local_access(p: &std::path::Path, folders: &[PathBuf], home: Option<&std:
     }
 }
 
-// ---------- Agent activity log ----------
-
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AgentLogEntry {
@@ -1579,7 +1664,6 @@ pub fn agent_log(tool: &str, summary: &str, ok: bool) {
         summary: crate::ai::redact(summary).chars().take(300).collect(),
         ok,
     };
-    // Keep the log small: the Agents page re-reads it every couple of seconds.
     let path = agent_log_path();
     if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
         let _ = std::fs::rename(&path, path.with_extension("old.jsonl"));
@@ -1658,7 +1742,7 @@ mod tests {
         let mut copy = Host { address: "web.example.com.".into(), ..Default::default() };
         limit_like(std::slice::from_ref(&blocked), &mut copy);
         assert!(!copy.agent_access && copy.production);
-        let mut other_port = Host { address: "web.example.com".into(), port: 2222, ..Default::default() };
+        let mut other_port = Host { address: "web.example.com".into(), port: 2222, agent_access: true, ..Default::default() };
         limit_like(&[blocked], &mut other_port);
         assert!(other_port.agent_access);
     }
@@ -1760,5 +1844,48 @@ mod tests {
         assert!(touches_data_dir(dir.parent().unwrap()));
         assert!(touches_data_dir(&dir.join("..").join("..")));
         assert!(!touches_data_dir(&std::env::temp_dir().join("burrow-guard-test")));
+    }
+
+    #[test]
+    fn new_servers_start_closed_to_agents() {
+        assert!(!Host::default().agent_access);
+        let old: Host = serde_json::from_str(r#"{"id":"a","address":"web"}"#).unwrap();
+        assert!(old.agent_access);
+    }
+
+    #[test]
+    fn agents_stay_out_of_profiles_tokens_and_browsers() {
+        let dir = std::env::temp_dir().join(format!("burrow-private-{}", new_id()));
+        for p in [".npmrc", ".config/gh/hosts.yml", "Documents/PowerShell/profile.ps1", ".bashrc", ".gitconfig", "AppData/Local/Google/Chrome/User Data/Default/Login Data", ".mozilla/firefox/x/logins.json"] {
+            assert!(matches!(local_access(&dir.join(p), std::slice::from_ref(&dir), None), LocalAccess::Never(_)), "{p}");
+        }
+        for p in ["src/main.rs", "powershell-notes.txt", "firefox.md"] {
+            assert_eq!(local_access(&dir.join(p), std::slice::from_ref(&dir), None), LocalAccess::Allowed, "{p}");
+        }
+    }
+
+    #[test]
+    fn folders_can_be_taken_away_from_agents() {
+        let root = std::env::temp_dir().join("burrow-folders");
+        let at = |p: &str| root.join(p);
+        let mut v = Vault { apps: vec![AppDef { local_path: at("shop").to_string_lossy().into(), ..Default::default() }], ..Default::default() };
+        let ok = |v: &Vault, p: &str| agent_local_access(v, &at(p), None, None) == LocalAccess::Allowed;
+        assert!(ok(&v, "shop/index.html"));
+        v.settings.agent.blocked_folders = vec![at("shop").to_string_lossy().into()];
+        assert!(!ok(&v, "shop/index.html"));
+        assert!(ok(&v, "other/index.html"));
+        v.settings.agent.folders = vec![at("shop/public").to_string_lossy().into()];
+        assert!(ok(&v, "shop/public/index.html"));
+        assert!(!ok(&v, "shop/private/index.html"));
+    }
+
+    #[test]
+    fn different_fields_of_one_server_are_both_kept() {
+        let base = Vault { hosts: vec![host("a", "A")], ..Default::default() };
+        let (mut ours, mut theirs) = (base.clone(), base.clone());
+        ours.hosts[0].label = "mine".into();
+        theirs.hosts[0].password = "new".into();
+        let m = merge3(&base, ours, theirs);
+        assert_eq!((m.hosts[0].label.as_str(), m.hosts[0].password.as_str()), ("mine", "new"));
     }
 }

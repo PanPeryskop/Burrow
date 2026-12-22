@@ -1,7 +1,5 @@
 use super::*;
 
-/// Check every client (and optionally add/remove one first) off the UI thread:
-/// the Claude Code CLI can take a second or two to answer.
 pub(super) fn mcp_refresh(state: &Arc<Mutex<McpUi>>, exe: &str, ctx: &egui::Context, action: Option<(Client, bool)>) {
     state.lock().busy = true;
     let (state, exe, ctx) = (state.clone(), exe.to_string(), ctx.clone());
@@ -107,6 +105,41 @@ pub(super) fn copy_box(ui: &mut egui::Ui, app_toast: &mut Vec<String>, text: &st
     });
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum AgentMode {
+    Look,
+    Ask,
+    Free,
+}
+
+impl AgentMode {
+    fn about(self) -> (&'static str, &'static str, &'static str) {
+        use egui_phosphor::regular as icon;
+        match self {
+            AgentMode::Look => (icon::EYE, "Only look", "List servers and read files. No commands and no changes."),
+            AgentMode::Ask => (icon::HAND_PALM, "Ask me about changes", "Agents can work, and you allow or deny every change."),
+            AgentMode::Free => (icon::LIGHTNING, "Work alone", "Asks only before commands known to do damage, and on production."),
+        }
+    }
+
+    fn set(self, a: &mut model::AgentSettings) {
+        let work = self != AgentMode::Look;
+        (a.allow_exec, a.allow_file_write, a.allow_vault_edit, a.allow_app_control, a.allow_deploy, a.allow_secrets) = (work, work, work, work, work, false);
+        a.confirm = if self == AgentMode::Free { model::ConfirmLevel::Risky } else { model::ConfirmLevel::Changes };
+        a.confirm_chosen = true;
+        a.dry_run = false;
+    }
+
+    fn of(a: &model::AgentSettings) -> Option<AgentMode> {
+        [AgentMode::Look, AgentMode::Ask, AgentMode::Free].into_iter().find(|m| {
+            let mut same = a.clone();
+            m.set(&mut same);
+            same.confirm_chosen = a.confirm_chosen;
+            same == *a
+        })
+    }
+}
+
 pub(super) const TIMED: [(&str, i64); 4] = [("Full access for 30 minutes", 30), ("Full access for 2 hours", 120), ("Full access for 8 hours", 480), ("Full access for 24 hours", 1440)];
 
 pub(super) fn agent_servers(app: &mut App, ui: &mut egui::Ui) {
@@ -184,7 +217,7 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(6.0);
             mcp_clients_ui(app, ui, &exe);
             ui.add_space(6.0);
-            egui::CollapsingHeader::new(RichText::new("Other apps: manual setup").color(pal::MUTED())).id_salt("mcp-manual").show(ui, |ui| {
+            let r = egui::CollapsingHeader::new(RichText::new("Other apps: manual setup").color(pal::MUTED())).id_salt("mcp-manual").show(ui, |ui| {
                 ui.label(RichText::new("Command line (Claude Code)").size(12.5).color(pal::MUTED()));
                 copy_box(ui, &mut toasts, &format!("claude mcp add burrow -s user -- \"{exe}\" --mcp"));
                 ui.add_space(6.0);
@@ -192,6 +225,7 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                 let json = serde_json::json!({"mcpServers": {"burrow": {"command": exe, "args": ["--mcp"]}}});
                 copy_box(ui, &mut toasts, &serde_json::to_string_pretty(&json).unwrap_or_default());
             });
+            kit::reveal(ui, &r);
         });
         ui.add_space(10.0);
         kit::card_frame().show(ui, |ui| {
@@ -201,13 +235,22 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
             let mut changed = false;
             changed |= ui.checkbox(&mut a.enabled, "Allow AI agents at all").changed();
             ui.add_enabled_ui(a.enabled, |ui| {
-                ui.label(RichText::new("Ask me first").strong().color(pal::TEXT()));
-                for level in [model::ConfirmLevel::Changes, model::ConfirmLevel::Risky, model::ConfirmLevel::Off] {
-                    if ui.radio_value(&mut a.confirm, level, level.label()).changed() {
-                        a.confirm_chosen = true;
-                        changed = true;
+                let now = AgentMode::of(a);
+                let w = ((ui.available_width() - 20.0) / 3.0 - 1.0).max(120.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    for m in [AgentMode::Look, AgentMode::Ask, AgentMode::Free] {
+                        let (icon, title, text) = m.about();
+                        if kit::tile(ui, Vec2::new(w, 88.0), icon, title, text, now == Some(m)).clicked() {
+                            m.set(a);
+                            changed = true;
+                        }
                     }
+                });
+                if now.is_none() {
+                    ui.label(RichText::new("You use your own mix of permissions. See below.").size(12.0).color(pal::MUTED()));
                 }
+                ui.add_space(6.0);
                 if a.confirm == model::ConfirmLevel::Off {
                     let text = "Agents can delete files, stop services and change servers without asking you. One misread instruction, or a trap hidden in a file they read, is enough.";
                     egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.14)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
@@ -216,16 +259,29 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                 } else {
                     ui.label(RichText::new("Burrow shows the action and waits up to 3 minutes for Allow or Deny. With the window closed the answer is no.").size(12.0).color(pal::MUTED()));
                 }
-                ui.add_space(4.0);
-                changed |= ui.checkbox(&mut a.dry_run, "Only let them plan: changes wait on the Changes page until I run them").on_hover_text("Agents can still look around: list servers, read files and run simple commands such as ls or docker ps.").changed();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Agents may").strong().color(pal::TEXT()));
-                changed |= ui.checkbox(&mut a.allow_exec, "Run commands on servers").changed();
-                changed |= ui.checkbox(&mut a.allow_file_write, "Change files (upload, write, delete, rename, zip)").changed();
-                changed |= ui.checkbox(&mut a.allow_vault_edit, "Add or change servers, snippets, keys and tunnels").changed();
-                changed |= ui.checkbox(&mut a.allow_app_control, "Open and type into terminals in this window").changed();
-                changed |= ui.checkbox(&mut a.allow_deploy, "Deploy and manage apps on servers").changed();
-                changed |= ui.checkbox(&mut a.allow_secrets, "See and set passwords and private keys (not recommended)").changed();
+                if a.confirm == model::ConfirmLevel::Risky {
+                    ui.label(RichText::new("Burrow knows risky commands from a list. It is a help, not a wall: a script or an unusual command can do harm without being on it. Pick \"any change\" to see everything.").size(12.0).color(pal::MUTED()));
+                }
+                let r = egui::CollapsingHeader::new(RichText::new("Choose each permission").color(pal::TEXT())).id_salt("agent-permissions").show(ui, |ui| {
+                    ui.label(RichText::new("Ask me first").strong().color(pal::TEXT()));
+                    for level in [model::ConfirmLevel::Changes, model::ConfirmLevel::Risky, model::ConfirmLevel::Off] {
+                        if ui.radio_value(&mut a.confirm, level, level.label()).changed() {
+                            a.confirm_chosen = true;
+                            changed = true;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    changed |= ui.checkbox(&mut a.dry_run, "Only let them plan: changes wait on the Changes page until I run them").on_hover_text("Agents can still look around: list servers, read files and run simple commands such as ls or docker ps.").changed();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Agents may").strong().color(pal::TEXT()));
+                    changed |= ui.checkbox(&mut a.allow_exec, "Run commands on servers").changed();
+                    changed |= ui.checkbox(&mut a.allow_file_write, "Change files (upload, write, delete, rename, zip)").changed();
+                    changed |= ui.checkbox(&mut a.allow_vault_edit, "Add or change servers, snippets, keys and tunnels").changed();
+                    changed |= ui.checkbox(&mut a.allow_app_control, "Open and type into terminals in this window").changed();
+                    changed |= ui.checkbox(&mut a.allow_deploy, "Deploy and manage apps on servers").changed();
+                    changed |= ui.checkbox(&mut a.allow_secrets, "See and set passwords and private keys (not recommended)").changed();
+                });
+                kit::reveal(ui, &r);
             });
             if changed {
                 app.dirty = true;
@@ -237,7 +293,7 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             kit::heading(ui, "Servers");
-            ui.label(RichText::new("Read only lets agents list and read files and terminals, but not change anything or run commands.").size(12.0).color(pal::MUTED()));
+            ui.label(RichText::new("New servers start closed to agents: turn on the ones they may use. Read only lets agents list and read files and terminals, but not change anything or run commands.").size(12.0).color(pal::MUTED()));
             let more = &mut app.vault.settings.agent.per_server;
             app.dirty |= ui.checkbox(more, "More control per server: full access for a limited time, and when to ask").changed();
             ui.add_space(4.0);
@@ -284,16 +340,17 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
         kit::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let tools = crate::mcp::tool_list();
-            egui::CollapsingHeader::new(RichText::new(format!("All {} tools agents can call", tools.len())).color(pal::TEXT())).id_salt("mcp-tools").show(ui, |ui| {
+            let r = egui::CollapsingHeader::new(RichText::new(format!("All {} tools agents can call", tools.len())).color(pal::TEXT())).id_salt("mcp-tools").show(ui, |ui| {
                 ui.label(RichText::new("Tools named app_... need this window open: with them agents open terminal tabs you can watch, type into them and start tunnels.").size(12.0).color(pal::MUTED()));
                 egui::Grid::new("tools").num_columns(2).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
                     for (name, desc) in tools {
-                        ui.label(RichText::new(name).monospace().size(12.0).color(pal::ACCENT()));
+                        ui.label(RichText::new(*name).monospace().size(12.0).color(pal::ACCENT()));
                         ui.label(RichText::new(desc.split(". ").next().unwrap_or("")).size(12.0).color(pal::TEXT()));
                         ui.end_row();
                     }
                 });
             });
+            kit::reveal(ui, &r);
         });
     });
     for t in toasts {
@@ -303,6 +360,8 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
 
 pub(super) fn agent_folders_card(app: &mut App, ui: &mut egui::Ui) {
     let mut remove = None;
+    let mut block = None;
+    let mut allow = None;
     let mut add = false;
     let own = app.vault.settings.agent.folders.clone();
     let other: Vec<String> = model::agent_folders(&app.vault).iter().map(|p| p.to_string_lossy().to_string()).filter(|p| !own.contains(p)).collect();
@@ -314,12 +373,12 @@ pub(super) fn agent_folders_card(app: &mut App, ui: &mut egui::Ui) {
                 add = ui.button(format!("{}  Add folder", egui_phosphor::regular::FOLDER_PLUS)).clicked();
             });
         });
-        ui.label(RichText::new("Agents can upload from and download to these folders without asking. Grey ones are always allowed: downloads, temporary files, your apps and agent chats. For any other place Burrow asks you first. Places with keys, passwords and startup programs are always off limits.").size(12.0).color(pal::MUTED()));
+        ui.label(RichText::new("Agents can upload from and download to these folders without asking. Burrow adds the grey ones by itself: downloads, temporary files, your apps and agent chats. Remove those you don't want. For any other place Burrow asks you first. Places with keys, passwords and startup programs are always off limits.").size(12.0).color(pal::MUTED()));
         ui.add_space(4.0);
         for f in &own {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove").clicked() {
+                    if crate::ui::small_button(ui, "Remove").clicked() {
                         remove = Some(f.clone());
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -330,7 +389,26 @@ pub(super) fn agent_folders_card(app: &mut App, ui: &mut egui::Ui) {
         }
         for f in &other {
             ui.horizontal(|ui| {
-                ui.add(egui::Label::new(RichText::new(f).monospace().size(12.5).color(pal::MUTED())).truncate()).on_hover_text("Always allowed: your downloads and temporary files, and the folders of your apps and agent chats");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::ui::small_button(ui, "Remove").on_hover_text("Burrow then asks before an agent uses this folder").clicked() {
+                        block = Some(f.clone());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(f).monospace().size(12.5).color(pal::MUTED())).truncate());
+                    });
+                });
+            });
+        }
+        for f in &app.vault.settings.agent.blocked_folders {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::ui::small_button(ui, "Allow again").clicked() {
+                        allow = Some(f.clone());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(format!("Burrow asks: {f}")).size(12.5).color(pal::MUTED())).truncate());
+                    });
+                });
             });
         }
         if own.is_empty() && other.is_empty() {
@@ -347,6 +425,14 @@ pub(super) fn agent_folders_card(app: &mut App, ui: &mut egui::Ui) {
     if add {
         let fut = rfd::AsyncFileDialog::new().pick_folder();
         app.pages.pick_agent_folder.start(&app.shared.rt, ui.ctx(), async move { Ok(fut.await.map(|h| h.path().to_path_buf())) });
+    }
+    if let Some(f) = block {
+        app.vault.settings.agent.blocked_folders.push(f);
+        app.save();
+    }
+    if let Some(f) = allow {
+        app.vault.settings.agent.blocked_folders.retain(|x| *x != f);
+        app.save();
     }
     if let Some(f) = remove {
         app.vault.settings.agent.folders.retain(|x| *x != f);

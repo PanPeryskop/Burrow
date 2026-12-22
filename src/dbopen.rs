@@ -82,7 +82,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let mut action: Option<(Found, bool)> = None;
     let mut browse: Option<Found> = None;
-    egui::Window::new(format!("{}  Databases on {}", icon::DATABASE, v.host.display_name())).id(egui::Id::unique("db-open")).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(600.0_f32.min((ctx.content_rect().width() - 40.0).max(320.0))).show(ctx, |ui| {
+    egui::Window::new(format!("{}  Databases on {}", icon::DATABASE, v.host.display_name())).id(egui::Id::unique("db-open")).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(700.0_f32.min((ctx.content_rect().width() - 40.0).max(320.0))).show(ctx, |ui| {
         if v.found.running() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -107,11 +107,6 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             kit::card_frame().inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&f.db).strong().color(pal::TEXT()));
-                        let place = if f.container.is_empty() { "on the server".to_string() } else { format!("in Docker container {}", f.container) };
-                        ui.label(RichText::new(format!("{} {place}", if f.kind == BackupKind::Mysql { "MySQL" } else { "PostgreSQL" })).size(11.5).color(pal::MUTED()));
-                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(format!("{}  Use on this computer", icon::PLUGS_CONNECTED)).on_hover_text("Open a tunnel so database apps on this computer (DBeaver, TablePlus, pgAdmin) can connect").clicked() {
                             action = Some((f.clone(), false));
@@ -122,6 +117,12 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         if ui.button(format!("{}  Terminal", icon::TERMINAL_WINDOW)).on_hover_text("Open the database in a terminal").clicked() {
                             action = Some((f.clone(), true));
                         }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            let place = if f.container.is_empty() { "on the server".to_string() } else { format!("in Docker ({})", f.container) };
+                            let kind = if f.kind == BackupKind::Mysql { "MySQL" } else { "PostgreSQL" };
+                            ui.add(egui::Label::new(RichText::new(&f.db).strong().color(pal::TEXT())).truncate());
+                            ui.add(egui::Label::new(RichText::new(format!("{kind} {place}")).size(11.5).color(pal::MUTED())).truncate());
+                        });
                     });
                 });
                 let dest = if f.container.is_empty() { Some("127.0.0.1".to_string()) } else { None };
@@ -130,7 +131,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     let u = url(f, p);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&u).monospace().size(12.0).color(pal::ACCENT()));
-                        if ui.small_button(icon::COPY).on_hover_text("Copy").clicked() {
+                        if crate::ui::small_button(ui, icon::COPY).on_hover_text("Copy").clicked() {
                             ui.ctx().copy_text(u.clone());
                         }
                     });

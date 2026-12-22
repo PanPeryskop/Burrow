@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub const SNAPSHOT_LIMIT_KB: u64 = 512_000;
+pub const SNAPSHOT_TOTAL_KB: u64 = 2_048_000;
+const SNAPSHOT_ROOM_KB: u64 = 200_000;
 pub const FILE_LIMIT: u64 = 2_000_000;
 pub const KEEP_DAYS: i64 = 14;
 pub const CONFLICT: &str = "Changed since: ";
@@ -43,7 +45,13 @@ pub struct Change {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Step {
-    Snapshot { path: String, existed: bool, archive: String },
+    Snapshot {
+        path: String,
+        existed: bool,
+        archive: String,
+        #[serde(default)]
+        after: String,
+    },
     File { path: String, old: Option<String>, new: String, mode: Option<u32> },
     Move { from: String, to: String },
     Mode { path: String, mode: String },
@@ -76,6 +84,7 @@ pub struct Status {
     pub undone: bool,
     pub error: String,
     pub at: String,
+    pub done: usize,
 }
 
 impl Change {
@@ -448,8 +457,8 @@ pub fn vault_undo(v: &mut Vault, list: &[VaultItem], force: bool) -> Result<()> 
 }
 
 pub fn safe_target(p: &str) -> bool {
-    let t = p.trim().trim_end_matches('/');
-    !matches!(t, "" | "/" | "~" | "." | ".." | "$HOME" | "/root" | "/home" | "/etc" | "/usr" | "/var" | "/bin" | "/sbin" | "/lib" | "/boot" | "/opt" | "/srv") && !t.contains('\0')
+    let t = model::clean_remote(p);
+    !matches!(t.as_str(), "" | "/" | "~" | "." | ".." | "$HOME" | "/root" | "/home" | "/etc" | "/usr" | "/var" | "/bin" | "/sbin" | "/lib" | "/boot" | "/opt" | "/srv") && !t.contains('\0')
 }
 
 fn q(s: &str) -> String {
@@ -466,31 +475,74 @@ pub enum Snap {
     Skipped(String),
 }
 
+pub fn snapshot_cmd(path: &str, archive: &str, total_kb: u64) -> String {
+    format!(
+        "p={p}; c=\"{REMOTE_DIR}\"; a=\"$c/{archive}\"; mkdir -p \"$c\" && chmod 700 \"$c\" || exit 3; \
+         if [ -e \"$p\" ] || [ -L \"$p\" ]; then \
+           s=$(du -sk -- \"$p\" 2>/dev/null | cut -f1); s=${{s:-0}}; \
+           if [ \"$s\" -gt {SNAPSHOT_LIMIT_KB} ]; then echo \"BIG $s\"; exit 0; fi; \
+           f=$(df -Pk \"$c\" 2>/dev/null | awk 'NR==2 {{ print $4 }}'); \
+           if [ -n \"$f\" ] && [ \"$f\" -lt $((s + {SNAPSHOT_ROOM_KB})) ]; then echo \"FULL $f\"; exit 0; fi; \
+           for o in $(ls -tr \"$c\" | grep '\\.tgz$'); do u=$(du -sk \"$c\" | cut -f1); [ $((u + s)) -le {total_kb} ] && break; rm -f -- \"$c/$o\"; done; \
+           d=$(dirname -- \"$p\"); b=$(basename -- \"$p\"); \
+           if e=$(tar -czf \"$a\" -C \"$d\" -- \"$b\" 2>&1); then echo SAVED; else echo \"FAIL $(printf '%s' \"$e\" | head -c 300)\"; rm -f \"$a\"; fi; \
+         else echo MISSING; fi",
+        p = q(path)
+    )
+}
+
+pub fn fingerprint_cmd(path: &str) -> String {
+    let p = ssh::operand(path);
+    format!(
+        "{{ find {p} -type d -exec printf 'folder %s\\n' {{}} +; find {p} -type l -exec sh -c 'for l; do printf \"link %s %s\\n\" \"$l\" \"$(readlink \"$l\")\"; done' - {{}} +; \
+         find {p} -type f -exec cksum {{}} +; find {p} ! -type d ! -type l ! -type f -exec printf 'other %s\\n' {{}} +; }} 2>/dev/null | sort | cksum"
+    )
+}
+
+pub async fn fingerprint(h: &SshHandle, path: &str) -> String {
+    ssh::exec(h, &fingerprint_cmd(path), Duration::from_secs(60), None).await.map(|r| r.stdout.trim().to_string()).unwrap_or_default()
+}
+
+pub fn restore_cmd(path: &str, existed: bool, archive: &str, after: &str, force: bool) -> String {
+    let check = if force {
+        String::new()
+    } else if after.is_empty() {
+        format!("echo {} >&2; exit 1; ", q(&format!("{CONFLICT}Burrow could not note how {path} looked after the agent, so it can't tell if anyone changed it later")))
+    } else {
+        format!("[ \"$({})\" = {} ] || {{ echo {} >&2; exit 1; }}; ", fingerprint_cmd(path), q(after), q(&format!("{CONFLICT}{path} was changed again after the agent")))
+    };
+    format!(
+        "p={p}; a=\"{REMOTE_DIR}/{archive}\"; d=$(dirname -- \"$p\"); \
+         if [ {e} = 1 ] && [ ! -f \"$a\" ]; then echo 'The backup copy is no longer on the server' >&2; exit 1; fi; \
+         {check}\
+         if [ {e} = 0 ]; then rm -rf -- \"$p\"; exit $?; fi; \
+         b=$(basename -- \"$p\"); mkdir -p -- \"$d\" && t=$(mktemp -d \"$d/.burrow-undo.XXXXXX\") || exit 1; \
+         if ! tar -xzf \"$a\" -C \"$t\" || {{ [ ! -e \"$t/$b\" ] && [ ! -L \"$t/$b\" ]; }}; then rm -rf -- \"$t\"; echo 'The backup copy could not be unpacked, nothing was changed' >&2; exit 1; fi; \
+         if [ -e \"$p\" ] || [ -L \"$p\" ]; then mv -- \"$p\" \"$t/.burrow-old\" || {{ rm -rf -- \"$t\"; exit 1; }}; fi; \
+         if mv -- \"$t/$b\" \"$p\"; then rm -rf -- \"$t\" \"$a\"; else [ -e \"$t/.burrow-old\" ] && mv -- \"$t/.burrow-old\" \"$p\"; exit 1; fi",
+        p = q(path),
+        e = if existed { 1 } else { 0 }
+    )
+}
+
 pub async fn snapshot(h: &SshHandle, path: &str, change: &str, n: usize) -> Snap {
     if !safe_target(path) {
         return Snap::Skipped(format!("{path} is too big a folder to back up"));
     }
     let archive = archive_name(change, n);
-    let cmd = format!(
-        "p={p}; a=\"{REMOTE_DIR}/{archive}\"; mkdir -p \"{REMOTE_DIR}\" && chmod 700 \"{REMOTE_DIR}\" || exit 3; \
-         if [ -e \"$p\" ] || [ -L \"$p\" ]; then \
-           s=$(du -sk -- \"$p\" 2>/dev/null | cut -f1); \
-           if [ -n \"$s\" ] && [ \"$s\" -gt {SNAPSHOT_LIMIT_KB} ]; then echo \"BIG $s\"; exit 0; fi; \
-           d=$(dirname -- \"$p\"); b=$(basename -- \"$p\"); \
-           if tar -czf \"$a\" -C \"$d\" -- \"$b\" 2>/tmp/burrow-undo-$$.err; then echo SAVED; else echo \"FAIL $(head -c 300 /tmp/burrow-undo-$$.err)\"; rm -f \"$a\"; fi; rm -f /tmp/burrow-undo-$$.err; \
-         else echo MISSING; fi",
-        p = q(path)
-    );
+    let cmd = snapshot_cmd(path, &archive, SNAPSHOT_TOTAL_KB);
     match ssh::exec(h, &cmd, Duration::from_secs(300), None).await {
         Ok(r) => {
             let out = r.stdout.trim().to_string();
             if out == "SAVED" {
-                Snap::Saved(Step::Snapshot { path: path.into(), existed: true, archive })
+                Snap::Saved(Step::Snapshot { path: path.into(), existed: true, archive, after: String::new() })
             } else if out == "MISSING" {
-                Snap::Missing(Step::Snapshot { path: path.into(), existed: false, archive })
+                Snap::Missing(Step::Snapshot { path: path.into(), existed: false, archive, after: String::new() })
             } else if let Some(kb) = out.strip_prefix("BIG ") {
                 let mb = kb.trim().parse::<u64>().unwrap_or(0) / 1024;
                 Snap::Skipped(format!("{path} is {mb} MB, too big to keep a copy"))
+            } else if let Some(kb) = out.strip_prefix("FULL ") {
+                Snap::Skipped(format!("Only {} MB is free on the server, so no copy of {path} was kept", kb.trim().parse::<u64>().unwrap_or(0) / 1024))
             } else if let Some(e) = out.strip_prefix("FAIL") {
                 Snap::Skipped(format!("Could not back up {path}: {}", e.trim()))
             } else {
@@ -516,14 +568,18 @@ pub async fn first_missing_dir(h: &SshHandle, path: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+fn save_modes_cmd(path: &str, list: &str) -> String {
+    format!("mkdir -p \"{REMOTE_DIR}\" && chmod 700 \"{REMOTE_DIR}\" && if stat -c %a / >/dev/null 2>&1; then find {p} -exec stat -c '%a %n' {{}} +; else find {p} -exec stat -f '%Lp %N' {{}} +; fi > \"{REMOTE_DIR}/{list}\"", p = ssh::operand(path))
+}
+
 pub async fn save_modes(h: &SshHandle, path: &str, change: &str) -> Result<Step> {
     let list = format!("{change}.modes");
-    sh(h, &format!("mkdir -p \"{REMOTE_DIR}\" && chmod 700 \"{REMOTE_DIR}\" && find {} -printf '%m %p\\n' > \"{REMOTE_DIR}/{list}\"", ssh::operand(path))).await?;
+    sh(h, &save_modes_cmd(path, &list)).await?;
     Ok(Step::Modes { path: path.into(), list })
 }
 
 pub async fn current_mode(h: &SshHandle, path: &str) -> Result<Step> {
-    let mode = sh(h, &format!("stat -c %a -- {}", q(path))).await?.trim().to_string();
+    let mode = sh(h, &format!("stat -c %a -- {p} 2>/dev/null || stat -f %Lp -- {p}", p = q(path))).await?.trim().to_string();
     if mode.is_empty() || !mode.chars().all(|c| c.is_ascii_digit()) {
         bail!("could not read the permissions of {path}");
     }
@@ -560,22 +616,12 @@ impl<'a> Undoer<'a> {
 
     pub async fn step(&mut self, s: &Step) -> Result<()> {
         match s {
-            Step::Snapshot { path, existed, archive } => {
+            Step::Snapshot { path, existed, archive, after } => {
                 if !safe_target(path) {
                     bail!("Refusing to touch {path}");
                 }
                 let c = self.conn().await?;
-                let cmd = format!(
-                    "p={p}; a=\"{REMOTE_DIR}/{archive}\"; d=$(dirname -- \"$p\"); \
-                     if [ {e} = 1 ] && [ ! -f \"$a\" ]; then echo 'The backup copy is no longer on the server' >&2; exit 1; fi; \
-                     if [ {e} = 0 ]; then rm -rf -- \"$p\"; exit $?; fi; \
-                     b=$(basename -- \"$p\"); mkdir -p -- \"$d\" && t=$(mktemp -d \"$d/.burrow-undo.XXXXXX\") || exit 1; \
-                     if ! tar -xzf \"$a\" -C \"$t\" || {{ [ ! -e \"$t/$b\" ] && [ ! -L \"$t/$b\" ]; }}; then rm -rf -- \"$t\"; echo 'The backup copy could not be unpacked, nothing was changed' >&2; exit 1; fi; \
-                     if [ -e \"$p\" ] || [ -L \"$p\" ]; then mv -- \"$p\" \"$t/.burrow-old\" || {{ rm -rf -- \"$t\"; exit 1; }}; fi; \
-                     if mv -- \"$t/$b\" \"$p\"; then rm -rf -- \"$t\" \"$a\"; else [ -e \"$t/.burrow-old\" ] && mv -- \"$t/.burrow-old\" \"$p\"; exit 1; fi",
-                    p = q(path),
-                    e = if *existed { 1 } else { 0 }
-                );
+                let cmd = restore_cmd(path, *existed, archive, after, self.force);
                 sh(&c.handle, &cmd).await?;
             }
             Step::File { path, old, new, mode } => {
@@ -673,18 +719,21 @@ pub async fn undo_change(session: &str, change: &Change, force: bool) -> Result<
     if !change.undoable() {
         bail!("{}", if change.reason.is_empty() { "This change can't be undone" } else { &change.reason });
     }
-    let vault = if change.vault.is_empty() {
-        Vault::try_load()?
-    } else {
-        Vault::change(|v| {
-            vault_undo(v, &change.vault, force)?;
-            Ok(v.clone())
-        })?
-    };
+    let mut vault = Vault::try_load()?;
+    vault_undo(&mut vault, &change.vault, force)?;
     let host = vault.host_by_id(&change.host_id).cloned();
     let mut u = Undoer::new(session, host, vault, force);
-    for s in change.steps.iter().rev() {
-        u.step(s).await?;
+    let count = change.steps.len();
+    let before = load_status(session).remove(&change.id).map_or(0, |s| s.done);
+    for (i, s) in change.steps.iter().rev().enumerate().skip(before) {
+        match u.step(s).await {
+            Ok(()) => set_status(session, &change.id, Status { done: i + 1, at: model::now(), ..Default::default() }),
+            Err(e) if i > 0 && !e.to_string().starts_with(CONFLICT) => bail!("{i} of {count} steps were undone, then: {e}. Undo again to go on from there."),
+            Err(e) => return Err(e),
+        }
+    }
+    if !change.vault.is_empty() {
+        Vault::change(|v| vault_undo(v, &change.vault, force))?;
     }
     Ok(())
 }
@@ -896,5 +945,124 @@ mod tests {
         assert!(load_status(&r.session.id)["c1"].undone);
         forget_local(&r.session.id);
         assert!(load_session(&r.session.id).is_none());
+    }
+
+    fn agent_made(dir: &crate::test_shell::Folder) -> String {
+        use crate::test_shell::run;
+        assert_eq!(run(dir, &snapshot_cmd("site", "a.tgz", SNAPSHOT_TOTAL_KB)).out.trim(), "MISSING");
+        dir.write("site/index.html", "agent");
+        run(dir, &fingerprint_cmd("site")).out.trim().to_string()
+    }
+
+    #[test]
+    fn undo_stops_when_someone_added_files_later() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        let after = agent_made(&dir);
+        dir.write("site/mine.txt", "user");
+        let r = run(&dir, &restore_cmd("site", false, "a.tgz", &after, false));
+        assert!(r.code != 0 && r.err.starts_with(CONFLICT), "{} {}", r.code, r.err);
+        assert_eq!(dir.read("site/mine.txt"), "user");
+        assert_eq!(run(&dir, &restore_cmd("site", false, "a.tgz", &after, true)).code, 0);
+        assert!(!dir.has("site"));
+    }
+
+    #[test]
+    fn two_changes_of_one_file_are_undone_one_after_another() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("site/index.html", "mine");
+        let mut after = vec![];
+        for (archive, text) in [("a.tgz", "first"), ("b.tgz", "second")] {
+            assert_eq!(run(&dir, &snapshot_cmd("site", archive, SNAPSHOT_TOTAL_KB)).out.trim(), "SAVED");
+            dir.write("site/index.html", text);
+            after.push(run(&dir, &fingerprint_cmd("site")).out.trim().to_string());
+        }
+        assert_ne!(after[0], after[1]);
+        let r = run(&dir, &restore_cmd("site", true, "b.tgz", &after[1], false));
+        assert_eq!((r.code, dir.read("site/index.html").as_str()), (0, "first"), "{}", r.err);
+        dir.write("site/index.html", "first");
+        let r = run(&dir, &restore_cmd("site", true, "a.tgz", &after[0], false));
+        assert_eq!((r.code, dir.read("site/index.html").as_str()), (0, "mine"), "{}", r.err);
+    }
+
+    #[test]
+    fn undo_sees_a_change_that_keeps_the_size() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        let after = agent_made(&dir);
+        dir.write("site/index.html", "users");
+        assert!(run(&dir, &restore_cmd("site", false, "a.tgz", &after, false)).err.starts_with(CONFLICT));
+    }
+
+    #[test]
+    fn undo_goes_ahead_when_nothing_changed_since() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        let after = agent_made(&dir);
+        assert_eq!(run(&dir, &restore_cmd("site", false, "a.tgz", &after, false)).code, 0);
+        assert!(!dir.has("site"));
+    }
+
+    #[test]
+    fn undo_asks_when_burrow_did_not_note_the_state() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        agent_made(&dir);
+        assert!(run(&dir, &restore_cmd("site", false, "a.tgz", "", false)).err.starts_with(CONFLICT));
+        assert!(dir.has("site/index.html"));
+    }
+
+    #[test]
+    fn a_copy_is_not_made_on_a_nearly_full_disk() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("site/index.html", "old");
+        let r = run(&dir, &format!("df() {{ echo Filesystem; echo 'disk 100 99 1 99% /'; }}; {}", snapshot_cmd("site", "a.tgz", SNAPSHOT_TOTAL_KB)));
+        assert!(r.out.starts_with("FULL"), "{} {}", r.out, r.err);
+        assert!(!dir.has("home/.cache/burrow-undo/a.tgz"));
+    }
+
+    #[test]
+    fn old_copies_make_room_for_new_ones() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("site/index.html", "old");
+        dir.write("home/.cache/burrow-undo/older.tgz", &"x".repeat(300_000));
+        assert_eq!(run(&dir, &snapshot_cmd("site", "a.tgz", 200)).out.trim(), "SAVED");
+        assert!(!dir.has("home/.cache/burrow-undo/older.tgz"));
+        assert!(dir.has("home/.cache/burrow-undo/a.tgz"));
+    }
+
+    #[test]
+    fn copies_leave_nothing_in_the_shared_temp_folder() {
+        assert!(!snapshot_cmd("site", "a.tgz", 1).contains("/tmp/"));
+    }
+
+    #[test]
+    fn saved_settings_stay_when_the_server_part_fails() {
+        let _one = crate::ui_tests::ONE_WINDOW.lock();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let snippet = Snippet { id: model::new_id(), name: "from the agent".into(), ..Default::default() };
+        Vault::change(|v| {
+            v.snippets.push(snippet.clone());
+            Ok(())
+        })
+        .unwrap();
+        let item = VaultItem { section: "snippets".into(), id: snippet.id.clone(), label: snippet.name.clone(), before: None, after: Some(serde_json::to_value(&snippet).unwrap()) };
+        let change = Change { id: "c".into(), host_id: "gone".into(), vault: vec![item], steps: vec![Step::Mode { path: "/srv/x".into(), mode: "755".into() }], ..Default::default() };
+        assert!(rt.block_on(undo_change("nosession", &change, false)).is_err());
+        assert!(Vault::load().snippets.iter().any(|s| s.id == snippet.id));
+    }
+
+    #[test]
+    fn permissions_are_saved_with_basic_tools() {
+        let f = crate::test_shell::Folder::new();
+        f.write("in/a b.txt", "x");
+        let r = crate::test_shell::run(&f, &format!("find() {{ for a in \"$@\"; do [ \"$a\" != -printf ] || return 9; done; command find \"$@\"; }}; {}; cat \"{REMOTE_DIR}/x.modes\"", save_modes_cmd("in", "x.modes")));
+        assert_eq!(r.code, 0, "{}", r.err);
+        let mut lines: Vec<&str> = r.out.lines().map(|l| l.split_once(' ').unwrap()).inspect(|(m, _)| assert!(m.len() >= 3 && m.chars().all(|c| c.is_digit(8)))).map(|(_, p)| p).collect();
+        lines.sort();
+        assert_eq!(lines, ["in", "in/a b.txt"]);
     }
 }

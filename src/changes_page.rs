@@ -85,7 +85,7 @@ fn start(app: &App, session: String, ids: Vec<String>, force: bool) {
             let Some(change) = undo::load_session(&session).and_then(|s| s.changes.into_iter().find(|c| c.id == *cid)) else { continue };
             match undo::undo_change(&session, &change, force).await {
                 Ok(()) => {
-                    undo::set_status(&session, cid, Status { undone: true, error: String::new(), at: crate::model::now() });
+                    undo::set_status(&session, cid, Status { undone: true, at: crate::model::now(), ..Default::default() });
                     done += 1;
                 }
                 Err(e) => {
@@ -93,7 +93,8 @@ fn start(app: &App, session: String, ids: Vec<String>, force: bool) {
                     if msg.starts_with(undo::CONFLICT) {
                         run.lock().conflict = Some((session.clone(), ids[i..].to_vec(), msg.trim_start_matches(undo::CONFLICT).to_string()));
                     } else {
-                        undo::set_status(&session, cid, Status { undone: false, error: msg.clone(), at: crate::model::now() });
+                        let done = undo::load_status(&session).get(cid).map_or(0, |s| s.done);
+                        undo::set_status(&session, cid, Status { undone: false, error: msg.clone(), at: crate::model::now(), done });
                         outcome = Some((format!("Undo stopped: {msg}"), false));
                     }
                     break;

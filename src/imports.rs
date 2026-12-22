@@ -887,7 +887,7 @@ fn import_window(app: &mut App, ctx: &egui::Context) {
             });
         });
         ui.add_space(4.0);
-        egui::ScrollArea::vertical().id_salt("import-list").max_height((ctx.content_rect().height() * 0.85 - 235.0).clamp(120.0, 420.0)).auto_shrink([false, true]).show(ui, |ui| {
+        kit::list((ctx.content_rect().height() * 0.85 - 235.0).clamp(120.0, 420.0)).id_salt("import-list").auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().interact_size.y = 22.0;
             for c in list.iter_mut() {
                 ui.horizontal(|ui| {
@@ -962,13 +962,13 @@ fn export_window(app: &mut App, ctx: &egui::Context) {
         ui.add_space(6.0);
         egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().id_salt("export-text").max_height((ctx.content_rect().height() * 0.85 - 275.0).clamp(100.0, 320.0)).auto_shrink([false, true]).show(ui, |ui| {
+            kit::list((ctx.content_rect().height() * 0.85 - 275.0).clamp(100.0, 320.0)).id_salt("export-text").auto_shrink([false, true]).show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(text.trim_end()).monospace().size(12.0).color(pal::TEXT())).wrap());
             });
         });
         if !notes.is_empty() {
             ui.add_space(4.0);
-            egui::ScrollArea::vertical().id_salt("export-notes").max_height(70.0).auto_shrink([false, true]).show(ui, |ui| {
+            kit::list(70.0).id_salt("export-notes").auto_shrink([false, true]).show(ui, |ui| {
                 for n in &notes {
                     ui.add(egui::Label::new(RichText::new(n).size(12.0).color(pal::WARN())).wrap());
                 }

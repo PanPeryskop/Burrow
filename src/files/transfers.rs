@@ -1,36 +1,44 @@
-use super::*;impl FilesTab {
-    pub(super) fn transfers_height(&self, room: f32) -> f32 {
-        if self.transfers.is_empty() {
-            0.0
-        } else {
-            let rows = if room < 620.0 { 2 } else { 4 };
-            TRANSFER_HEAD + TRANSFER_ROW * self.transfers.len().min(rows) as f32 + 6.0
+use super::*;
+
+pub fn transfers_height(list: &[Transfer], room: f32) -> f32 {
+    if list.is_empty() {
+        return 0.0;
+    }
+    let rows = if room < 620.0 { 2 } else { 4 };
+    TRANSFER_HEAD + TRANSFER_ROW * list.len().min(rows) as f32 + 6.0
+}
+
+pub fn settle(list: &mut [Transfer]) {
+    for t in list.iter_mut().filter(|t| t.finished_at.is_none()) {
+        if t.state.lock().is_some() {
+            t.finished_at = Some(Instant::now());
         }
     }
+}
 
-    pub(super) fn transfers_ui(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, pal::PANEL());
-        painter.hline(rect.x_range(), rect.top(), (1.0, pal::LINE()));
-        let inner = rect.shrink2(Vec2::new(14.0, 0.0));
-        let head = Rect::from_min_size(inner.min, Vec2::new(inner.width(), TRANSFER_HEAD));
-        let active = self.transfers.iter().filter(|t| t.finished_at.is_none()).count();
-        let title = if active > 0 { format!("Transfers · {active} running") } else { "Transfers".to_string() };
-        painter.text(head.left_center(), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(13.5), pal::TEXT());
-        let mut clear = false;
-        if self.transfers.iter().any(|t| t.finished_at.is_some()) {
-            let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(head).layout(egui::Layout::right_to_left(egui::Align::Center)));
-            clear = head_ui.button("Clear finished").clicked();
-        }
-        let mut remove = None;
-        let mut retry = None;
-        let list = Rect::from_min_max(Pos2::new(inner.left(), head.bottom()), Pos2::new(inner.right(), rect.bottom() - 4.0));
-        let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list));
-        egui::ScrollArea::vertical().id_salt(("transfer-list", self.id)).auto_shrink([false, false]).stick_to_bottom(true).show_rows(&mut list_ui, TRANSFER_ROW, self.transfers.len(), |ui, range| {
+pub fn transfer_list(ui: &mut egui::Ui, id: u64, list: &mut Vec<Transfer>) -> Option<usize> {
+    let rect = ui.max_rect();
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, pal::PANEL());
+    painter.hline(rect.x_range(), rect.top(), (1.0, pal::LINE()));
+    let inner = rect.shrink2(Vec2::new(14.0, 0.0));
+    let head = Rect::from_min_size(inner.min, Vec2::new(inner.width(), TRANSFER_HEAD));
+    let active = list.iter().filter(|t| t.finished_at.is_none()).count();
+    let title = if active > 0 { format!("Transfers · {active} running") } else { "Transfers".to_string() };
+    painter.text(head.left_center(), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(13.5), pal::TEXT());
+    let mut clear = false;
+    if list.iter().any(|t| t.finished_at.is_some()) {
+        let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(head).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        clear = head_ui.button("Clear finished").clicked();
+    }
+    let mut remove = None;
+    let mut retry = None;
+    let area = Rect::from_min_max(Pos2::new(inner.left(), head.bottom()), Pos2::new(inner.right(), rect.bottom() - 4.0));
+    let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    egui::ScrollArea::vertical().id_salt(("transfer-list", id)).auto_shrink([false, false]).stick_to_bottom(true).show_rows(&mut list_ui, TRANSFER_ROW, list.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for k in range {
-            let t = &self.transfers[k];
+            let t = &list[k];
             let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TRANSFER_ROW), Sense::hover());
             let painter = ui.painter().clone();
             let done = t.prog.done.load(Ordering::Relaxed);
@@ -85,26 +93,36 @@ use super::*;impl FilesTab {
                 }
             }
         }
-        });
-        if clear {
-            self.transfers.retain(|t| t.finished_at.is_none());
-            return;
-        }
-        if let Some(k) = retry {
-            let t = self.transfers.remove(k);
-            match t.retry {
-                Some(Retry::Upload { paths, conn, host, to, dest }) => {
-                    let current = self.panes[to].remote.as_ref().filter(|r| r.host.id == host).and_then(|r| r.conn.clone());
-                    self.upload_job(current.unwrap_or(conn), host, paths, to, dest);
-                }
-                Some(Retry::Download { conn, srcs, dir, refresh }) => self.download_job(conn, srcs, dir, refresh),
-                None => {}
+    });
+    if clear {
+        list.retain(|t| t.finished_at.is_none());
+        return None;
+    }
+    if let Some(k) = remove {
+        list.remove(k);
+        retry = None;
+    }
+    if list.iter().any(|t| t.finished_at.is_none()) {
+        ui.ctx().request_repaint_after(Duration::from_millis(150));
+    }
+    retry
+}
+
+impl FilesTab {
+    pub(super) fn transfers_height(&self, room: f32) -> f32 {
+        transfers_height(&self.transfers, room)
+    }
+
+    pub(super) fn transfers_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(k) = transfer_list(ui, self.id, &mut self.transfers) else { return };
+        let t = self.transfers.remove(k);
+        match t.retry {
+            Some(Retry::Upload { paths, conn, host, to, dest }) => {
+                let current = self.panes[to].remote.as_ref().filter(|r| r.host.id == host).and_then(|r| r.conn.clone());
+                self.upload_job(current.unwrap_or(conn), host, paths, to, dest);
             }
-        } else if let Some(k) = remove {
-            self.transfers.remove(k);
-        }
-        if self.transfers.iter().any(|t| t.finished_at.is_none()) {
-            ui.ctx().request_repaint_after(Duration::from_millis(150));
+            Some(Retry::Download { conn, srcs, dir, refresh }) => self.download_job(conn, srcs, dir, refresh),
+            None => {}
         }
     }
 

@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 pub struct ServicesState {
     pub hub: Hub,
-    pub host: String,
     pub kind: Kind,
     pub filter: String,
     pub show_stopped: bool,
@@ -24,7 +23,7 @@ pub struct ServicesState {
 
 impl Default for ServicesState {
     fn default() -> Self {
-        ServicesState { hub: Hub::default(), host: String::new(), kind: Kind::Pm2, filter: String::new(), show_stopped: false, follow: true, logs_at: None, confirm: None, side_open: None, forward: None, pending: None }
+        ServicesState { hub: Hub::default(), kind: Kind::Pm2, filter: String::new(), show_stopped: false, follow: true, logs_at: None, confirm: None, side_open: None, forward: None, pending: None }
     }
 }
 
@@ -178,7 +177,7 @@ fn ago(at: Option<Instant>) -> String {
 pub fn open_for(app: &mut App, host_id: &str, kind: Option<Kind>) {
     app.active = 0;
     app.page = Page::Services;
-    app.pages.services.host = host_id.to_string();
+    app.pages.server = host_id.to_string();
     if let Some(k) = kind {
         app.pages.services.kind = k;
     }
@@ -189,7 +188,7 @@ fn request(app: &App, host: &Host, kinds: Vec<Kind>) {
 }
 
 fn ask_action(app: &mut App, host: &Host, kind: Kind, name: &str, what: &'static str) {
-    if host.production && what != "start" {
+    if what == "stop" || host.production && what != "start" {
         app.pages.services.confirm = Some((host.clone(), kind, name.to_string(), what));
     } else {
         app.pages.services.hub.act(&app.shared.rt, &app.shared.ctx, host.clone(), app.vault.clone(), (kind, name.to_string(), what));
@@ -217,15 +216,10 @@ fn logs_box(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, text:
 }
 
 pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
-    let hosts: Vec<Host> = app.vault.hosts.clone();
-    if hosts.is_empty() {
+    let Some(host) = crate::pages::one_server(app) else {
         crate::pages::head(app, ui, "Add a server first, then see what pm2, Docker and systemd run on it.", |_, _| {});
         return;
-    }
-    if !hosts.iter().any(|h| h.id == app.pages.services.host) {
-        app.pages.services.host = hosts[0].id.clone();
-    }
-    let host = hosts.iter().find(|h| h.id == app.pages.services.host).cloned().unwrap_or_else(|| hosts[0].clone());
+    };
     let (listing, loading, error, at, logs, logs_loading, busy, message) = {
         let all = app.pages.services.hub.hosts.lock();
         match all.get(&host.id) {
@@ -246,14 +240,10 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
     ui.ctx().request_repaint_after(Duration::from_secs(1));
 
     crate::pages::head(app, ui, "What pm2, Docker and systemd run on a server. Nothing is installed on it: Burrow just asks over SSH.", |_, _| {});
-    let mut pick = host.id.clone();
+    let mut moved = false;
     let mut refresh = false;
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("services-host").width(220.0).selected_text(format!("{}  {}", icon::HARD_DRIVES, host.display_name())).show_ui(ui, |ui| {
-            for h in &hosts {
-                ui.selectable_value(&mut pick, h.id.clone(), h.display_name());
-            }
-        }).response.on_hover_text("Server");
+        moved = crate::pages::server_bar(app, ui, &host);
         if ui.add_enabled(!loading, egui::Button::new(format!("{}  Refresh", icon::ARROW_CLOCKWISE))).clicked() {
             refresh = true;
         }
@@ -261,17 +251,13 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
             let text = if loading { "Updating...".to_string() } else { format!("Updated {}", ago(at)) };
             ui.label(RichText::new(text).size(12.0).color(pal::MUTED()));
         }
-        if host.production {
-            kit::prod_badge(ui);
-        }
         if let Some(b) = &busy {
             ui.label(RichText::new(format!("{b}…")).size(12.5).color(pal::ACCENT()));
         } else if let Some((m, ok)) = &message {
             ui.label(RichText::new(m).size(12.5).color(if *ok { pal::OK() } else { pal::DANGER() }));
         }
     });
-    if pick != host.id {
-        app.pages.services.host = pick;
+    if moved {
         return;
     }
     if refresh {
@@ -399,7 +385,11 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                 let compact_cols = avail < 680.0;
                 let mut fixed = if usage { [90.0, 64.0, 90.0, 74.0, 420.0] } else { [90.0, 0.0, 0.0, 0.0, 290.0] };
                 if narrow {
-                    fixed[4] = if usage { if compact_cols { 180.0 } else { 240.0 } } else { 140.0 };
+                    fixed[4] = match kind {
+                        Kind::Pm2 => 240.0,
+                        Kind::Docker => 290.0,
+                        Kind::Systemd => 140.0,
+                    };
                     if avail < 820.0 {
                         fixed[3] = 0.0;
                     }
@@ -825,7 +815,11 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
     crate::changes_page::modal(ctx, "service-confirm", |ui| {
         ui.label(RichText::new(format!("{} {name} on {}?", if what == "stop" { "Stop" } else { "Restart" }, host.display_name())).strong().size(16.0).color(pal::TEXT()));
         ui.add_space(4.0);
-        ui.label(RichText::new(format!("{} is a production server. {} {} will interrupt it for its users.", host.display_name(), kind.label(), name)).color(pal::MUTED()));
+        let text = match (host.production, what) {
+            (true, _) => format!("{} is a production server. {} {name} will be interrupted for its users.", host.display_name(), kind.label()),
+            _ => format!("{} {name} stays off until you start it again.", kind.label()),
+        };
+        ui.label(RichText::new(text).color(pal::MUTED()));
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let label = if what == "stop" { "Stop it" } else { "Restart it" };
@@ -842,5 +836,28 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         if go {
             app.pages.services.hub.act(&app.shared.rt, &app.shared.ctx, host, app.vault.clone(), (kind, name, what));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_tests::{vault, Screen, SIZES};
+
+    #[test]
+    fn stopping_a_service_always_asks() {
+        let mut s = Screen::new(SIZES[1], &vault(), App::new);
+        s.app.page = Page::Services;
+        let (prod, other) = (s.app.vault.hosts[0].clone(), s.app.vault.hosts[1].clone());
+        ask_action(&mut s.app, &other, Kind::Pm2, "api", "stop");
+        assert!(s.app.pages.services.confirm.is_some());
+        s.settle();
+        s.need("Stop api on server-1?");
+        assert!(s.find("production").is_none());
+        s.key(egui::Key::Escape);
+        ask_action(&mut s.app, &prod, Kind::Pm2, "api", "restart");
+        assert!(s.app.pages.services.confirm.take().is_some());
+        ask_action(&mut s.app, &other, Kind::Pm2, "api", "restart");
+        assert!(s.app.pages.services.confirm.is_none());
     }
 }

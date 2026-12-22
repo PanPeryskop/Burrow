@@ -1,5 +1,3 @@
-//! Shared look: colours, buttons, host cards, icons and the connecting card.
-
 use crate::a11y::Named;
 use crate::model::Host;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
@@ -150,9 +148,6 @@ pub fn theme_palette(theme: usize, accent: [u8; 3]) -> pal::Palette {
     p
 }
 
-/// Fonts are bundled: egui rasterizes without hinting, which makes hint-reliant
-/// system fonts (Segoe UI, Cascadia, Consolas) look soft. Inter and JetBrains Mono
-/// are designed to stay sharp unhinted. Phosphor provides every icon in the UI.
 fn install_fonts(ctx: &egui::Context) {
     use egui::FontFamily::{Monospace, Proportional};
     let mut fonts = egui::FontDefinitions::default();
@@ -160,12 +155,6 @@ fn install_fonts(ctx: &egui::Context) {
     fonts.font_data.insert("inter".into(), data(include_bytes!("../assets/fonts/Inter-Regular.ttf")));
     fonts.font_data.insert("jetbrains-mono".into(), data(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")));
     fonts.font_data.insert("phosphor".into(), egui_phosphor::Variant::Regular.font_data().into());
-    // Font order matters. Phosphor can't go first: it maps a-z to empty glyphs (for
-    // its ligatures), which would erase lowercase text. Inter goes first instead;
-    // its own private-use glyphs, which sat on Phosphor's icon codepoints, were
-    // stripped from the bundled copy (fontTools: drop U+E000..U+F8FF from the
-    // cmap). In the terminal JetBrains Mono goes first so powerline prompt symbols
-    // still render.
     let prop = fonts.families.entry(Proportional).or_default();
     prop.insert(0, "phosphor".into());
     prop.insert(0, "inter".into());
@@ -175,7 +164,6 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// The window/taskbar icon, decoded from the same artwork as the .exe icon.
 pub fn app_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
@@ -271,9 +259,6 @@ pub fn field(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text).margin(Vec2::new(9.0, 6.0))
 }
 
-/// A frameless (icon/toolbar) button that still shows a hover background.
-/// egui draws nothing behind `Button::frame(false)` on hover, so these buttons
-/// felt dead without this.
 pub fn ghost(ui: &mut egui::Ui, button: egui::Button<'_>) -> egui::Response {
     ghost_enabled(ui, true, button)
 }
@@ -392,8 +377,31 @@ pub fn host_pick(ui: &mut egui::Ui, h: &Host, width: f32) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+pub const CARD_HEIGHT: f32 = 54.0;
+const NEAR: f32 = 200.0;
+
+pub fn far(ui: &mut egui::Ui, height: f32) -> bool {
+    let (top, clip) = (ui.next_widget_position().y, ui.clip_rect());
+    let far = top + height < clip.top() - NEAR || top - height > clip.bottom() + NEAR;
+    if far {
+        ui.allocate_space(Vec2::new(ui.available_width(), height));
+    }
+    far
+}
+
+pub fn only_near(ui: &mut egui::Ui, id: egui::Id, draw: impl FnOnce(&mut egui::Ui)) {
+    let known: Option<f32> = ui.data(|d| d.get_temp(id));
+    if known.is_some_and(|h| far(ui, h)) {
+        return;
+    }
+    let height = ui.scope(draw).response.rect.height();
+    if known != Some(height) {
+        ui.data_mut(|d| d.insert_temp(id, height));
+    }
+}
+
 pub fn host_card(ui: &mut egui::Ui, h: &Host, width: f32, picked: bool) -> HostCard {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, CARD_HEIGHT), Sense::click());
     let resp = resp.button(&spoken(h));
     let over = ui.rect_contains_pointer(rect);
     let button = |n: f32| Rect::from_center_size(Pos2::new(rect.right() - 20.0 - n * 28.0, rect.center().y), Vec2::splat(26.0));
@@ -453,7 +461,6 @@ pub struct CardOut {
     pub edit: bool,
 }
 
-/// The "connecting…" card with progress line, logs and Retry/Close buttons.
 #[allow(clippy::too_many_arguments)]
 pub fn connect_card(
     ui: &mut egui::Ui,
@@ -482,7 +489,6 @@ pub fn connect_card(
         });
     });
     ui.add_space(14.0);
-    // progress line between a plug and a prompt
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
     let y = rect.center().y;
     let a = Pos2::new(rect.left() + 12.0, y);
@@ -546,11 +552,90 @@ pub fn prod_badge(ui: &mut egui::Ui) -> egui::Response {
     resp.on_hover_text("Production server")
 }
 
+pub fn server_name(h: &crate::model::Host) -> egui::WidgetText {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::proportional(14.0);
+    job.append(&h.display_name(), 0.0, egui::TextFormat::simple(font, pal::TEXT()));
+    if h.production {
+        job.append("  PROD", 0.0, egui::TextFormat::simple(egui::FontId::proportional(10.0), pal::DANGER()));
+    }
+    job.into()
+}
+
+pub fn server_pick(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, width: f32, hosts: &[crate::model::Host], value: &mut String) -> egui::Response {
+    let current = hosts.iter().find(|h| h.id == *value).map_or_else(|| "Pick a server".into(), server_name);
+    let before = value.clone();
+    let mut r = egui::ComboBox::from_id_salt(id)
+        .width(width)
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            for h in hosts {
+                ui.selectable_value(value, h.id.clone(), server_name(h));
+            }
+        })
+        .response
+        .on_hover_text("Server");
+    if *value != before {
+        r.mark_changed();
+    }
+    r
+}
+
+pub fn only_server(hosts: &[crate::model::Host]) -> String {
+    match hosts {
+        [h] => h.id.clone(),
+        _ => String::new(),
+    }
+}
+
+pub fn list(most: f32) -> egui::ScrollArea {
+    egui::ScrollArea::vertical().max_height(most).min_scrolled_height(most)
+}
+
+pub fn small_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+        ui.spacing_mut().interact_size.y = 22.0;
+        ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.5));
+        ui.button(text)
+    })
+    .inner
+}
+
+pub fn tile(ui: &mut egui::Ui, size: Vec2, icon: &str, title: &str, text: &str, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.choice(egui::accesskit::Role::RadioButton, title, on).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if on { pal::SELECTED() } else if resp.hovered() { pal::CARD_HOVER() } else { pal::CARD() };
+    ui.painter().rect_filled(rect, 10.0, fill);
+    let edge = if on { (1.5, pal::ACCENT()) } else { (1.0, pal::LINE()) };
+    ui.painter().rect_stroke(rect, 10.0, edge, egui::StrokeKind::Inside);
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    p.text(rect.left_top() + Vec2::new(12.0, 20.0), egui::Align2::LEFT_CENTER, icon, egui::FontId::proportional(16.0), pal::ACCENT());
+    p.text(rect.left_top() + Vec2::new(36.0, 20.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(13.5), pal::TEXT());
+    let g = p.layout(text.to_string(), egui::FontId::proportional(11.5), pal::MUTED(), size.x - 24.0);
+    p.galley(rect.left_top() + Vec2::new(12.0, 36.0), g, pal::MUTED());
+    resp
+}
+
+pub fn menu_title(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(10.5).strong().color(pal::MUTED()));
+}
+
 pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).strong().size(15.0).color(pal::TEXT()));
 }
 
-/// Rounded card frame.
+pub fn reveal<T>(ui: &egui::Ui, r: &egui::CollapsingResponse<T>) {
+    let id = r.header_response.id.with("reveal");
+    let moving = r.openness < 1.0;
+    let opened = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(id, false), moving));
+    if let Some(body) = r.body_response.as_ref().filter(|_| moving || opened) {
+        let head = r.header_response.rect;
+        let bottom = body.rect.bottom().min(head.top() + ui.clip_rect().height() - 8.0);
+        ui.scroll_to_rect(Rect::from_x_y_ranges(head.x_range(), head.top()..=bottom), None);
+    }
+}
+
 pub fn card_frame() -> egui::Frame {
     let (edge, margin) = if pal::STRONG() { (Stroke::new(1.0_f32, pal::LINE()), 13.0) } else { (Stroke::NONE, 14.0) };
     egui::Frame::new().fill(pal::CARD()).stroke(edge).corner_radius(10.0).inner_margin(margin)

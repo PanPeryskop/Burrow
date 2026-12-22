@@ -1,6 +1,3 @@
-//! SSH plumbing shared by the window and the MCP server: connecting and
-//! authenticating, running commands, interactive shells, SFTP and port forwarding.
-
 use crate::model::{now, ForwardKind, Host, KnownHost, PortForward, SshKey, Vault};
 use anyhow::{anyhow, bail, Context, Result};
 use russh::client::{self, Handle};
@@ -13,8 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-// ---------- Connecting ----------
-
 #[derive(Clone, Debug)]
 pub struct SeenKey {
     pub key_type: String,
@@ -26,9 +21,6 @@ pub struct ClientHandler {
     seen: Arc<Mutex<Option<SeenKey>>>,
     banner: Arc<Mutex<String>>,
     open_login: bool,
-    /// The jump host session this connection is tunnelled through. The handler
-    /// lives exactly as long as this session, so the jump connection stays open
-    /// while needed and closes with it.
     _jump: Option<Handle<ClientHandler>>,
     reverse: Option<Arc<Reverse>>,
     agent: bool,
@@ -164,12 +156,14 @@ impl client::Handler for ClientHandler {
 }
 
 static QUIET_EVERYWHERE: AtomicBool = AtomicBool::new(false);
+static AGENT_PROCESS: AtomicBool = AtomicBool::new(false);
 
 tokio::task_local! {
     static QUIET: bool;
     static KEY_ONLY: bool;
     static REVERSE: Option<Arc<Reverse>>;
     static AGENT: bool;
+    static FOR_AGENT: bool;
 }
 
 pub fn quiet_everywhere() {
@@ -178,6 +172,15 @@ pub fn quiet_everywhere() {
 
 pub async fn quietly<F: std::future::Future>(f: F) -> F::Output {
     QUIET.scope(true, f).await
+}
+
+pub async fn for_agent<F: std::future::Future>(f: F) -> F::Output {
+    FOR_AGENT.scope(true, f).await
+}
+
+pub fn agent_process() {
+    AGENT_PROCESS.store(true, Ordering::Relaxed);
+    quiet_everywhere();
 }
 
 pub async fn key_only<F: std::future::Future>(f: F) -> F::Output {
@@ -217,7 +220,6 @@ pub type SshHandle = Handle<ClientHandler>;
 
 pub struct Conn {
     pub handle: SshHandle,
-    /// Set when this server was seen for the first time (trust on first use).
     pub new_known: Option<KnownHost>,
 }
 
@@ -244,7 +246,6 @@ pub fn key_from_pem(name: &str, pem: &str, passphrase: &str) -> Result<SshKey> {
         bail!("This key lives on a security key (FIDO2). Add it to your SSH agent with ssh-add, then turn on \"Also try my SSH agent\" in the server's settings.");
     }
     let mut out = key_from_private(name, &k, passphrase)?;
-    // keep the original (possibly encrypted) text exactly as given
     out.private_key = pem.to_string();
     Ok(out)
 }
@@ -420,6 +421,15 @@ async fn try_questions(handle: &mut SshHandle, user: &str, server: &str, passwor
 
 async fn check_identity(address: &str, port: u16, seen: &SeenKey, has_password: bool) -> Result<()> {
     let server = if port == 22 { address.to_string() } else { format!("{address}:{port}") };
+    if AGENT_PROCESS.load(Ordering::Relaxed) || FOR_AGENT.try_with(|a| *a).unwrap_or(false) {
+        let q = serde_json::json!({"server": server, "key_type": seen.key_type, "fingerprint": seen.fingerprint});
+        let reply = tokio::task::spawn_blocking(move || crate::shared::bridge_call("confirm_identity", q)).await?;
+        let reply = reply.map_err(|_| anyhow!("{server} is new to Burrow and only the user can confirm its identity ({}). Ask them to open the Burrow window and try again.", seen.fingerprint))?;
+        if reply["trusted"].as_bool() != Some(true) {
+            bail!("The user did not confirm the identity of {server}, so nothing was sent to it");
+        }
+        return Ok(());
+    }
     if QUIET_EVERYWHERE.load(Ordering::Relaxed) {
         if has_password {
             bail!("{server} is new and would get a saved password. The user has to connect to it once from Burrow to confirm its identity ({}).", seen.fingerprint);
@@ -445,17 +455,26 @@ pub async fn connect(host: &Host, vault: &Vault) -> Result<Conn> {
 
 type ConnFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Conn>> + Send + 'a>>;
 
-/// Connect, going through the host's jump host first when it has one (ProxyJump).
 fn connect_via<'a>(host: &'a Host, vault: &'a Vault, depth: u8) -> ConnFuture<'a> {
     Box::pin(connect_inner(host, vault, depth))
+}
+
+async fn remember_server(k: KnownHost) {
+    let _ = tokio::task::spawn_blocking(move || {
+        Vault::change(|v| {
+            if !v.known_hosts.iter().any(|x| x.host == k.host && x.port == k.port) {
+                v.known_hosts.push(k);
+            }
+            Ok(())
+        })
+    })
+    .await;
 }
 
 async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     if host.address.trim().is_empty() {
         bail!("This server has no address yet");
     }
-    // Known hosts are saved with the trimmed address, so look them up the same way;
-    // otherwise an address with stray spaces would skip the identity check every time.
     let address = host.address.trim();
     let expected = vault
         .known_hosts
@@ -482,6 +501,9 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
             .scope(None, AGENT.scope(false, connect_via(&j, vault, depth + 1)))
             .await
             .map_err(|e| anyhow!("Jump host {}: {e}", j.display_name()))?;
+        if let Some(k) = c.new_known {
+            remember_server(k).await;
+        }
         Some(c.handle)
     };
     let seen = Arc::new(Mutex::new(None));
@@ -503,7 +525,6 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     let res = tokio::time::timeout(Duration::from_secs(15), async move {
         match jump {
             Some(jump) => {
-                // Tunnel to the target through the jump host (like ssh -J).
                 let ch = jump
                     .channel_open_direct_tcpip(addr.0.clone(), addr.1 as u32, "127.0.0.1", 0)
                     .await?;
@@ -512,9 +533,6 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
                 client::connect_stream(Arc::new(config), ch.into_stream(), handler).await
             }
             None => {
-                // russh's own `connect` leaves Nagle's algorithm on, which holds back
-                // each keystroke until the previous packet is ACKed (tens to hundreds
-                // of ms of typing lag). Interactive SSH needs TCP_NODELAY, as OpenSSH sets.
                 let sock = tokio::net::TcpStream::connect(addr).await.map_err(russh::Error::from)?;
                 let _ = sock.set_nodelay(true);
                 let ts = sock.peer_addr().is_ok_and(|a| tailscale_ip(a.ip()));
@@ -649,8 +667,6 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     Ok(Conn { handle, new_known })
 }
 
-// ---------- Running commands ----------
-
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct ExecResult {
     pub stdout: String,
@@ -694,6 +710,11 @@ pub async fn exec(handle: &SshHandle, cmd: &str, timeout: Duration, stdin: Optio
     };
     let timed_out = tokio::time::timeout(timeout, async { tokio::join!(send, read) }).await.is_err();
     if timed_out {
+        let _ = ch.signal(russh::Sig::TERM).await;
+        let gone = async { while ch.wait().await.is_some_and(|m| !matches!(m, ChannelMsg::Close)) {} };
+        if tokio::time::timeout(Duration::from_secs(2), gone).await.is_err() {
+            let _ = ch.signal(russh::Sig::KILL).await;
+        }
         let _ = ch.close().await;
     }
     let mut stdout = String::from_utf8_lossy(&out).to_string();
@@ -730,8 +751,6 @@ pub async fn install_public_key(handle: &SshHandle, public_key: &str) -> Result<
     exec(handle, &cmd, Duration::from_secs(20), None).await
 }
 
-// ---------- Interactive terminal sessions ----------
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessState {
     Connecting,
@@ -745,7 +764,6 @@ pub enum TermCmd {
     Close,
 }
 
-/// Events sessions and forwards send back to the window (so it can save them).
 pub enum AppEvent {
     Connected { host: Host, known: Option<KnownHost>, kind: &'static str, by_agent: bool },
     Toast(String, bool),
@@ -811,13 +829,11 @@ impl TermSession {
         let lines: Vec<String> = screen.rows(0, cols).take(row as usize + 1).collect();
         lines.iter().rev().find_map(|l| crate::term::prompt_cwd(l)).or(osc)
     }
-    /// Screen text including up to `extra` lines of scrollback above it.
     pub fn text_with_scrollback(&self, extra: usize) -> String {
         let mut p = self.parser.lock();
         let rows = p.screen().size().0.get();
         let keep = p.screen().scrollback();
         let mut lines: Vec<String> = vec![];
-        // walk scrollback pages from oldest to newest
         let mut off = extra;
         while off > 0 {
             p.screen_mut().set_scrollback(off);
@@ -844,6 +860,8 @@ impl TermSession {
         s
     }
 }
+
+const LAST_OUTPUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 async fn marked_shell(handle: &SshHandle, wanted: bool) -> Option<String> {
     if !wanted {
@@ -890,16 +908,23 @@ pub fn spawn_session(
         print(&format!("\x1b[90mConnecting to {} …\x1b[0m\n", host.target()));
         repaint();
         let share_agent = host.forward_agent && !by_agent;
-        let conn = tokio::select! {
-            biased;
-            cmd = rx.recv() => match cmd {
-                Some(TermCmd::Close) | None => {
-                    *s.state.lock() = SessState::Closed("Session closed".to_string());
-                    repaint();
-                    return;
-                }
-                _ => match AGENT.scope(share_agent, connect(&host, &vault)).await {
-                    Ok(c) => c,
+        let connecting = AGENT.scope(share_agent, connect(&host, &vault));
+        tokio::pin!(connecting);
+        let mut early: Vec<u8> = vec![];
+        let conn = loop {
+            tokio::select! {
+                biased;
+                cmd = rx.recv() => match cmd {
+                    Some(TermCmd::Data(b)) => early.extend(b),
+                    Some(TermCmd::Resize(..)) => {}
+                    Some(TermCmd::Close) | None => {
+                        *s.state.lock() = SessState::Closed("Session closed".to_string());
+                        repaint();
+                        return;
+                    }
+                },
+                res = &mut connecting => match res {
+                    Ok(c) => break c,
                     Err(e) => {
                         print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter or click Reconnect to try again.\x1b[0m\n"));
                         *s.state.lock() = SessState::Closed(e.to_string());
@@ -907,22 +932,8 @@ pub fn spawn_session(
                         return;
                     }
                 }
-            },
-            res = AGENT.scope(share_agent, connect(&host, &vault)) => match res {
-                Ok(c) => c,
-                Err(e) => {
-                    print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter or click Reconnect to try again.\x1b[0m\n"));
-                    *s.state.lock() = SessState::Closed(e.to_string());
-                    repaint();
-                    return;
-                }
             }
         };
-        if matches!(rx.try_recv(), Ok(TermCmd::Close) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)) {
-            *s.state.lock() = SessState::Closed("Session closed".to_string());
-            repaint();
-            return;
-        }
         if let Some(k) = &conn.new_known {
             print(&format!(
                 "\x1b[90mNew server, identity saved: {} {}\x1b[0m\n",
@@ -962,10 +973,17 @@ pub fn spawn_session(
                     ch.data(cmd.as_bytes()).await?;
                 }
             }
+            if !early.is_empty() {
+                ch.data(&early[..]).await?;
+            }
             repaint();
+            let mut ending: Option<(String, tokio::time::Instant)> = None;
             loop {
+                let limit = ending.as_ref().map_or_else(tokio::time::Instant::now, |e| e.1);
                 tokio::select! {
+                    _ = tokio::time::sleep_until(limit), if ending.is_some() => return Ok(ending.map(|e| e.0).unwrap_or_default()),
                     cmd = rx.recv() => match cmd {
+                        Some(TermCmd::Data(_)) if ending.is_some() => {}
                         Some(TermCmd::Data(b)) => { ch.data(&b[..]).await?; }
                         Some(TermCmd::Resize(c, r)) => { let _ = ch.window_change(c as u32, r as u32, 0, 0).await; }
                         Some(TermCmd::Close) | None => { let _ = ch.close().await; return Ok("Session closed".to_string()); }
@@ -982,9 +1000,12 @@ pub fn spawn_session(
                             repaint();
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
-                            return Ok(format!("Shell exited with code {exit_status}"));
+                            ending = Some((format!("Shell exited with code {exit_status}"), tokio::time::Instant::now() + LAST_OUTPUT));
                         }
-                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => return Ok("Connection closed".to_string()),
+                        Some(ChannelMsg::Eof) if ending.is_none() => {
+                            ending = Some(("Connection closed".to_string(), tokio::time::Instant::now() + LAST_OUTPUT));
+                        }
+                        Some(ChannelMsg::Close) | None => return Ok(ending.map_or_else(|| "Connection closed".to_string(), |e| e.0)),
                         _ => {}
                     }
                 }
@@ -1001,8 +1022,6 @@ pub fn spawn_session(
     });
     sess
 }
-
-// ---------- SFTP ----------
 
 pub struct SftpConn {
     pub host: Host,
@@ -1126,10 +1145,8 @@ fn upload_children(dir: &std::path::Path) -> Result<Vec<std::fs::DirEntry>> {
     Ok(out)
 }
 
-/// Upload a local file or whole folder.
 pub async fn upload(sftp: &russh_sftp::client::SftpSession, local: &std::path::Path, remote: &str, prog: &Progress) -> Result<()> {
     let mut stack = vec![(local.to_path_buf(), remote.to_string())];
-    // count size first for a meaningful progress bar
     let mut total = 0u64;
     let mut scan = vec![local.to_path_buf()];
     while let Some(p) = scan.pop() {
@@ -1159,9 +1176,6 @@ pub async fn upload(sftp: &russh_sftp::client::SftpSession, local: &std::path::P
     Ok(())
 }
 
-/// A file name that came from the server, checked before it is used on this computer.
-/// A hostile server could otherwise send names like `..\..\Startup\x.bat` or `C:\x`
-/// and make a folder download write files outside the destination folder.
 pub fn safe_local_name(name: &str) -> Result<&str> {
     let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -1177,7 +1191,6 @@ pub fn safe_local_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-/// Download a remote file or whole folder.
 pub async fn download(sftp: &russh_sftp::client::SftpSession, remote: &str, local: &std::path::Path, prog: &Progress) -> Result<()> {
     let mut stack = vec![(remote.to_string(), local.to_path_buf())];
     while let Some((r, l)) = stack.pop() {
@@ -1243,9 +1256,10 @@ pub async fn write_remote(conn: &SftpConn, path: &str, data: &[u8]) -> Result<()
             return Err(e);
         }
     }
-    let cmd = format!("cat -- {t} > {p} && rm -f -- {t}", t = shell_quote(&staged), p = shell_quote(&real));
+    let cmd = format!("P={}; R={}; {}", shell_quote(&staged), shell_quote(&real), crate::transfer::pour_cmd());
     match exec(&conn.handle, &cmd, Duration::from_secs(120), None).await {
         Ok(r) if r.exit_code == Some(0) => Ok(()),
+        Ok(r) if r.stdout.contains("BROKEN") => bail!("Cannot write {path}: {}. The old version is on the server in {staged}.old and the new one in {staged}", r.stderr.trim()),
         Ok(r) if r.stderr.contains("ermission denied") || r.stderr.contains("No space") || r.stderr.contains("ead-only") => {
             let _ = conn.sftp.remove_file(staged).await;
             bail!("Cannot write {path}: {}", r.stderr.trim())
@@ -1288,8 +1302,6 @@ pub async fn remove_recursive(sftp: &russh_sftp::client::SftpSession, path: &str
     }
     Ok(())
 }
-
-// ---------- Port forwarding ----------
 
 pub struct ActiveForward {
     pub forward: PortForward,
@@ -1380,7 +1392,15 @@ async fn run_forward(
                     }
                 }
                 acc = accept(&listener) => {
-                    let (sock, peer) = acc?;
+                    let (sock, peer) = match acc {
+                        Ok(a) => a,
+                        Err(e) => {
+                            *status.lock() = format!("Active · {} · one connection was not accepted: {e}", fwd.describe());
+                            repaint();
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            continue;
+                        }
+                    };
                     let (handle, fwd, connections) = (handle.clone(), fwd.clone(), connections.clone());
                     open.spawn(async move {
                         let _count = Counted::new(connections);

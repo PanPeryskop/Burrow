@@ -42,7 +42,6 @@ impl FilesTab {
             Mode::Local => {}
         }
 
-        // header
         let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 80.0));
         ui.painter().rect_filled(header, 0.0, pal::PANEL());
         let mut hu = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(Vec2::new(14.0, 7.0))));
@@ -149,7 +148,6 @@ impl FilesTab {
             }
         });
 
-        // column headers
         let head_rect = Rect::from_min_size(Pos2::new(rect.left(), header.bottom()), Vec2::new(rect.width(), 28.0));
         ui.painter().rect_filled(head_rect, 0.0, pal::PANEL2());
         let col_x = column_x(rect);
@@ -185,7 +183,6 @@ impl FilesTab {
             }
         }
 
-        // rows
         let footer_h = 26.0;
         let list_rect = Rect::from_min_max(Pos2::new(rect.left(), head_rect.bottom()), Pos2::new(rect.right(), rect.bottom() - footer_h));
         let visible = self.panes[i].visible();
@@ -262,7 +259,6 @@ impl FilesTab {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
 
-        // footer
         let foot = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - footer_h), rect.max);
         ui.painter().rect_filled(foot, 0.0, pal::PANEL());
         let p = &self.panes[i];

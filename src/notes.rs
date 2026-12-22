@@ -134,7 +134,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui, s: &TermSession) {
         ui.label(RichText::new("Notes").strong().color(pal::TEXT()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (label, tip) = if editing { (icon::CHECK, "Done") } else { (icon::PENCIL_SIMPLE, "Edit notes") };
-            if ui.small_button(label).on_hover_text(tip).clicked() {
+            if crate::ui::small_button(ui, label).on_hover_text(tip).clicked() {
                 app.pages.notes_edit = if editing { None } else { Some(host_id.to_string()) };
             }
         });
@@ -174,10 +174,10 @@ pub fn view(app: &mut App, ui: &mut egui::Ui, s: &TermSession) {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            if ui.small_button(icon::PLAY).on_hover_text("Run").clicked() {
+                            if crate::ui::small_button(ui, icon::PLAY).on_hover_text("Run").clicked() {
                                 command(app, &c, SnipThen::Run);
                             }
-                            if ui.small_button(icon::CLIPBOARD_TEXT).on_hover_text("Paste into the terminal").clicked() {
+                            if crate::ui::small_button(ui, icon::CLIPBOARD_TEXT).on_hover_text("Paste into the terminal").clicked() {
                                 command(app, &c, SnipThen::Paste);
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {

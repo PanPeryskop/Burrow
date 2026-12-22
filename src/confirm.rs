@@ -23,9 +23,11 @@ pub enum Act {
     Broadcast,
     RunOnServers(String, Vec<Host>),
     PrepareServer(String),
+    AppAction(Box<crate::model::AppDef>, &'static str),
     CloseTab(TabKey),
     ClosePanes(Vec<u64>),
     Quit,
+    Update,
 }
 
 pub struct Ask {
@@ -100,6 +102,11 @@ pub fn delete_key(app: &App, id: &str) -> Option<Ask> {
     Some(Ask::new(format!("Delete the key \"{}\"?", k.name), text, "Delete key", Act::DeleteKey(id.into())).items(with_prod(&users)))
 }
 
+pub fn dont_ask_again(ui: &mut egui::Ui, on: &mut bool) {
+    ui.checkbox(on, "Don't ask again");
+    ui.label(RichText::new("Production servers are still asked about. Turn it back on in Settings > Files and safety.").size(11.5).color(pal::MUTED()));
+}
+
 pub fn window(app: &mut App, ctx: &egui::Context) {
     let Some(mut ask) = app.confirm.take() else { return };
     let mut answer = None;
@@ -109,7 +116,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         ui.add(egui::Label::new(RichText::new(&ask.text).color(pal::TEXT().gamma_multiply(0.9))).wrap());
         if !ask.items.is_empty() {
             ui.add_space(6.0);
-            egui::ScrollArea::vertical().id_salt("confirm-items").max_height(130.0).auto_shrink([false, true]).show(ui, |ui| {
+            kit::list(130.0).id_salt("confirm-items").auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().interact_size.y = 20.0;
                 ui.spacing_mut().item_spacing.y = 3.0;
                 for (name, production) in &ask.items {
@@ -126,19 +133,20 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             ui.add_space(6.0);
             egui::Frame::new().fill(pal::TOP()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().id_salt("confirm-code").max_height(140.0).show(ui, |ui| {
+                kit::list(140.0).id_salt("confirm-code").show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(&ask.code).monospace().size(12.0).color(pal::TEXT())).wrap());
                 });
             });
         }
         if let Some(on) = ask.dont_ask.as_mut() {
             ui.add_space(6.0);
-            ui.checkbox(on, "Don't ask again");
+            dont_ask_again(ui, on);
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let b = if ask.danger { kit::danger_button(ask.yes) } else { kit::primary_button(ask.yes) };
-            if ui.add(b.min_size(Vec2::new(100.0, 32.0))).clicked() {
+            let calm_enter = !ask.danger && crate::a11y::enter(ui);
+            if ui.add(b.min_size(Vec2::new(100.0, 32.0))).clicked() || calm_enter {
                 answer = Some(true);
             }
             if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(90.0, 32.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -232,6 +240,7 @@ fn run(app: &mut App, ctx: &egui::Context, act: Act) {
         Act::DiscardHostEdit => app.editor = None,
         Act::Broadcast => app.broadcast = true,
         Act::RunOnServers(cmd, hosts) => crate::pages::run_on(app, &cmd, hosts),
+        Act::AppAction(a, what) => crate::apps_page::act_now(app, &a, what),
         Act::PrepareServer(id) => crate::apps_page::prepare(app, &id),
         Act::CloseTab(key) => {
             if let Some(i) = app.tab_index(key) {
@@ -240,5 +249,6 @@ fn run(app: &mut App, ctx: &egui::Context, act: Act) {
         }
         Act::ClosePanes(ids) => ids.into_iter().for_each(|id| app.close_pane(id)),
         Act::Quit => app.quit(ctx),
+        Act::Update => app.updater.launch(ctx),
     }
 }

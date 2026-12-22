@@ -11,7 +11,9 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 
 1. `list_hosts` to see what exists. Refer to hosts by label, address or id exactly as listed.
 2. If the user names a server loosely ("the db box"), match it against labels, groups and tags from `list_hosts`. Ask if more than one fits.
-3. `test_connection` before a long task on a host you have not used yet in this conversation.
+3. New servers are closed to agents. If a tool says a server is blocked, ask the user to open it in the server editor under Advanced; do not look for another way in.
+4. The first connection to a new server needs the user: Burrow shows them its identity to confirm. Tell them to look at the Burrow window.
+5. `test_connection` before a long task on a host you have not used yet in this conversation.
 
 ## Pick the right tool
 
@@ -25,6 +27,7 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 | Read a file | `read_file` (use `max_bytes` for big logs) |
 | Write or append a file | `write_file` |
 | Browse folders | `list_directory`, `file_info`, `search_files` |
+| Pack or unpack | `compress`, `extract` (always into a new folder named after the archive) |
 | Move data to or from this PC | `upload`, `download` (folders go as one compressed stream, so prefer one folder over many single files) |
 | Interactive program, or the user wants to watch | `app_open_terminal`, then `app_run_in_terminal` / `app_send_input` |
 | Saved commands | `list_snippets`, `run_snippet`, `save_snippet` |
@@ -50,11 +53,12 @@ Burrow is the user's SSH client. Its MCP server (`burrow --mcp`) exposes their s
 5. Later deploys only need `name`. Use `app_status`, `app_logs`, `app_restart` and `app_rollback` to manage it, and `set_app_env` for environment variables (never put secrets in the project files).
 6. To make it public, set `domain` (its DNS must point at the server) and call `expose_app`; Caddy gets the HTTPS certificate. Without a domain, `expose_app` with `open_port` opens the port in ufw.
 
-The app must listen on the port from `$PORT`. If it has a health endpoint, pass `health_path` (e.g. `/healthz`) so the post-deploy check uses it. Node apps started as `node <file>.js` run in pm2 cluster mode, so later deploys reload without downtime. Ask before `app_remove` with `delete_files`.
+The app must listen on the port from `$PORT`. Python apps listen on `127.0.0.1` only; to reach one without a domain the user turns on "Reachable without a domain" in the app's settings. If it has a health endpoint, pass `health_path` (e.g. `/healthz`) so the post-deploy check uses it. Node apps started as `node <file>.js` run in pm2 cluster mode, so later deploys reload without downtime. Ask before `app_remove` with `delete_files`.
 
 ## Undo and risky commands
 
 - Burrow records every change you make (files, folders, permissions, hosts, keys, snippets, tunnels, deploys, app env) and keeps a backup, so the user can undo it under Agents > Changes. Arbitrary commands (`run_command`, terminal input) can't be undone, so prefer the file tools (`write_file`, `move_path`, `delete_path`) over shell edits like `sed -i` or `rm` when you change files.
+- Undo checks whether someone changed the same thing later. If it says so, show the user what changed instead of forcing it.
 - Burrow flags dangerous commands (`rm -rf`, `mkfs`, `DROP TABLE`, `shutdown`, `chmod -R 777`, `curl ... | sh` and similar). When the user asks before risky actions, these always need their approval, and the approval dialog explains the risk. Expect it and say why the command is needed.
 - Hosts marked as production are the user's live servers. Be extra careful there.
 
@@ -67,6 +71,8 @@ The app must listen on the port from `$PORT`. If it has a health endpoint, pass 
 - The user may ask Burrow to confirm actions. A call can then wait while they decide; "The user declined this action" means stop and ask them what to do instead, never retry it another way.
 - Ask before anything destructive or hard to undo: `delete_path`, `delete_host`, `delete_key`, `app_remove`, `prepare_server`, overwriting files with `write_file`, restarting services, package upgrades, `rm`, `reboot`, firewall changes.
 - Prefer read-only checks first (`server_overview`, `read_file`, `systemctl status`) and show the user what you found before changing things.
+- Files with secrets on servers (`.env`, private keys, `/etc/shadow`) need the user's approval while secrets are off.
+- With a master password set, your calls go through the Burrow window. If a tool says Burrow is locked, ask the user to unlock it.
 - Passwords and private keys are hidden unless the user allows secrets. Do not ask the user to paste passwords into chat; suggest a key (`generate_key` + `install_key_on_host`) instead.
 - Use `app_notify` sparingly, for a short heads-up when a long task finishes.
 - Keep commands non-interactive in `run_command` (`-y`, `--no-pager`, `DEBIAN_FRONTEND=noninteractive`), since there is no TTY.

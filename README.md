@@ -24,6 +24,9 @@
   <a href="#install">Install</a> ·
   <a href="#getting-started">Getting started</a> ·
   <a href="#deploy-an-app">Deploy</a> ·
+  <a href="#know-how-your-servers-are-doing">Monitoring</a> ·
+  <a href="#security-in-plain-words">Security</a> ·
+  <a href="#backups-you-can-restore">Backups</a> ·
   <a href="#let-an-ai-assistant-use-your-servers">AI assistants</a> ·
   <a href="#your-data">Your data</a>
 </p>
@@ -172,6 +175,12 @@ Drag files between your computer and a server. Edit them in place, or open them 
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/files-dark.webp"><img src="docs/images/files-light.webp" alt="Two photos are dragged from a local project to a folder on the server and show up in the transfer list"></picture>
 </p>
 
+Search in a file, change it and save. If someone else changed it in the meantime, Burrow asks before it replaces anything.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/edit-dark.webp"><img src="docs/images/edit-light.webp" alt="server.js is opened from the server, the search finds the port, it is changed from 3000 to 8080 and saved"></picture>
+</p>
+
 Whole folders travel as one compressed stream, so thousands of small files go over in seconds.
 
 <p align="center">
@@ -180,7 +189,13 @@ Whole folders travel as one compressed stream, so thousands of small files go ov
 
 ## Deploy an app
 
-Pick a project folder and click **Deploy**. Burrow uploads it, installs what it needs, builds it and checks that it answers. If the new version doesn't start, the old one comes back by itself.
+Pick a project folder and click **Deploy**. Burrow uploads it, installs what it needs, builds it and checks that it answers.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/deploy-dark.webp"><img src="docs/images/deploy-light.webp" alt="The shop app is deployed to production: Burrow asks first, then uploads, installs, builds, starts the new release and checks that it answers"></picture>
+</p>
+
+If the new version doesn't start, the old one comes back by itself.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/deploy-dark.svg"><img src="docs/images/deploy-light.svg" alt="A deploy where the new version does not start: Burrow notices in the health check and goes back to the previous version"></picture>
@@ -211,6 +226,14 @@ A tunnel opens a database or a web panel on a server as if it ran on your comput
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/twostep-dark.svg"><img src="docs/images/twostep-light.svg" width="49%" alt="The server asks for a verification code, the code is typed in and the connection opens"></picture>
 </p>
 
+## Look inside a database
+
+Burrow finds PostgreSQL and MySQL on a server, also in Docker. Open a table, sort it, ask a question in SQL or save it as CSV. It only reads, so nothing can be changed by accident.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/database-dark.webp"><img src="docs/images/database-light.webp" alt="The shop database is found in Docker, the orders table is opened and sorted by total, highest first"></picture>
+</p>
+
 ## Find anything with Ctrl+K
 
 Servers, files, snippets, tunnels, apps and pages, or type `user@server` to connect without saving anything. In a terminal it is <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>K</kbd>.
@@ -229,34 +252,51 @@ Pick the servers and run. Before anything happens you see the list, with product
 
 ## Know how your servers are doing
 
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/monitor-dark.webp"><img src="docs/images/monitor-light.webp" width="49%" alt="Load, memory and disk of six servers on one screen"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/services-dark.webp"><img src="docs/images/services-light.webp" width="49%" alt="Apps run by pm2 on a server with CPU, memory and buttons for logs, restart and stop"></picture>
-</p>
-
-Scan a server today, scan it again later, and Burrow shows what changed: here a new open port and an upgraded package.
+Load, memory and disk of every server on one page. When a disk is almost full, Burrow shows what fills it and what you can safely get back.
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/state-dark.webp"><img src="docs/images/state-light.webp" alt="Server state: a new listening port and a newer openssl package since the last scan"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/monitor-dark.webp"><img src="docs/images/monitor-light.webp" alt="Six servers load one by one. Staging is at 92 percent of its disk, unused Docker images are cleaned up and 10 GB is free again"></picture>
 </p>
 
-## Security and backups
-
-The security check shows what is wrong in plain words, with a button that fixes it. After an SSH or firewall change Burrow logs in again, and puts the old setting back if it can't.
+See what pm2, Docker and systemd run. Read the logs live, restart, stop, or open a port of the server on your computer.
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/security-dark.webp"><img src="docs/images/security-light.webp" width="49%" alt="Security check of a server with six things to look at, each with a button that fixes it"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/backups-dark.webp"><img src="docs/images/backups-light.webp" width="49%" alt="Two backup plans: a PostgreSQL database every day and a photo folder every week"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/services-dark.webp"><img src="docs/images/services-light.webp" alt="The logs of an app follow new requests, the app is restarted on a production server after a question, and the containers are listed"></picture>
 </p>
+
+Scan a server today, scan it again later, and Burrow shows what changed: here a new open port, a new user and two upgraded packages.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/state-dark.webp"><img src="docs/images/state-light.webp" alt="A new scan of a server finds a new listening port, a new user and newer versions of curl and openssl"></picture>
+</p>
+
+Alerts watch in the background and tell you when a server goes down, a disk fills up or a certificate is about to expire.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/alert-dark.svg"><img src="docs/images/alert-light.svg" width="60%" alt="Disk use climbs past the limit and a notification appears"></picture>
+</p>
+
+## Security in plain words
+
+The check says what is wrong on each server, with a button that fixes it. Servers that need attention come first.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/security-dark.webp"><img src="docs/images/security-light.webp" alt="All servers are checked at once, then the firewall and automatic updates are turned on for staging"></picture>
+</p>
+
+After an SSH or firewall change Burrow logs in again, and puts the old setting back if it can't. Keys can be replaced on every server in one go.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/safe-dark.svg"><img src="docs/images/safe-light.svg" width="49%" alt="Burrow turns a firewall on, logs in again to check, and puts the old setting back when it cannot log in"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/rotate-dark.svg"><img src="docs/images/rotate-light.svg" width="49%" alt="A new key replaces the old one on every server, one after another"></picture>
 </p>
 
+## Backups you can restore
+
+PostgreSQL, MySQL and folders, copied to your computer by hand or on a schedule. Every copy is checked after it is saved, and the oldest ones are removed. Before a restore Burrow first saves what is there now.
+
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/backup-dark.svg"><img src="docs/images/backup-light.svg" width="49%" alt="A database is copied to your computer, the copy is checked and the oldest one is removed"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/alert-dark.svg"><img src="docs/images/alert-light.svg" width="49%" alt="Disk use climbs past the limit and a notification appears"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/backups-dark.webp"><img src="docs/images/backups-light.webp" alt="A database is backed up, encrypted and checked, then a copy is picked from the list and restored"></picture>
 </p>
 
 > [!NOTE]
@@ -280,7 +320,7 @@ Burrow includes an MCP server, the standard way AI apps connect to tools.
 <summary><b>What assistants may do</b></summary>
 <br>
 
-You decide what assistants may do: run commands, change files, deploy apps, edit your saved servers, control terminals in the app, or see passwords (off by default). Each server can be blocked, read only or fully open to agents. Under **Ask me first** pick when Burrow stops an assistant and waits for your Allow or Deny: before risky actions (the default on new installs), before every change, or never. Assistants can read and write files on your own computer only in folders you allow, in your downloads and temporary files, and in the folders of your apps; for other places Burrow asks, and folders with keys, passwords or startup programs are always off limits. Commands that look dangerous always count as risky, and the dialog says why. Every action an assistant takes is listed under the bell icon at the top right.
+You decide what assistants may do: run commands, change files, deploy apps, edit your saved servers, control terminals in the app, or see passwords (off by default). Each server can be blocked, read only or fully open to agents, and a new server is blocked until you open it to them. Under **Ask me first** pick when Burrow stops an assistant and waits for your Allow or Deny: before risky actions (the default on new installs), before every change, or never. The list of risky commands is a help, not a wall: a script can do harm without being on it, so pick every change when you want to see everything. Assistants can read and write files on your own computer only in folders you allow. Burrow adds your downloads, temporary files, the folders of your apps and agent chats by itself, and you can remove them under **Agents > Access**. For other places Burrow asks, and folders with keys, passwords or startup programs are always off limits. Commands that look dangerous always count as risky, and the dialog says why. Every action an assistant takes is listed under the bell icon at the top right.
 
 </details>
 
@@ -306,7 +346,7 @@ Turn on sync on two computers with the same sync password. They find each other 
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/sync-dark.svg"><img src="docs/images/sync-light.svg" alt="Two computers on the same network exchange encrypted changes: a new server, an edit and a removal"></picture>
 </p>
 
-Not on the same network? Sync through a folder that Syncthing, OneDrive or Dropbox keeps the same. No second computer at hand? Export everything into one `.burrow` file locked with a password.
+Not on the same network? Sync through a folder that Syncthing, OneDrive or Dropbox keeps the same. No second computer at hand? Export everything into one `.burrow` file locked with a password of at least 12 characters.
 
 ## From the console
 
@@ -324,7 +364,7 @@ burrow run web "uptime"        run a command and show what it prints here
 Four themes, one of them light, any accent color, and an interface size slider. A fifth one has high contrast, and everything works from the keyboard and with a screen reader.
 
 <p align="center">
-  <img src="docs/images/themes.webp" alt="The four themes and several accent colors are switched in Settings">
+  <img src="docs/images/themes.webp" alt="Dark and light themes and several accent colors are switched in Settings">
 </p>
 
 ## Install
@@ -349,7 +389,7 @@ Burrow checks for new versions when it starts and shows an **Update** button whe
 
 1. Take your servers from `~/.ssh/config`, PuTTY, WinSCP, Termius, Ansible or Tailscale, or click **New server**, enter the server address, your username and a password or key, and save. For Tailscale SSH you need neither: your tailnet decides who may log in.
 2. Click the server to open a terminal. The folder icon opens its files, and the three dots show everything else.
-3. Use the sidebar for apps, monitoring, security, backups, agents and settings. Tunnels, snippets and history are tabs at the top of **Servers**, keys are under **Security**.
+3. Use the sidebar for apps, monitoring, security, backups, agents and settings. Tunnels, snippets, scenarios and past connections are tabs at the top of **Servers**, keys are under **Security**.
 
 ## Your data
 

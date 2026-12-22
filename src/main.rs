@@ -69,6 +69,10 @@ mod ssh_cert;
 mod sealed;
 mod secure;
 mod security;
+#[cfg(test)]
+mod session_tests;
+#[cfg(test)]
+mod agent_tests;
 mod services;
 mod services_page;
 mod shared;
@@ -79,10 +83,15 @@ mod team;
 mod term;
 mod timed;
 mod transfer;
+mod tray;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
+#[cfg(test)]
+mod ux_tests;
 mod undo;
+#[cfg(test)]
+mod test_shell;
 mod update;
 #[cfg(test)]
 mod upgrade_tests;

@@ -120,9 +120,9 @@ pub fn restore_cmd(j: &BackupJob) -> Result<String> {
             Ok(format!("{SUDO}$S tar -xzf - -C {}", shell_quote(&parent)))
         }
         _ if !safe_name(&j.target) || (!j.container.is_empty() && !safe_name(&j.container)) => bail!("Bad database or container name"),
-        BackupKind::Postgres if !j.container.is_empty() => Ok(format!("{SUDO}$S docker exec -i {} sh -c \"pg_restore -U \\\"\\${{POSTGRES_USER:-postgres}}\\\" --clean --if-exists -d '{}'\"", j.container, j.target)),
+        BackupKind::Postgres if !j.container.is_empty() => Ok(format!("{SUDO}$S docker exec -i {} sh -c \"pg_restore -U \\\"\\${{POSTGRES_USER:-postgres}}\\\" --clean --if-exists --single-transaction --exit-on-error -d '{}'\"", j.container, j.target)),
         BackupKind::Postgres => Ok(format!(
-            "if [ \"$(id -u)\" = 0 ]; then runuser -u postgres -- pg_restore --clean --if-exists -d '{0}'; elif sudo -n true 2>/dev/null; then sudo -n -u postgres pg_restore --clean --if-exists -d '{0}'; else pg_restore --clean --if-exists -d '{0}'; fi",
+            "if [ \"$(id -u)\" = 0 ]; then runuser -u postgres -- pg_restore --clean --if-exists --single-transaction --exit-on-error -d '{0}'; elif sudo -n true 2>/dev/null; then sudo -n -u postgres pg_restore --clean --if-exists --single-transaction --exit-on-error -d '{0}'; else pg_restore --clean --if-exists --single-transaction --exit-on-error -d '{0}'; fi",
             j.target
         )),
         BackupKind::Mysql if !j.container.is_empty() => Ok(format!(
@@ -338,9 +338,10 @@ pub fn files(dir: &Path) -> Vec<(PathBuf, u64, String)> {
     v
 }
 
-pub fn prune(dir: &Path, keep: u32) {
+pub fn prune(dir: &Path, keep: u32, wanted: Option<&Path>) {
     let (safety, normal): (Vec<_>, Vec<_>) = files(dir).into_iter().partition(|f| f.2.contains(SAFETY));
-    for (p, _, _) in normal.into_iter().skip(keep.max(1) as usize).chain(safety.into_iter().skip(3)) {
+    let old = normal.into_iter().skip(keep.max(1) as usize).chain(safety.into_iter().skip(3));
+    for (p, _, _) in old.filter(|f| Some(f.0.as_path()) != wanted) {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -349,10 +350,10 @@ const SAFETY: &str = "_before-restore";
 
 static COPYING: Mutex<Vec<String>> = Mutex::new(vec![]);
 
-struct Copying(String);
+pub struct Copying(String);
 
 impl Copying {
-    fn start(id: &str) -> Result<Copying> {
+    pub fn start(id: &str) -> Result<Copying> {
         let mut all = COPYING.lock();
         if all.iter().any(|x| x == id) {
             bail!("This backup is running already. Try again when it ends.");
@@ -379,7 +380,15 @@ fn remove_unfinished(dir: &Path, idle: Duration) {
     }
 }
 
-async fn copy_now(job: &BackupJob, host: &Host, vault: &Vault, mark: &str) -> Result<u64> {
+struct Unfinished(PathBuf);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn copy_now(job: &BackupJob, host: &Host, vault: &Vault, mark: &str, wanted: Option<&Path>) -> Result<u64> {
     let dir = folder(vault, job);
     std::fs::create_dir_all(&dir).map_err(|e| anyhow!("Cannot create {}: {e}", dir.display()))?;
     crate::secure::restrict_dir(&dir);
@@ -393,15 +402,16 @@ async fn copy_now(job: &BackupJob, host: &Host, vault: &Vault, mark: &str) -> Re
     let name = format!("{stamp}{mark}.{}{}", ext(job.kind), if vault.backup_lock.on { sealed::EXT } else { "" });
     let fin = dir.join(&name);
     let part = dir.join(format!("{name}.part"));
+    let _unfinished = Unfinished(part.clone());
     let c = job::connect(host, vault).await?;
     let n = dump_to(&c.handle, &cmd, &part, job.kind, &vault.backup_lock).await?;
     std::fs::rename(&part, &fin)?;
-    prune(&dir, job.keep);
+    prune(&dir, job.keep, wanted);
     Ok(std::fs::metadata(&fin).map(|m| m.len()).unwrap_or(n))
 }
 
 pub async fn run(job: BackupJob, host: Host, vault: Vault) -> Result<String> {
-    let size = copy_now(&job, &host, &vault, "").await?;
+    let size = copy_now(&job, &host, &vault, "", None).await?;
     Ok(format!("Saved{} and checked, {}", if vault.backup_lock.on { ", encrypted" } else { "" }, job::human(size)))
 }
 
@@ -429,7 +439,7 @@ pub async fn restore(job: BackupJob, host: Host, vault: Vault, file: PathBuf, sa
     let (path, kind, keys) = (file.clone(), job.kind, vault.backup_lock.keys.clone());
     tokio::task::spawn_blocking(move || verify(&path, kind, &keys)).await??;
     if safety {
-        copy_now(&job, &host, &vault, SAFETY).await.map_err(|e| anyhow!("Nothing was restored, because the safety copy failed: {e}. Untick it to restore anyway."))?;
+        copy_now(&job, &host, &vault, SAFETY, Some(&file)).await.map_err(|e| anyhow!("Nothing was restored, because the safety copy failed: {e}. Untick it to restore anyway."))?;
     }
     let c = job::connect(&host, &vault).await?;
     feed_from(&c.handle, &cmd, &file, job.kind == BackupKind::Mysql, &vault.backup_lock.keys).await?;
@@ -478,7 +488,6 @@ pub fn start(app: &mut App, job: &BackupJob, scheduled: bool) {
     let mut stopped = st.stop.subscribe();
     let (running, done, ctx, vault, job) = (st.running.clone(), st.done.clone(), app.shared.ctx.clone(), app.vault.clone(), job.clone());
     app.shared.rt.spawn(async move {
-        let dir = folder(&vault, &job);
         let work = run(job.clone(), host, vault);
         let work = async move { if scheduled { crate::ssh::quietly(work).await } else { work.await } };
         let r = tokio::select! {
@@ -487,10 +496,7 @@ pub fn start(app: &mut App, job: &BackupJob, scheduled: bool) {
         };
         let (ok, note) = match r {
             Ok(n) => (true, n),
-            Err(e) => {
-                remove_unfinished(&dir, Duration::ZERO);
-                (false, e.to_string())
-            }
+            Err(e) => (false, e.to_string()),
         };
         running.lock().remove(&job.id);
         done.lock().push(Finished { id: job.id.clone(), ok, note, scheduled });
@@ -584,10 +590,10 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         if app.vault.backup_lock.keys.is_empty() {
-            if ui.small_button("I have a recovery key").clicked() {
+            if crate::ui::small_button(ui, "I have a recovery key").clicked() {
                 app.pages.backups.lock_window = Some(LockWindow { turn_on: false, ..Default::default() });
             }
-        } else if ui.small_button(format!("{}  Recovery key", icon::KEY)).clicked() {
+        } else if crate::ui::small_button(ui, format!("{}  Recovery key", icon::KEY)).clicked() {
             app.pages.backups.lock_window = Some(LockWindow { key: app.vault.backup_lock.keys[0].clone(), ..Default::default() });
         }
     });
@@ -613,7 +619,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                     let ic = if j.kind == BackupKind::Folder { icon::FOLDER } else { icon::DATABASE };
                     kit::avatar(ui, ic, pal::ACCENT(), 32.0);
                     ui.vertical(|ui| {
-                        ui.set_max_width((ui.available_width() - 430.0).max(140.0));
+                        ui.set_max_width((ui.available_width() - 300.0).max(140.0));
                         ui.label(RichText::new(&j.name).strong().color(pal::TEXT()));
                         let place = if j.container.is_empty() { String::new() } else { format!(" in container {}", j.container) };
                         ui.label(RichText::new(format!("{} {}{place} on {host} · {} · keeps {}", j.kind.label(), j.target, every_label(j.every_hours).to_lowercase(), j.keep)).size(12.0).color(pal::MUTED()));
@@ -621,7 +627,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(RichText::new("Backing up...").size(12.0).color(pal::ACCENT()));
-                                if ui.small_button("Stop").clicked() {
+                                if crate::ui::small_button(ui, "Stop").clicked() {
                                     app.pages.backups.stop.send_replace(j.id.clone());
                                 }
                             });
@@ -631,17 +637,23 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(icon::TRASH).on_hover_text("Delete this backup plan (the saved files stay)").clicked() {
-                            app.pages.backups.delete = Some(j.id.clone());
-                        }
-                        if ui.button("\u{E3B4}").on_hover_text("Edit").clicked() {
-                            app.pages.backups.edit = Some(j.clone());
-                        }
-                        if ui.button(format!("{}  Files", icon::FOLDER_OPEN)).clicked() {
-                            let d = folder(&app.vault, &j);
-                            let _ = std::fs::create_dir_all(&d);
-                            crate::files::open_with_system(&d.to_string_lossy());
-                        }
+                        crate::ui::menu_button(ui, icon::DOTS_THREE_VERTICAL, |ui| {
+                            if ui.button(format!("{}  Open the folder with copies", icon::FOLDER_OPEN)).clicked() {
+                                let d = folder(&app.vault, &j);
+                                let _ = std::fs::create_dir_all(&d);
+                                crate::files::open_with_system(&d.to_string_lossy());
+                                ui.close();
+                            }
+                            if ui.button("\u{E3B4}  Edit").clicked() {
+                                app.pages.backups.edit = Some(j.clone());
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(RichText::new(format!("{}  Delete this plan", icon::TRASH)).color(pal::DANGER())).on_hover_text("The saved files stay").clicked() {
+                                app.pages.backups.delete = Some(j.id.clone());
+                                ui.close();
+                            }
+                        }).response.on_hover_text("More actions");
                         if ui.button(format!("{}  Restore...", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
                             restore_of = Some(j.clone());
                         }
@@ -801,15 +813,9 @@ fn editor(app: &mut App, ui: &mut egui::Ui) {
         ui.set_width(ui.available_width());
         egui::Grid::new("backup-edit").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
             ui.label("Server");
-            let current = app.vault.host_by_id(&j.host_id).map(|h| h.display_name()).unwrap_or_else(|| "Pick a server".into());
-            egui::ComboBox::from_id_salt("backup-host").width(260.0).selected_text(current).show_ui(ui, |ui| {
-                for h in &app.vault.hosts {
-                    if ui.selectable_label(h.id == j.host_id, h.display_name()).clicked() {
-                        j.host_id = h.id.clone();
-                        app.pages.backups.found.reset();
-                    }
-                }
-            });
+            if kit::server_pick(ui, "backup-host", 260.0, &app.vault.hosts, &mut j.host_id).changed() {
+                app.pages.backups.found.reset();
+            }
             ui.end_row();
             ui.label("What");
             ui.horizontal(|ui| {
@@ -948,7 +954,7 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
         if list.is_empty() {
             ui.label(RichText::new("No saved copies yet.").color(pal::MUTED()));
         }
-        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+        kit::list(260.0).show(ui, |ui| {
             for (p, size, name) in &list {
                 let sel = pick.as_ref() == Some(p);
                 if ui.selectable_label(sel, format!("{name}   {}", job::human(*size))).clicked() {
@@ -1069,10 +1075,30 @@ mod tests {
         for d in ["2026-01-01_000000.dump", "2026-01-02_000000.dump", "2026-01-03_000000.dump", "notes.txt"] {
             std::fs::write(dir.join(d), b"x").unwrap();
         }
-        prune(&dir, 2);
+        prune(&dir, 2, None);
         let left: Vec<String> = files(&dir).into_iter().map(|f| f.2).collect();
         assert_eq!(left, ["2026-01-03_000000.dump", "2026-01-02_000000.dump"]);
         assert!(dir.join("notes.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_copy_being_restored_is_never_cleaned_up() {
+        let dir = crate::test_shell::Folder::new();
+        let names = ["2026-01-01_000000.dump", "2026-01-02_000000.dump", "2026-01-01_000000_before-restore.dump", "2026-01-02_000000_before-restore.dump", "2026-01-03_000000_before-restore.dump", "2026-01-04_000000_before-restore.dump"];
+        for wanted in [names[0], names[2]] {
+            names.iter().for_each(|n| dir.write(n, "x"));
+            prune(&dir.0, 1, Some(&dir.0.join(wanted)));
+            assert!(dir.has(wanted), "{wanted}");
+            assert_eq!(files(&dir.0).len(), 5);
+        }
+    }
+
+    #[test]
+    fn a_failed_postgres_restore_changes_nothing() {
+        for container in ["", "db"] {
+            let c = restore_cmd(&BackupJob { kind: BackupKind::Postgres, target: "shop".into(), container: container.into(), ..Default::default() }).unwrap();
+            assert_eq!(c.matches("pg_restore").count(), c.matches("--single-transaction --exit-on-error").count(), "{c}");
+        }
     }
 }

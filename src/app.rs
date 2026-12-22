@@ -21,8 +21,9 @@ pub enum Page {
     Keychain,
     Forwarding,
     Snippets,
+    Scenarios,
     KnownHosts,
-    Logs,
+    Connections,
     Agents,
     Changes,
     AgentChat,
@@ -147,15 +148,19 @@ impl Toast {
     }
 }
 
+const SAVE_AGAIN: Duration = Duration::from_secs(10);
+
 pub struct App {
     pub shared: Arc<Shared>,
     pub vault: Vault,
     base: Vault,
+    saving: Vault,
+    save_again: Option<Instant>,
     pub dirty: bool,
     save_job: crate::job::Job<(Vault, Option<std::time::SystemTime>)>,
     last_mtime: Option<std::time::SystemTime>,
     last_check: Instant,
-    /// Agent log size now / when the bell was last opened (new activity = dot).
+    last_used: Instant,
     agent_log_len: u64,
     agent_log_seen: u64,
     bell_entries: Vec<model::AgentLogEntry>,
@@ -165,7 +170,6 @@ pub struct App {
     pub page: Page,
     pub search: String,
     pub group_filter: String,
-    pub list_view: bool,
     pub editor: Option<HostEditor>,
     pub toasts: Vec<Toast>,
     recent: Vec<Toast>,
@@ -181,12 +185,16 @@ pub struct App {
     pub side_panel: bool,
     pub side_tab: u8,
     pub broadcast: bool,
+    moved_tab: Option<usize>,
+    pub editor_left: f32,
+    pub downloads: Vec<crate::files::Transfer>,
     pub themes: Vec<term::Theme>,
     next_files_id: u64,
     pub pages: crate::pages::PageState,
     drag_icon: Vec<u8>,
     pub updater: crate::update::Updater,
     approval_seen: Option<(u64, Instant)>,
+    approval_aside: Option<u64>,
     pub paste_confirm: Option<(u64, String, bool)>,
     pub side_agents: std::collections::HashMap<u64, u64>,
     pub side_views: std::collections::HashMap<u64, TermView>,
@@ -269,14 +277,16 @@ impl App {
             vault,
             dirty: false,
             save_job: crate::job::Job::default(),
+            saving: Vault::default(),
+            save_again: None,
             last_check: Instant::now(),
+            last_used: Instant::now(),
             events_rx: rx,
             tabs: vec![Tab::Vault],
             active: 0,
             page: Page::Hosts,
             search: String::new(),
             group_filter: String::new(),
-            list_view: false,
             editor: None,
             recent: toasts.clone(),
             toasts,
@@ -292,6 +302,9 @@ impl App {
             side_panel: false,
             side_tab: 0,
             broadcast: false,
+            moved_tab: None,
+            editor_left: f32::INFINITY,
+            downloads: vec![],
             themes: term::themes(),
             next_files_id: 1,
             pages: Default::default(),
@@ -301,6 +314,7 @@ impl App {
             bell_entries: vec![],
             updater,
             approval_seen: None,
+            approval_aside: None,
             paste_confirm: None,
             side_agents: Default::default(),
             side_views: Default::default(),
@@ -386,11 +400,13 @@ impl App {
         self.toasts.push(t);
     }
 
+    pub fn must_ask(&self, production: bool) -> bool {
+        production || self.vault.settings.confirm_close
+    }
+
     fn unfinished(&self) -> Vec<(String, bool)> {
         let mut out: Vec<(String, bool)> = self.tabs.iter().filter_map(|t| if let Tab::Files(f) = t { f.unfinished() } else { None }).map(|t| (t, false)).collect();
-        if self.vault.settings.confirm_close {
-            out.extend(self.shared.sessions.lock().iter().filter(|s| s.state() == SessState::Connected && s.tmux.is_none()).map(|s| (format!("Terminal: {}", s.host.display_name()), self.is_production(s))));
-        }
+        out.extend(self.shared.sessions.lock().iter().filter(|s| s.state() == SessState::Connected && s.tmux.is_none() && self.must_ask(self.is_production(s))).map(|s| (format!("Terminal: {}", s.host.display_name()), self.is_production(s))));
         out.extend(crate::apps_page::busy(self).into_iter().map(|t| (t, false)));
         let backups = self.pages.backups.running.lock().len();
         if backups > 0 {
@@ -399,7 +415,18 @@ impl App {
         if self.editor.as_ref().is_some_and(|e| e.dirty()) {
             out.push(("Server settings that are not saved".into(), false));
         }
+        if self.save_failed() {
+            out.push(("Your last changes: Burrow could not save them yet".into(), false));
+        }
         out
+    }
+
+    pub fn restart_to_update(&mut self, ctx: &egui::Context) {
+        let left = self.unfinished();
+        if left.is_empty() {
+            return self.updater.launch(ctx);
+        }
+        self.confirm = Some(crate::confirm::Ask::new("Restart Burrow to update?", "These are still open or running and would stop:", "Update now", crate::confirm::Act::Update).items(left));
     }
 
     pub fn quit(&mut self, ctx: &egui::Context) {
@@ -439,8 +466,16 @@ impl App {
         self.dirty = true;
     }
 
+    pub fn save_failed(&self) -> bool {
+        self.save_again.is_some()
+    }
+
     pub fn ask_paste(&mut self, session: u64, text: String) {
         self.paste_confirm = Some((session, text, false));
+    }
+
+    pub fn saved(&self) -> bool {
+        !self.dirty && !self.save_job.running()
     }
 
     pub fn save_now(&mut self) {
@@ -459,8 +494,15 @@ impl App {
             }
         }
         match self.vault.save() {
-            Ok(()) => self.base = self.vault.clone(),
-            Err(e) => self.toast(format!("Could not save: {e}"), false),
+            Ok(()) => {
+                self.base = self.vault.clone();
+                self.save_again = None;
+            }
+            Err(e) => {
+                self.dirty = true;
+                self.save_again = Some(Instant::now() + SAVE_AGAIN);
+                self.toast(format!("Could not save: {e}"), false);
+            }
         }
         self.alerts_fed = None;
         self.last_mtime = model::vault_mtime();
@@ -480,7 +522,7 @@ impl App {
         match then {
             SnipThen::Paste => self.send_to_terminal(&sn.for_terminal(cmd), false),
             SnipThen::Run => self.send_to_terminal(&sn.for_terminal(cmd), true),
-            SnipThen::Hosts => crate::pages::run_on_chosen(self, &sn.for_exec(cmd)),
+            SnipThen::Hosts => crate::pages::run_on_chosen(self, &sn.id, &sn.for_exec(cmd)),
         }
     }
 
@@ -619,27 +661,29 @@ impl App {
         }
         match self.save_job.take() {
             Some(Ok((saved, mtime))) => {
-                if !self.dirty {
-                    self.vault = saved.clone();
-                }
+                self.save_again = None;
+                self.vault = if self.dirty { model::merge3(&self.saving, std::mem::take(&mut self.vault), saved.clone()) } else { saved.clone() };
                 self.base = saved;
                 self.last_mtime = mtime;
                 self.alerts_fed = None;
                 self.shared.scrollback.store(self.vault.settings.scrollback, std::sync::atomic::Ordering::Relaxed);
             }
             Some(Err(e)) => {
-                if e == "__locked__" {
-                    self.dirty = true;
-                } else {
-                    self.toast(format!("Could not save: {e}"), false);
+                self.dirty = true;
+                if e != "__locked__" {
+                    if self.save_again.is_none() {
+                        self.toast(format!("Could not save: {e}. Burrow keeps trying."), false);
+                    }
+                    self.save_again = Some(Instant::now() + SAVE_AGAIN);
                 }
             }
             None => {}
         }
-        if self.dirty && !self.save_job.running() {
+        if self.dirty && !self.save_job.running() && self.save_again.is_none_or(|t| Instant::now() >= t) {
             self.dirty = false;
             let base = self.base.clone();
             let mut ours = self.vault.clone();
+            self.saving = ours.clone();
             let last_mtime = self.last_mtime;
             self.save_job.start(&self.shared.rt, ctx, async move {
                 tokio::task::spawn_blocking(move || {
@@ -659,6 +703,9 @@ impl App {
                 })
                 .await?
             });
+        }
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.last_used = Instant::now();
         }
         if self.last_check.elapsed() > Duration::from_secs(1) {
             self.last_check = Instant::now();
@@ -681,7 +728,8 @@ impl App {
             }
             crate::workspace::remember(self);
             crate::done::tick(self, ctx);
-            ctx.request_repaint_after(Duration::from_secs(1));
+            let busy = self.dirty || self.save_job.running() || self.save_again.is_some() || self.done.waits();
+            ctx.request_repaint_after(next_look(busy, self.last_used.elapsed()));
         }
         self.toasts.retain(|t| t.at.elapsed() < t.lasts());
     }
@@ -782,6 +830,10 @@ impl App {
     }
 }
 
+fn next_look(busy: bool, idle: Duration) -> Duration {
+    Duration::from_secs(if busy || idle < Duration::from_secs(10) { 1 } else { 5 })
+}
+
 fn agent_log_len() -> u64 {
     std::fs::metadata(model::agent_log_path()).map(|m| m.len()).unwrap_or(0)
 }
@@ -799,7 +851,28 @@ fn make_drag_icon() -> Vec<u8> {
 }
 
 impl App {
+    fn beside_the_clock(&mut self, ctx: &egui::Context) {
+        use crate::tray::{self, Act};
+        if !tray::shown() {
+            return;
+        }
+        let act = tray::pressed();
+        let wanted = !self.shared.approvals.lock().is_empty() || crate::ask::open();
+        if act == Some(Act::Quit) {
+            let left = self.unfinished();
+            if left.is_empty() {
+                tray::leave();
+                return self.quit(ctx);
+            }
+            self.confirm = Some(crate::confirm::Ask::new("Close Burrow?", "These are still open or running:", "Close Burrow", crate::confirm::Act::Quit).items(left));
+        }
+        if act.is_some() || wanted {
+            tray::open_window(ctx);
+        }
+    }
+
     fn closing(&mut self, ctx: &egui::Context, locked: bool) {
+        self.beside_the_clock(ctx);
         let a = &self.vault.settings.alerts;
         let minimized = ctx.input(|i| i.viewport().minimized);
         let hold = match minimized {
@@ -807,7 +880,9 @@ impl App {
             None => !self.close_held,
         };
         let closing = !self.quitting && ctx.input(|i| i.viewport().close_requested());
-        let stays = a.enabled && a.keep_running && hold;
+        let watching = a.enabled && a.keep_running;
+        let tray = closing && watching && crate::tray::show(ctx);
+        let stays = watching && (tray || hold);
         if closing && !stays {
             let left = self.unfinished();
             if !left.is_empty() && !(locked && self.close_warned) {
@@ -822,7 +897,14 @@ impl App {
         if closing && stays {
             self.close_held = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(if tray { egui::ViewportCommand::Visible(false) } else { egui::ViewportCommand::Minimized(true) });
+            if tray {
+                self.close_held = false;
+            }
+            if tray && !self.hidden_note {
+                self.hidden_note = true;
+                crate::alerts::notify("Burrow keeps watching your servers", "It is beside the clock now. Click its icon to open it, right-click to quit.");
+            }
             if !self.hidden_note {
                 self.hidden_note = true;
                 crate::alerts::notify("Burrow keeps watching your servers", "It stays in the taskbar and tells you when something needs attention. Close it from the taskbar to quit.");
@@ -896,7 +978,15 @@ impl eframe::App for App {
                     };
                     f.ui(ui, &mut cx);
                 }
-                Tab::Term(_) => self.terminal_tab(ui, idx),
+                Tab::Term(_) => {
+                    crate::files::settle(&mut self.downloads);
+                    if !self.downloads.is_empty() {
+                        egui::Panel::bottom("terminal-downloads").exact_size(crate::files::transfers_height(&self.downloads, ui.available_height())).frame(egui::Frame::NONE).show(ui, |ui| {
+                            crate::files::transfer_list(ui, 0, &mut self.downloads);
+                        });
+                    }
+                    self.terminal_tab(ui, idx)
+                }
             }
         });
         for (t, ok) in toasts {
@@ -909,7 +999,6 @@ impl eframe::App for App {
             self.edit_host(&id);
         }
 
-        // drag files out of the window into Explorer
         let mut drag_paths = None;
         for t in self.tabs.iter_mut() {
             if let Tab::Files(f) = t {
@@ -919,8 +1008,6 @@ impl eframe::App for App {
             }
         }
         if let Some(paths) = drag_paths {
-            // The drag crate needs a native window it understands; on Linux it
-            // only supports GTK windows, which egui doesn't use.
             #[cfg(any(windows, target_os = "macos"))]
             {
                 let r = drag::start_drag(frame, drag::DragItem::Files(paths), drag::Image::Raw(self.drag_icon.clone()), |_, _| {}, drag::Options::default());
@@ -995,5 +1082,14 @@ mod tests {
         assert_eq!(local_name("C:evil"), None);
         assert_eq!(local_name("dir/"), None);
         assert_eq!(remote_path(Some("/srv/app/"), "logs/a.log"), "/srv/app/logs/a.log");
+    }
+
+    #[test]
+    fn a_quiet_window_rests() {
+        use super::{next_look, Duration};
+        let s = Duration::from_secs;
+        assert_eq!(next_look(true, s(600)), s(1));
+        assert_eq!(next_look(false, s(2)), s(1));
+        assert!(next_look(false, s(60)) >= s(5));
     }
 }

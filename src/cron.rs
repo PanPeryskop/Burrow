@@ -106,7 +106,7 @@ fn field(s: &str, lo: u32, hi: u32, names: &[&str], base: u32) -> Option<Vec<boo
         let mut x = a;
         while x <= b {
             set[x as usize] = true;
-            x += step;
+            x = x.saturating_add(step);
         }
     }
     Some(set)
@@ -148,8 +148,8 @@ pub fn parse_spec(when: &str) -> Option<Spec> {
         dom: field(f[2], 1, 31, &[], 0)?,
         mon: field(f[3], 1, 12, &MONTHS, 1)?,
         dow,
-        dom_any: f[2] == "*",
-        dow_any: f[4] == "*",
+        dom_any: f[2].starts_with('*'),
+        dow_any: f[4].starts_with('*'),
     })
 }
 
@@ -160,12 +160,7 @@ impl Spec {
         }
         let d = self.dom[t.day() as usize];
         let w = self.dow[t.weekday().to_sunday_zero_offset() as usize];
-        match (self.dom_any, self.dow_any) {
-            (true, true) => true,
-            (false, true) => d,
-            (true, false) => w,
-            (false, false) => d || w,
-        }
+        if self.dom_any || self.dow_any { d && w } else { d || w }
     }
 }
 
@@ -425,7 +420,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             if jobs.is_empty() {
                 ui.label(RichText::new("Nothing is scheduled here yet.").color(pal::MUTED()));
             }
-            egui::ScrollArea::vertical().max_height(320.0_f32.min(ui.ctx().content_rect().height() * 0.45)).auto_shrink([false, true]).show(ui, |ui| {
+            kit::list(320.0_f32.min(ui.ctx().content_rect().height() * 0.45)).auto_shrink([false, true]).show(ui, |ui| {
                 for i in jobs {
                     let Line::Job { on, when, command } = v.lines[i].clone() else { continue };
                     kit::card_frame().inner_margin(8.0).show(ui, |ui| {
@@ -437,10 +432,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                                 v.changed = true;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                if ui.small_button(icon::TRASH).on_hover_text("Delete").clicked() {
+                                if crate::ui::small_button(ui, icon::TRASH).on_hover_text("Delete").clicked() {
                                     v.delete = Some(i);
                                 }
-                                if ui.small_button(icon::PENCIL_SIMPLE).on_hover_text("Edit").clicked() {
+                                if crate::ui::small_button(ui, icon::PENCIL_SIMPLE).on_hover_text("Edit").clicked() {
                                     v.edit = Some((Some(i), when.clone(), command.clone()));
                                 }
                                 if ui.add_enabled(!v.run.running() && !v.root, egui::Button::new(icon::PLAY).small()).on_hover_text("Run it now and show the output").clicked() {
@@ -476,14 +471,14 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Running...");
-                    if ui.small_button("Stop waiting").on_hover_text("The task may keep running on the server").clicked() {
+                    if crate::ui::small_button(ui, "Stop waiting").on_hover_text("The task may keep running on the server").clicked() {
                         v.run.cancel();
                     }
                 });
             }
             match v.run.result() {
                 Some(Ok(o)) => {
-                    egui::ScrollArea::vertical().id_salt("cron-run").max_height(120.0).show(ui, |ui| {
+                    kit::list(120.0).id_salt("cron-run").show(ui, |ui| {
                         ui.label(RichText::new(o).monospace().size(11.5).color(pal::TEXT()));
                     });
                 }
@@ -673,6 +668,8 @@ mod tests {
         assert_eq!(next_run("0 8 * * 1-5", at("2026-12-04 09:00")), Some(at("2026-12-07 08:00")));
         assert_eq!(next_run("0 0 29 2 *", now), Some(at("2028-02-29 00:00")));
         assert_eq!(next_run("0 0 13 * 5", now), Some(at("2026-12-04 00:00")));
+        assert_eq!(next_run("0 0 */2 * 5", now), Some(at("2026-12-11 00:00")));
+        assert_eq!(next_run("*/4294967295 0 1/4294967295 * *", now), Some(at("2027-01-01 00:00")));
         assert_eq!(next_run("@reboot", now), None);
         assert_eq!(until(now, at("2026-12-02 13:07")), "in 3 h");
     }

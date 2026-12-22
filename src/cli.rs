@@ -4,7 +4,8 @@ use crate::shared::bridge_call;
 use anyhow::{anyhow, bail, Context, Result};
 use russh::ChannelMsg;
 use serde_json::json;
-use std::io::{IsTerminal, Write};
+use base64::engine::{general_purpose::STANDARD as B64, Engine};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 const HELP: &str = "Burrow - SSH terminal, files and tunnels
@@ -151,13 +152,17 @@ fn find<'a>(v: &'a Vault, name: &str) -> Result<&'a Host> {
 }
 
 fn list() -> Result<()> {
-    let v = vault()?;
-    if v.hosts.is_empty() {
+    let servers: Vec<(String, String)> = if crate::vault_key::has_master_password() {
+        serde_json::from_value(bridge_call("console_list", json!({}))?)?
+    } else {
+        vault()?.hosts.iter().map(|h| (h.display_name(), h.target())).collect()
+    };
+    if servers.is_empty() {
         println!("No servers saved yet");
     }
-    let width = v.hosts.iter().map(|h| h.display_name().chars().count()).max().unwrap_or(0);
-    for h in &v.hosts {
-        println!("{:width$}  {}", h.display_name(), h.target());
+    let width = servers.iter().map(|s| s.0.chars().count()).max().unwrap_or(0);
+    for (name, target) in &servers {
+        println!("{name:width$}  {target}");
     }
     Ok(())
 }
@@ -175,6 +180,10 @@ fn allowed(v: &Vault, h: &Host, command: &str, yes: bool) -> Result<()> {
 }
 
 fn run(name: &str, command: &str, yes: bool) -> Result<i32> {
+    if crate::vault_key::has_master_password() {
+        let input: Box<dyn std::io::Read + Send> = if std::io::stdin().is_terminal() { Box::new(std::io::empty()) } else { Box::new(std::io::stdin()) };
+        return through_window(name, command, yes, input, print);
+    }
     let v = vault()?;
     let h = find(&v, name)?.clone();
     allowed(&v, &h, command, yes)?;
@@ -185,7 +194,25 @@ fn run(name: &str, command: &str, yes: bool) -> Result<i32> {
     code
 }
 
+fn print(err: bool, data: &[u8]) -> std::io::Result<()> {
+    if err {
+        let mut o = std::io::stderr().lock();
+        o.write_all(data).and_then(|_| o.flush())
+    } else {
+        let mut o = std::io::stdout().lock();
+        o.write_all(data).and_then(|_| o.flush())
+    }
+}
+
 pub async fn stream(h: &Host, v: &Vault, command: &str) -> Result<i32> {
+    if std::io::stdin().is_terminal() {
+        stream_to(h, v, command, tokio::io::empty(), print).await
+    } else {
+        stream_to(h, v, command, tokio::io::stdin(), print).await
+    }
+}
+
+async fn stream_to(h: &Host, v: &Vault, command: &str, mut input: impl tokio::io::AsyncRead + Send + Unpin + 'static, mut out: impl FnMut(bool, &[u8]) -> std::io::Result<()>) -> Result<i32> {
     use tokio::io::AsyncWriteExt;
     let conn = crate::ssh::connect(h, v).await?;
     let known = conn.new_known.clone();
@@ -202,22 +229,14 @@ pub async fn stream(h: &Host, v: &Vault, command: &str) -> Result<i32> {
     ch.exec(true, command).await?;
     let mut to = ch.make_writer();
     tokio::spawn(async move {
-        if !std::io::stdin().is_terminal() {
-            let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut to).await;
-        }
+        let _ = tokio::io::copy(&mut input, &mut to).await;
         let _ = to.shutdown().await;
     });
     let mut code = None;
     while let Some(msg) = ch.wait().await {
         let written = match msg {
-            ChannelMsg::Data { data } => {
-                let mut o = std::io::stdout().lock();
-                o.write_all(&data).and_then(|_| o.flush())
-            }
-            ChannelMsg::ExtendedData { data, .. } => {
-                let mut o = std::io::stderr().lock();
-                o.write_all(&data).and_then(|_| o.flush())
-            }
+            ChannelMsg::Data { data } => out(false, &data),
+            ChannelMsg::ExtendedData { data, .. } => out(true, &data),
             ChannelMsg::ExitStatus { exit_status } => {
                 code = Some(exit_status as i32);
                 Ok(())
@@ -231,6 +250,98 @@ pub async fn stream(h: &Host, v: &Vault, command: &str) -> Result<i32> {
         }
     }
     code.ok_or_else(|| anyhow!("The connection ended before the command did"))
+}
+
+pub fn through_window(name: &str, command: &str, yes: bool, mut input: impl std::io::Read + Send + 'static, mut out: impl FnMut(bool, &[u8]) -> std::io::Result<()>) -> Result<i32> {
+    let stream = crate::shared::bridge_open("console_run", json!({"host": name, "command": command, "yes": yes}), None)?;
+    let mut to = stream.try_clone()?;
+    std::thread::spawn(move || {
+        let mut buf = vec![0; 32 * 1024];
+        while let Ok(n @ 1..) = input.read(&mut buf) {
+            if writeln!(to, "{}", json!({"in": B64.encode(&buf[..n])})).is_err() {
+                return;
+            }
+        }
+        let _ = writeln!(to, "{}", json!({"end": true}));
+    });
+    for line in std::io::BufReader::new(stream).lines() {
+        let v: serde_json::Value = serde_json::from_str(&line?)?;
+        if let Some(e) = v["error"].as_str() {
+            bail!("{e}");
+        }
+        if let Some(code) = v["code"].as_i64() {
+            return Ok(code as i32);
+        }
+        for (key, err) in [("out", false), ("err", true)] {
+            if let Some(data) = v[key].as_str() {
+                out(err, &B64.decode(data)?)?;
+            }
+        }
+    }
+    bail!("The Burrow window was closed before the command ended")
+}
+
+fn hang_up(mut reader: std::io::BufReader<std::net::TcpStream>) {
+    let wait = std::time::Duration::from_secs(2);
+    let _ = reader.get_ref().shutdown(std::net::Shutdown::Write);
+    let _ = reader.get_ref().set_read_timeout(Some(wait));
+    let start = std::time::Instant::now();
+    while start.elapsed() < wait {
+        let Ok(n @ 1..) = reader.fill_buf().map(|b| b.len()) else { return };
+        reader.consume(n);
+    }
+}
+
+pub fn run_in_window(shared: &crate::shared::Shared, p: &serde_json::Value, reader: std::io::BufReader<std::net::TcpStream>, writer: std::net::TcpStream) {
+    let _ = reader.get_ref().set_read_timeout(None);
+    let writer = std::sync::Arc::new(parking_lot::Mutex::new(writer));
+    let say = |v: serde_json::Value| writeln!(writer.lock(), "{v}");
+    let ready = || {
+        if shared.locked.load(std::sync::atomic::Ordering::Relaxed) != crate::shared::UNLOCKED {
+            bail!("Burrow is locked. Unlock its window first.");
+        }
+        let v = Vault::try_load()?;
+        let h = find(&v, p["host"].as_str().unwrap_or(""))?.clone();
+        let command = p["command"].as_str().unwrap_or("").to_string();
+        allowed(&v, &h, &command, p["yes"].as_bool() == Some(true))?;
+        Ok((v, h, command))
+    };
+    let (v, h, command) = match ready() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = say(json!({"error": format!("{e:#}")}));
+            hang_up(reader);
+            return;
+        }
+    };
+    let (typed, mut to) = tokio::io::duplex(64 * 1024);
+    let (left, gone) = tokio::sync::oneshot::channel::<()>();
+    let rt = shared.rt.clone();
+    std::thread::spawn(move || {
+        use tokio::io::AsyncWriteExt;
+        let mut open = true;
+        for line in reader.lines().map_while(Result::ok) {
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            if let Some(data) = v["in"].as_str().and_then(|d| B64.decode(d).ok()).filter(|_| open) {
+                open = rt.block_on(to.write_all(&data)).is_ok();
+            }
+            if v["end"].as_bool() == Some(true) {
+                let _ = rt.block_on(to.shutdown());
+            }
+        }
+        let _ = left.send(());
+    });
+    let out = |err: bool, data: &[u8]| say(json!({if err { "err" } else { "out" }: B64.encode(data)}));
+    let done = shared.rt.block_on(async {
+        tokio::select! {
+            r = crate::ssh::quietly(stream_to(&h, &v, &command, typed, out)) => r,
+            _ = gone => Err(anyhow!("stopped")),
+        }
+    });
+    let _ = say(match done {
+        Ok(code) => json!({"code": code}),
+        Err(e) => json!({"error": format!("{e:#}")}),
+    });
 }
 
 fn folder() -> Option<PathBuf> {
