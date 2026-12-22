@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
 
 - The icon beside the clock shows the Burrow logo. Until now Windows showed an empty default icon.
 - macOS and Linux have the icon too: in the menu bar on macOS, beside the clock on Linux desktops that show such icons. Closing the window keeps everything running there as well. On a desktop without such icons, for example GNOME without the AppIndicator extension, Burrow stays in the taskbar while there is something to do, as before.
