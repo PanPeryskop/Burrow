@@ -385,7 +385,11 @@ pub fn services_page(app: &mut App, ui: &mut egui::Ui) {
                 let compact_cols = avail < 680.0;
                 let mut fixed = if usage { [90.0, 64.0, 90.0, 74.0, 420.0] } else { [90.0, 0.0, 0.0, 0.0, 290.0] };
                 if narrow {
-                    fixed[4] = if usage { 240.0 } else { 140.0 };
+                    fixed[4] = match kind {
+                        Kind::Pm2 => 240.0,
+                        Kind::Docker => 290.0,
+                        Kind::Systemd => 140.0,
+                    };
                     if avail < 820.0 {
                         fixed[3] = 0.0;
                     }

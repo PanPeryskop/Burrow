@@ -494,7 +494,7 @@ fn app_card(app: &mut App, ui: &mut egui::Ui, a: &AppDef, rt: &tokio::runtime::H
             if open {
                 egui::Frame::new().fill(pal::TOP()).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().max_height(260.0).stick_to_bottom(true).id_salt(("job-log", &a.id)).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).stick_to_bottom(true).id_salt(("job-log", &a.id)).show(ui, |ui| {
                         let lines = j.lines();
                         for l in lines.iter().skip(lines.len().saturating_sub(400)) {
                             let c = if l.starts_with('>') { pal::ACCENT() } else if l.starts_with("FAILED") { pal::DANGER() } else { pal::MUTED() };

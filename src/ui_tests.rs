@@ -11,6 +11,7 @@ pub struct Seen {
     pub text: String,
     pub rect: Rect,
     pub whole: bool,
+    pub cut: bool,
 }
 
 pub struct Screen<A> {
@@ -34,7 +35,7 @@ fn collect(shape: &Shape, clip: Rect, out: &mut Vec<Seen>) {
         Shape::Text(t) if !t.galley.text().trim().is_empty() && t.opacity_factor > 0.0 => {
             let rect = t.visual_bounding_rect();
             if rect.is_positive() && clip.intersect(rect).is_positive() {
-                out.push(Seen { text: t.galley.text().to_string(), rect, whole: clip.expand(1.5).contains_rect(rect) });
+                out.push(Seen { text: t.galley.text().to_string(), rect, whole: clip.expand(1.5).contains_rect(rect), cut: t.galley.elided });
             }
         }
         _ => {}

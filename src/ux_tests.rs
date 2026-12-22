@@ -54,6 +54,61 @@ fn new_things_start_without_a_server() {
 }
 
 #[test]
+fn a_container_and_its_buttons_do_not_overlap() {
+    use crate::services::{HostState, Kind, Listen, Listing, Service};
+    let one = |name: &str| Service { name: name.into(), status: "running".into(), running: true, cpu: Some(12.5), mem: Some(842_000_000), uptime: "3 months".into(), detail: "metabase/metabase".into(), ports: vec![Listen { host: "127.0.0.1".into(), port: 3300 }], ..Default::default() };
+    for points in SIZES.into_iter().chain([(1000.0, 640.0)]) {
+        let mut s = Screen::new(points, &vault(), App::new);
+        s.app.page = Page::Services;
+        s.app.pages.server = "h0".into();
+        s.app.pages.services.kind = Kind::Docker;
+        s.app.pages.services.hub.hosts.lock().insert("h0".into(), HostState { listing: Some(Listing { docker: Some(Ok(vec![one("postgres"), one("metabase")])), ..Default::default() }), at: Some(Instant::now()), ..Default::default() });
+        s.settle();
+        let forward = s.seen.iter().find(|x| x.text.contains("Forward")).unwrap().rect.expand2(egui::Vec2::new(8.0, 0.0));
+        for x in s.seen.iter().filter(|x| ["3 months", "803.0 MB", "12.5%"].contains(&x.text.as_str())) {
+            assert!(x.whole && !x.cut && x.rect.right() < forward.left(), "\"{}\" at {points:?}", x.text);
+        }
+    }
+}
+
+#[test]
+fn the_state_of_a_server_is_readable() {
+    for points in SIZES.into_iter().chain([(1000.0, 640.0), (1180.0, 640.0)]) {
+        let mut s = Screen::new(points, &vault(), App::new);
+        s.app.page = Page::Inventory;
+        s.app.pages.server = "h0".into();
+        let now = crate::inventory::Snapshot { at: "2026-12-14 09:12:00".into(), os: "Ubuntu 24.04.3 LTS".into(), kernel: "6.8.0-88-generic".into(), uptime: "up 6 weeks, 5 days".into(), ..Default::default() };
+        s.app.pages.inventory.history = Some(("h0".into(), vec![now]));
+        s.settle();
+        for text in ["Ubuntu 24.04.3 LTS", "6.8.0-88-generic", "6 weeks, 5 days"] {
+            assert!(s.seen.iter().any(|x| x.text == text && !x.cut), "\"{text}\" at {points:?}");
+        }
+    }
+}
+
+#[test]
+fn the_log_of_a_deploy_scrolls_under_the_mouse() {
+    let mut v = vault();
+    v.apps.push(crate::model::AppDef { id: "shop".into(), name: "shop".into(), host_id: "h0".into(), ..Default::default() });
+    for (size, points) in SIZES.iter().enumerate() {
+        let mut s = at(Page::Apps, &v, size);
+        let job = crate::deploy::spawn(&s.app.shared.rt, "Deploy shop", |job| async move {
+            (0..40).for_each(|i| job.log(format!("line {i}")));
+            Ok(serde_json::json!({}))
+        });
+        while !job.is_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.app.pages.apps.jobs.insert("shop".into(), job);
+        s.settle();
+        press(&mut s, "Deploy shop: done");
+        let last = s.need("line 39");
+        s.scroll(Pos2::new(points.0 - 80.0, last.y), 4000.0);
+        assert!(s.find("line 39").is_none(), "the log did not move at {points:?}");
+    }
+}
+
+#[test]
 fn a_database_and_its_buttons_do_not_overlap() {
     for (size, points) in SIZES.iter().enumerate() {
         let mut s = at(Page::Hosts, &vault(), size);

@@ -268,7 +268,7 @@ pub fn inventory_page(app: &mut App, ui: &mut egui::Ui) {
             ("Packages", cur.packages.len().to_string()),
         ];
         let room = ui.available_width();
-        let columns = if room > 860.0 { 6 } else if room > 500.0 { 3 } else { 2 };
+        let columns = if room > 1100.0 { 6 } else if room > 500.0 { 3 } else { 2 };
         let width = ((room - 10.0 * (columns - 1) as f32) / columns as f32).floor();
         let stroke = if pal::STRONG() { egui::Stroke::new(1.0, pal::LINE()) } else { egui::Stroke::NONE };
         ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
