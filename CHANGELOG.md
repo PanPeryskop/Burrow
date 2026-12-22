@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 ### Safer
 - New servers are closed to AI agents until you open them. Only you can confirm the identity of a new server, also when an agent connects first.
