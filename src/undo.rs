@@ -457,8 +457,8 @@ pub fn vault_undo(v: &mut Vault, list: &[VaultItem], force: bool) -> Result<()> 
 }
 
 pub fn safe_target(p: &str) -> bool {
-    let t = p.trim().trim_end_matches('/');
-    !matches!(t, "" | "/" | "~" | "." | ".." | "$HOME" | "/root" | "/home" | "/etc" | "/usr" | "/var" | "/bin" | "/sbin" | "/lib" | "/boot" | "/opt" | "/srv") && !t.contains('\0')
+    let t = model::clean_remote(p);
+    !matches!(t.as_str(), "" | "/" | "~" | "." | ".." | "$HOME" | "/root" | "/home" | "/etc" | "/usr" | "/var" | "/bin" | "/sbin" | "/lib" | "/boot" | "/opt" | "/srv") && !t.contains('\0')
 }
 
 fn q(s: &str) -> String {
@@ -493,7 +493,10 @@ pub fn snapshot_cmd(path: &str, archive: &str, total_kb: u64) -> String {
 
 pub fn fingerprint_cmd(path: &str) -> String {
     let p = ssh::operand(path);
-    format!("{{ find {p} -printf '%p|%y|%s|%T@|%m\\n' 2>/dev/null || find {p} -exec ls -ldn {{}} + 2>/dev/null; }} | sort | cksum")
+    format!(
+        "{{ find {p} -type d -exec printf 'folder %s\\n' {{}} +; find {p} -type l -exec sh -c 'for l; do printf \"link %s %s\\n\" \"$l\" \"$(readlink \"$l\")\"; done' - {{}} +; \
+         find {p} -type f -exec cksum {{}} +; find {p} ! -type d ! -type l ! -type f -exec printf 'other %s\\n' {{}} +; }} 2>/dev/null | sort | cksum"
+    )
 }
 
 pub async fn fingerprint(h: &SshHandle, path: &str) -> String {
@@ -962,6 +965,34 @@ mod tests {
         assert_eq!(dir.read("site/mine.txt"), "user");
         assert_eq!(run(&dir, &restore_cmd("site", false, "a.tgz", &after, true)).code, 0);
         assert!(!dir.has("site"));
+    }
+
+    #[test]
+    fn two_changes_of_one_file_are_undone_one_after_another() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("site/index.html", "mine");
+        let mut after = vec![];
+        for (archive, text) in [("a.tgz", "first"), ("b.tgz", "second")] {
+            assert_eq!(run(&dir, &snapshot_cmd("site", archive, SNAPSHOT_TOTAL_KB)).out.trim(), "SAVED");
+            dir.write("site/index.html", text);
+            after.push(run(&dir, &fingerprint_cmd("site")).out.trim().to_string());
+        }
+        assert_ne!(after[0], after[1]);
+        let r = run(&dir, &restore_cmd("site", true, "b.tgz", &after[1], false));
+        assert_eq!((r.code, dir.read("site/index.html").as_str()), (0, "first"), "{}", r.err);
+        dir.write("site/index.html", "first");
+        let r = run(&dir, &restore_cmd("site", true, "a.tgz", &after[0], false));
+        assert_eq!((r.code, dir.read("site/index.html").as_str()), (0, "mine"), "{}", r.err);
+    }
+
+    #[test]
+    fn undo_sees_a_change_that_keeps_the_size() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        let after = agent_made(&dir);
+        dir.write("site/index.html", "users");
+        assert!(run(&dir, &restore_cmd("site", false, "a.tgz", &after, false)).err.starts_with(CONFLICT));
     }
 
     #[test]
