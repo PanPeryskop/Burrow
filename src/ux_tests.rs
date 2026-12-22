@@ -635,6 +635,27 @@ fn general_settings_come_first_and_fit() {
 }
 
 #[test]
+fn the_burrow_command_is_offered_at_the_first_start_and_in_general() {
+    let name = "Add the burrow command to PATH";
+    let ticked = |s: &Win| s.nodes.iter().find(|n| n.label() == Some(name)).unwrap_or_else(|| panic!("no {name}")).toggled() == Some(Toggled::True);
+    for i in 0..4 {
+        let mut v = Vault::starter();
+        v.settings.check_updates = false;
+        v.settings.last_seen_version = env!("CARGO_PKG_VERSION").into();
+        let mut s = at(Page::Hosts, &v, i);
+        s.need("Welcome to Burrow");
+        assert!(!ticked(&s) && !crate::cli::added());
+        press(&mut s, name);
+        assert!(ticked(&s) && crate::cli::added());
+        s.app.page = Page::Settings;
+        s.settle();
+        assert!(ticked(&s));
+        press(&mut s, name);
+        assert!(!ticked(&s) && !crate::cli::added());
+    }
+}
+
+#[test]
 fn without_a_tray_burrow_stays_only_for_work() {
     let mut s = at(Page::Hosts, &vault(), 1);
     assert!(!s.app.works_in_background());

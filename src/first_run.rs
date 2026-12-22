@@ -119,6 +119,8 @@ pub fn welcome(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     ui.add_space(8.0);
+    crate::cli::command_option(app, ui);
+    ui.add_space(8.0);
     ui.label(RichText::new("In a hurry? Type user@address in the bar above and press Enter.").size(12.0).color(pal::MUTED()));
 }
 

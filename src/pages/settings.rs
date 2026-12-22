@@ -469,6 +469,8 @@ fn running_card(app: &mut App, ui: &mut egui::Ui) -> bool {
         } else {
             "Burrow stays in the taskbar while a tunnel, scheduled backups or alerts are on. Close it from the taskbar to quit."
         }).size(12.0).color(pal::MUTED()));
+        ui.add_space(6.0);
+        crate::cli::command_option(app, ui);
     });
     changed
 }

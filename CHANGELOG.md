@@ -7,6 +7,7 @@
 - A tunnel can be opened to your whole network with one click, also when you forward a service. Burrow shows the address for your other devices. New tunnels are still only for this computer.
 - Starting Burrow again opens the window that waits beside the clock, not a second copy.
 - Settings have a **General** tab with starting, closing, updates and data.
+- The `burrow` command is offered when you start Burrow for the first time, and is one switch in **Settings > General**. `burrow` alone opens the app in the background and gives the console back at once.
 - A service you forward starts also when you close the window right away.
 
 ## 1.2.0

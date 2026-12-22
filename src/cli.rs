@@ -345,7 +345,9 @@ pub fn run_in_window(shared: &crate::shared::Shared, p: &serde_json::Value, read
 }
 
 fn folder() -> Option<PathBuf> {
-    if cfg!(windows) {
+    if cfg!(test) {
+        Some(crate::model::data_dir().join("bin"))
+    } else if cfg!(windows) {
         dirs::data_local_dir().map(|d| d.join("Microsoft").join("WindowsApps"))
     } else {
         dirs::home_dir().map(|d| d.join(".local").join("bin"))
@@ -354,7 +356,7 @@ fn folder() -> Option<PathBuf> {
 
 const NAMES: &[&str] = if cfg!(windows) { &["burrow.cmd", "burrow"] } else { &["burrow"] };
 
-fn added() -> bool {
+pub fn added() -> bool {
     folder().is_some_and(|d| d.join(NAMES[0]).exists())
 }
 
@@ -363,7 +365,7 @@ fn in_system() -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn batch(exe: &str, local: &str) -> Result<String> {
+fn batch_path(exe: &str, local: &str) -> Result<String> {
     let path = match exe.get(..local.len()).filter(|s| !local.is_empty() && s.eq_ignore_ascii_case(local)) {
         Some(_) => format!("%LOCALAPPDATA%{}", exe[local.len()..].replace('%', "%%")),
         None => exe.replace('%', "%%"),
@@ -371,12 +373,47 @@ fn batch(exe: &str, local: &str) -> Result<String> {
     if !path.is_ascii() {
         bail!("The console cannot read the folder Burrow is in: {exe}");
     }
-    Ok(format!("@\"{path}\" %*\r\n"))
+    Ok(path)
+}
+
+#[cfg(any(windows, test))]
+fn batch(exe: &str, local: &str) -> Result<String> {
+    let path = batch_path(exe, local)?;
+    Ok(format!("@if not \"%~1\"==\"\" goto run\r\n@start \"\" \"{path}\"\r\n@goto :eof\r\n:run\r\n@\"{path}\" %*\r\n"))
+}
+
+#[cfg(any(windows, test))]
+fn outdated(text: &str, exe: &str, local: &str) -> bool {
+    batch_path(exe, local).is_ok_and(|p| text == format!("@\"{p}\" %*\r\n"))
 }
 
 #[cfg(any(windows, test))]
 fn script(exe: &str) -> String {
-    format!("#!/bin/sh\nexport MSYS_NO_PATHCONV=1\nexec {} \"$@\"\n", crate::ssh::shell_quote(&exe.replace('\\', "/")))
+    let exe = crate::ssh::shell_quote(&exe.replace('\\', "/"));
+    format!("#!/bin/sh\nexport MSYS_NO_PATHCONV=1\n[ $# -gt 0 ] || {{ {exe} >/dev/null 2>&1 & exit; }}\nexec {exe} \"$@\"\n")
+}
+
+#[cfg(windows)]
+pub fn refresh_command() {
+    let local = dirs::data_local_dir().unwrap_or_default().to_string_lossy().to_string();
+    let old = folder().and_then(|d| std::fs::read_to_string(d.join(NAMES[0])).ok());
+    if let (Some(old), Ok(exe)) = (old, own_path()) {
+        if outdated(&old, &exe.to_string_lossy(), &local) {
+            let _ = install();
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn leave_console() -> bool {
+    use std::io::IsTerminal;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    if cfg!(debug_assertions) || !std::io::stdin().is_terminal() {
+        return false;
+    }
+    let Ok(exe) = own_path() else { return false };
+    Command::new(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().is_ok()
 }
 
 #[cfg(windows)]
@@ -431,30 +468,30 @@ fn clear_console_status() {
     }
 }
 
+pub fn command_option(app: &mut crate::app::App, ui: &mut egui::Ui) {
+    use crate::ui::pal;
+    use egui::RichText;
+    let (own, sys) = console_status();
+    let mut on = own || sys;
+    if ui.add_enabled(own || !sys, egui::Checkbox::new(&mut on, "Add the burrow command to PATH")).on_disabled_hover_text("It came with the package you installed").changed() {
+        let done = if on { install() } else { remove().map(|_| "Removed from PATH".into()) };
+        clear_console_status();
+        match done {
+            Ok(text) => app.toast(text, true),
+            Err(e) => app.toast(e.to_string(), false),
+        }
+    }
+    ui.label(RichText::new("Then burrow opens the app from any console, and burrow ssh web opens a server.").size(12.0).color(pal::MUTED()));
+}
+
 pub fn settings(app: &mut crate::app::App, ui: &mut egui::Ui) -> bool {
     use crate::ui::{self as kit, pal};
     use egui::RichText;
     let mut changed = false;
-    let mut said: Option<(String, bool)> = None;
     kit::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         kit::heading(ui, "Console and links");
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            let (own, sys) = console_status();
-            if own || sys {
-                ui.label(RichText::new(format!("{}  The burrow command works in the console", egui_phosphor::regular::CHECK_CIRCLE)).color(pal::OK()));
-                if own && ui.button("Remove").clicked() {
-                    said = Some(remove().map_or_else(|e| (e.to_string(), false), |_| ("Removed".into(), true)));
-                    clear_console_status();
-                }
-            } else if ui.button("Add the burrow command to the console").clicked() {
-                said = Some(install().map_or_else(|e| (e.to_string(), false), |t| (t, true)));
-                clear_console_status();
-            }
-        });
-        ui.label(RichText::new("burrow list, burrow ssh web, burrow files web /var/www").monospace().size(12.0).color(pal::MUTED()));
-        ui.add_space(6.0);
         let c = &mut app.vault.settings.console;
         changed |= ui.checkbox(&mut c.run, "Let the console run commands on servers: burrow run web \"uptime\"").changed();
         ui.label(RichText::new("Any program on this computer can use it too, also an AI agent with a console, and the limits you set for agents do not apply there.").size(11.5).color(pal::MUTED()));
@@ -476,9 +513,6 @@ pub fn settings(app: &mut crate::app::App, ui: &mut egui::Ui) -> bool {
         }
         ui.label(RichText::new("Burrow asks before it opens one. A link can only open a server you already saved, never run a command. Copy them from a server's menu.").size(11.5).color(pal::MUTED()));
     });
-    if let Some((text, ok)) = said {
-        app.toast(text, ok);
-    }
     changed
 }
 
@@ -523,9 +557,18 @@ mod tests {
     #[test]
     fn the_console_finds_the_program() {
         let local = r"C:\Users\Stanisław\AppData\Local";
-        assert_eq!(batch(&format!(r"{local}\Burrow\burrow.exe"), local).unwrap(), "@\"%LOCALAPPDATA%\\Burrow\\burrow.exe\" %*\r\n");
-        assert_eq!(batch(r"D:\100% ok\burrow.exe", local).unwrap(), "@\"D:\\100%% ok\\burrow.exe\" %*\r\n");
+        let batch_for = |path: &str| format!("@if not \"%~1\"==\"\" goto run\r\n@start \"\" \"{path}\"\r\n@goto :eof\r\n:run\r\n@\"{path}\" %*\r\n");
+        assert_eq!(batch(&format!(r"{local}\Burrow\burrow.exe"), local).unwrap(), batch_for(r"%LOCALAPPDATA%\Burrow\burrow.exe"));
+        assert_eq!(batch(r"D:\100% ok\burrow.exe", local).unwrap(), batch_for(r"D:\100%% ok\burrow.exe"));
         assert!(batch(r"D:\Łódź\burrow.exe", local).is_err());
-        assert_eq!(script(r"C:\Program Files\burrow.exe"), "#!/bin/sh\nexport MSYS_NO_PATHCONV=1\nexec 'C:/Program Files/burrow.exe' \"$@\"\n");
+        assert_eq!(script(r"C:\Program Files\burrow.exe"), "#!/bin/sh\nexport MSYS_NO_PATHCONV=1\n[ $# -gt 0 ] || { 'C:/Program Files/burrow.exe' >/dev/null 2>&1 & exit; }\nexec 'C:/Program Files/burrow.exe' \"$@\"\n");
+    }
+
+    #[test]
+    fn only_the_own_old_command_is_replaced() {
+        let (local, exe) = (r"C:\Users\a\AppData\Local", r"C:\Users\a\AppData\Local\Burrow\burrow.exe");
+        assert!(outdated("@\"%LOCALAPPDATA%\\Burrow\\burrow.exe\" %*\r\n", exe, local));
+        assert!(!outdated("@\"D:\\other\\burrow.exe\" %*\r\n", exe, local));
+        assert!(!outdated(&batch(exe, local).unwrap(), exe, local));
     }
 }

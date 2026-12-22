@@ -357,6 +357,8 @@ burrow files web /var/www      open files in the app
 burrow run web "uptime"        run a command and show what it prints here
 ```
 
+Tick **Add the burrow command to PATH** when you start Burrow for the first time, or later in **Settings > General**. `burrow` alone opens the app and gives the console back.
+
 `burrow run` has to be turned on in **Settings > Files and safety** first, and it refuses dangerous commands unless you add `--yes`. The same page turns on `burrow://ssh/web` links, for your notes and wikis.
 
 ## Make it yours

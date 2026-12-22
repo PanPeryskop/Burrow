@@ -137,6 +137,12 @@ fn main() {
     } else if shared::show_hidden_window() {
         return;
     }
+    #[cfg(unix)]
+    if args.len() == 1 && cli::leave_console() {
+        return;
+    }
+    #[cfg(windows)]
+    cli::refresh_command();
 
     crash::install();
     match std::panic::catch_unwind(start) {
