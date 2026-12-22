@@ -804,6 +804,10 @@ async fn build_release(job: &Job, s: &Session, app: &AppDef, p: &Plan, base: &st
     Ok(())
 }
 
+fn releases_cmd(base: &str) -> String {
+    format!("LC_ALL=C ls -1r {} 2>/dev/null", qp(base, "/releases"))
+}
+
 fn left_out_text(names: &[String]) -> String {
     format!("Not sent, because they may hold secrets: {}. If the app needs one, add a line like !{} to .burrowignore", names.join(", "), names[0])
 }
@@ -1019,7 +1023,7 @@ pub async fn status(host: &Host, vault: &Vault, app: &AppDef) -> Result<Value> {
     let base = base_dir(app, &s.home);
     let kind = kind_of(app);
     let slug = app.slug();
-    let releases: Vec<String> = run(&s.h, &format!("ls -1t {} 2>/dev/null", qp(&base, "/releases")), 20).await?.stdout.lines().map(String::from).collect();
+    let releases: Vec<String> = run(&s.h, &releases_cmd(&base), 20).await?.stdout.lines().map(String::from).collect();
     let current = run(&s.h, &format!("readlink {} 2>/dev/null", qp(&base, "/current")), 20).await?.stdout.trim().rsplit('/').next().unwrap_or("").to_string();
     let process = match kind {
         AppKind::Node | AppKind::Python => {
@@ -1111,7 +1115,7 @@ pub async fn rollback(job: Arc<Job>, host: Host, vault: Vault, app: AppDef, to: 
     let s = open(&host, &vault).await?;
     let base = base_dir(&app, &s.home);
     let kind = kind_of(&app);
-    let releases: Vec<String> = run(&s.h, &format!("ls -1t {} 2>/dev/null", qp(&base, "/releases")), 20).await?.stdout.lines().map(String::from).collect();
+    let releases: Vec<String> = run(&s.h, &releases_cmd(&base), 20).await?.stdout.lines().map(String::from).collect();
     let current = run(&s.h, &format!("readlink {} 2>/dev/null", qp(&base, "/current")), 20).await?.stdout.trim().rsplit('/').next().unwrap_or("").to_string();
     let target = match to.filter(|t| !t.trim().is_empty()) {
         Some(t) => releases.iter().find(|r| **r == t).cloned().ok_or_else(|| anyhow!("No release {t}. Releases: {}", releases.join(", ")))?,
@@ -1518,6 +1522,14 @@ mod tests {
         assert!(!AppDef::default().listen_everywhere);
         let saved: AppDef = serde_json::from_value(serde_json::to_value(AppDef::default()).unwrap()).unwrap();
         assert!(!saved.listen_everywhere);
+    }
+
+    #[test]
+    fn going_back_picks_an_older_release_even_when_the_app_writes_into_it() {
+        let dir = crate::test_shell::Folder::new();
+        let script = format!("for r in 20260103-1 20260101-1 20260102-1; do mkdir -p app/releases/$r; sleep 0.1; touch app/releases/$r; done; {}", releases_cmd("app"));
+        let out = crate::test_shell::run(&dir, &script).out;
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["20260103-1", "20260102-1", "20260101-1"]);
     }
 
     #[test]
