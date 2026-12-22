@@ -825,6 +825,9 @@ pub async fn deploy(job: Arc<Job>, host: Host, vault: Vault, mut app: AppDef) ->
     if !skipped.is_empty() {
         job.log(left_out_text(&skipped));
     }
+    if p.kind == AppKind::Python && app.listen_everywhere && app.start_command.trim().is_empty() {
+        job.log("The app answers on every address of the server. To reach it only through a domain or a tunnel, turn off \"Reachable without a domain\" in its settings.");
+    }
     let count = files.len();
     let listed = files.clone();
     let sent = tokio::task::spawn_blocking(move || crate::release_diff::sums(&listed)).await??;
@@ -1506,6 +1509,15 @@ mod tests {
         assert_eq!(detect_kind(&f(&["Dockerfile", "package.json"])).unwrap(), AppKind::Compose);
         assert_eq!(detect_kind(&f(&["dist/index.html"])).unwrap(), AppKind::Static);
         assert!(detect_kind(&f(&["notes.txt"])).is_err());
+    }
+
+    #[test]
+    fn apps_saved_before_the_choice_existed_stay_reachable() {
+        let old: AppDef = serde_json::from_str(r#"{"name": "api", "kind": "Python"}"#).unwrap();
+        assert!(old.listen_everywhere);
+        assert!(!AppDef::default().listen_everywhere);
+        let saved: AppDef = serde_json::from_value(serde_json::to_value(AppDef::default()).unwrap()).unwrap();
+        assert!(!saved.listen_everywhere);
     }
 
     #[test]
