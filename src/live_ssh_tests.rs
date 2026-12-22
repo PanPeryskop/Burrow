@@ -190,6 +190,23 @@ fn a_tunnel_works_and_comes_back_after_a_lost_connection() {
 
 #[test]
 #[ignore = "needs the server from tests/ssh/server.sh"]
+fn a_tunnel_opened_to_the_network_answers_other_devices() {
+    let (v, rt) = (vault(), runtime());
+    let ip = crate::lan_sync::local_ipv4().expect("no network");
+    let dest_port = echo_server();
+    for (bind, answers) in [("127.0.0.1", false), ("0.0.0.0", true)] {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let f = PortForward { host_id: "burrow-password".into(), bind_address: bind.into(), bind_port: free, dest_host: "127.0.0.1".into(), dest_port, ..Default::default() };
+        let t = ssh::start_forward(rt.handle(), f, v.clone(), std::sync::mpsc::channel().0, || {}, false);
+        until("the tunnel", LIMIT, || echoes(free));
+        assert_eq!(std::net::TcpStream::connect_timeout(&(ip, free).into(), Duration::from_secs(5)).is_ok(), answers, "{bind}");
+        t.stop.notify_one();
+        until("stopping the tunnel", LIMIT, || !t.running.load(Ordering::Relaxed));
+    }
+}
+
+#[test]
+#[ignore = "needs the server from tests/ssh/server.sh"]
 fn a_remote_tunnel_shows_a_local_port_on_the_server() {
     let (v, rt) = (vault(), runtime());
     for (through, port) in [("burrow-key", 22931), ("inner", 22932)] {

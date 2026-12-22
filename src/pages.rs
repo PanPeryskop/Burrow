@@ -29,6 +29,7 @@ use settings::*;
 pub use side::*;
 pub use snippets::*;
 use tunnels::*;
+pub use tunnels::open_to_network;
 
 #[derive(Default)]
 pub struct PageState {
@@ -60,6 +61,7 @@ pub struct PageState {
     pub settings_tab: u8,
     pub share_by: Option<u8>,
     pub fwd_restart: Option<PortForward>,
+    pub fwd_typed: String,
     pub key_job: crate::job::Job<model::SshKey>,
     pub key_import_job: crate::job::Job<Option<(model::SshKey, bool)>>,
     pub key_cert_job: crate::job::Job<Option<(String, String)>>,

@@ -582,6 +582,77 @@ fn a_watching_window_goes_beside_the_clock() {
     assert!(s.commands.contains(&Cmd::Close), "{:?}", s.commands);
 }
 
+fn tunnel(bind: &str) -> PortForward {
+    PortForward { name: "panel".into(), host_id: "h1".into(), bind_address: bind.into(), dest_port: 5432, ..Default::default() }
+}
+
+#[test]
+fn a_tunnel_is_opened_to_the_network_with_one_click() {
+    for i in 0..4 {
+        let mut v = vault();
+        v.forwards = vec![tunnel("127.0.0.1")];
+        let mut s = at(Page::Forwarding, &v, i);
+        s.app.pages.fwd_edit = Some((v.forwards[0].clone(), false));
+        s.settle();
+        assert!(!seen(&s, "Anyone on your network"));
+        let bound = |s: &Win| s.app.pages.fwd_edit.as_ref().unwrap().0.bind_address.clone();
+        press(&mut s, "My whole network");
+        assert_eq!(bound(&s), "0.0.0.0");
+        s.need("Anyone on your network");
+        if let Some(ip) = crate::lan_sync::local_ipv4() {
+            s.need(&format!("http://{ip}:8080"));
+        }
+        assert_eq!(covered(&s), [""; 0], "size {i}");
+        press(&mut s, "Only this computer");
+        assert_eq!(bound(&s), "127.0.0.1");
+        press(&mut s, "My whole network");
+        press(&mut s, "Save");
+        assert_eq!(s.app.vault.forwards[0].bind_address, "0.0.0.0");
+        s.need("Open to your whole network");
+    }
+}
+
+#[test]
+fn a_tunnel_keeps_an_address_typed_by_hand() {
+    let mut s = at(Page::Forwarding, &vault(), 1);
+    s.app.pages.fwd_edit = Some((tunnel("192.168.7.7"), true));
+    s.settle();
+    s.need("192.168.7.7");
+    press(&mut s, "Only this computer");
+    assert!(!seen(&s, "192.168.7.7"));
+    press(&mut s, "Another address");
+    s.app.pages.fwd_edit.as_mut().unwrap().0.bind_address = String::new();
+    s.settle();
+    press(&mut s, "Save");
+    assert!(s.app.vault.forwards.is_empty());
+    s.app.pages.fwd_edit.as_mut().unwrap().0.bind_address = "127.0.0.1".into();
+    s.settle();
+    s.need("127.0.0.1");
+    press(&mut s, "Save");
+    assert_eq!(s.app.vault.forwards[0].bind_address, "127.0.0.1");
+}
+
+#[test]
+fn a_service_is_forwarded_to_the_network_when_asked() {
+    use crate::services::{HostState, Listing, Service};
+    for wide in [false, true] {
+        let mut s = at(Page::Services, &vault(), 1);
+        s.app.pages.server = "h1".into();
+        let one = Service { name: "shop".into(), status: "online".into(), running: true, ports: vec![crate::services::Listen { host: "127.0.0.1".into(), port: 47311 }], ..Default::default() };
+        s.app.pages.services.hub.hosts.lock().insert("h1".into(), HostState { listing: Some(Listing { pm2: Some(Ok(vec![one])), ..Default::default() }), at: Some(Instant::now()), ..Default::default() });
+        s.settle();
+        press(&mut s, "Forward");
+        s.need("only you can reach it");
+        if wide {
+            press(&mut s, "Other devices on my network can open it too");
+            assert!(!seen(&s, "only you can reach it"));
+        }
+        let at = s.seen.iter().rfind(|x| x.text == "Forward").unwrap().rect.center();
+        s.click(at);
+        assert_eq!(s.app.vault.forwards[0].bind_address, if wide { "0.0.0.0" } else { "127.0.0.1" });
+    }
+}
+
 fn buttons(s: &Win) -> Vec<(String, egui::Rect)> {
     s.nodes.iter().filter(|n| n.role() == egui::accesskit::Role::Button).filter_map(|n| n.bounds().map(|b| (n.label().unwrap_or_default().to_string(), egui::Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32))))).collect()
 }

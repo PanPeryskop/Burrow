@@ -36,6 +36,7 @@ pub struct ForwardDraft {
     pub remote: u16,
     pub local: u16,
     pub auto: bool,
+    pub network: bool,
     pub open: bool,
     pub existing: Option<String>,
     pub free: Option<(u16, bool)>,
@@ -141,6 +142,7 @@ fn open_dialog(app: &mut App, host: &Host, kind: Kind, s: &Service) {
         remote,
         local,
         auto: existing.as_ref().map(|r| r.auto_start).unwrap_or(true),
+        network: existing.as_ref().is_some_and(|r| crate::pages::open_to_network(&r.bind_address)),
         open: true,
         existing: existing.map(|r| r.id),
         free: None,
@@ -692,7 +694,7 @@ fn forward_dialog(app: &mut App, ctx: &egui::Context) {
     crate::changes_page::modal(ctx, "service-forward", |ui| {
         ui.label(RichText::new(format!("Open {} on this computer", d.name)).strong().size(16.0).color(pal::TEXT()));
         ui.add_space(4.0);
-        ui.label(RichText::new(format!("Burrow passes a port of {} to your computer through SSH. Nothing changes on the server and only you can reach it.", d.host.display_name())).color(pal::MUTED()));
+        ui.label(RichText::new(format!("Burrow passes a port of {} to your computer through SSH. Nothing changes on the server{}.", d.host.display_name(), if d.network { "" } else { " and only you can reach it" })).color(pal::MUTED()));
         ui.add_space(12.0);
         egui::Grid::new("fwd-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
             ui.label("Port on the server");
@@ -730,6 +732,11 @@ fn forward_dialog(app: &mut App, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.checkbox(&mut d.auto, "Forward it automatically whenever Burrow starts");
         ui.checkbox(&mut d.open, "Open it in the browser when it's ready");
+        ui.checkbox(&mut d.network, "Other devices on my network can open it too");
+        if d.network {
+            let place = crate::lan_sync::local_ipv4().map(|ip| format!(" at http://{ip}:{}", d.local)).unwrap_or_default();
+            ui.label(RichText::new(format!("{}  Anyone on your network can open it{place}, not only you.", icon::WARNING)).size(12.0).color(pal::WARN()));
+        }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             if ui.add_enabled(matches!(d.free, Some((_, true))), kit::primary_button("Forward")).clicked() {
@@ -753,12 +760,17 @@ fn forward_dialog(app: &mut App, ctx: &egui::Context) {
 fn start_rule(app: &mut App, d: ForwardDraft) {
     let dest_host = d.ports.iter().find(|p| p.port == d.remote).map(|p| p.host.clone()).unwrap_or_else(|| "127.0.0.1".into());
     let old = d.existing.as_ref().and_then(|id| app.vault.forwards.iter().find(|f| &f.id == id)).cloned();
+    let bind_address = match &old {
+        Some(f) if crate::pages::open_to_network(&f.bind_address) == d.network => f.bind_address.clone(),
+        _ if d.network => "0.0.0.0".into(),
+        _ => "127.0.0.1".into(),
+    };
     let fwd = PortForward {
         id: old.as_ref().map(|f| f.id.clone()).unwrap_or_else(crate::model::new_id),
         name: old.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| rule_name(d.kind, &d.name)),
         host_id: d.host.id.clone(),
         kind: ForwardKind::Local,
-        bind_address: "127.0.0.1".into(),
+        bind_address,
         bind_port: d.local,
         dest_host,
         dest_port: d.remote,
