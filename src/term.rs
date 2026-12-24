@@ -1227,7 +1227,7 @@ pub fn show(
             view.scroll_acc -= lines as f32;
             if lines != 0 {
                 if mouse_mode != vt100::MouseProtocolMode::None {
-                    let cell = ui.input(|i| i.pointer.hover_pos()).map(&to_cell).unwrap_or((0, 0));
+                    let cell = ui.input(|i| i.pointer.hover_pos()).map(to_cell).unwrap_or((0, 0));
                     let button: u32 = if lines > 0 { 64 } else { 65 };
                     for _ in 0..lines.unsigned_abs().min(10) {
                         out.input.extend(mouse(button, true, cell));
@@ -1357,7 +1357,7 @@ pub fn show(
     }
 
     let ctrl = ui.input(|i| i.modifiers.command);
-    let pointer_cell = resp.hover_pos().filter(|p| inner.contains(*p)).map(&to_cell);
+    let pointer_cell = resp.hover_pos().filter(|p| inner.contains(*p)).map(to_cell);
     let pointer_link = if ctrl || resp.secondary_clicked() { pointer_cell.and_then(|(r, c)| link_at(screen, r, c, rows, cols)) } else { None };
     if resp.secondary_clicked() {
         view.menu_link = pointer_link.clone();
