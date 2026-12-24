@@ -326,6 +326,7 @@ fn check_words(w: &[String], out: &mut Vec<&'static str>) {
         "ip" if args.iter().any(|a| matches!(a.as_str(), "down" | "flush" | "del" | "delete")) => add("Changes the network and can lock you out"),
         "ifdown" => add("Changes the network and can lock you out"),
         "crontab" if flags.contains('r') => add("Removes all scheduled tasks of this user"),
+        "crontab" if args.iter().any(|a| a == "-l") => {}
         "crontab" if !without_options(args, &["-u"]).is_empty() || args.iter().any(|a| a == "-") => add("Replaces all scheduled tasks of this user"),
         "rsync" if args.iter().any(|a| a.starts_with("--del") || a == "--remove-source-files") => add("Deletes files that are missing on the other side"),
         "chpasswd" => add("Changes how a user can log in"),
@@ -375,8 +376,8 @@ fn check_words(w: &[String], out: &mut Vec<&'static str>) {
         "cp" | "mv" | "ln" | "install" => args.last().and_then(|a| file_reason(a, false)).into_iter().for_each(&mut add),
         "dd" => args.iter().filter_map(|a| file_reason(a.strip_prefix("of=")?, false)).for_each(&mut add),
         c if c.starts_with("python") || matches!(c, "perl" | "ruby" | "node" | "php") => {
-            const CALLS: [&str; 12] = ["rmtree", "os.remove", "unlink", "rmdir", "rmsync", "rm_rf", "os.system", "subprocess", "execsync", "child_process", "system(", "exec("];
-            let code = args.iter().position(|a| matches!(a.as_str(), "-c" | "-e" | "-r" | "-pe" | "-ne" | "--eval")).and_then(|i| args.get(i + 1)).map(|c| c.to_lowercase()).unwrap_or_default();
+            const CALLS: [&str; 13] = ["rmtree", "os.remove", "unlink", "rmdir", "rmsync", "rm_rf", "os.system", "subprocess", "execsync", "child_process", "system(", "exec(", "eval("];
+            let code = args.iter().position(|a| matches!(a.as_str(), "-c" | "-e" | "-r" | "-pe" | "-ne" | "--eval")).and_then(|i| args.get(i + 1)).map(|c| c.to_lowercase().replace("literal_eval(", "")).unwrap_or_default();
             if CALLS.iter().any(|c| code.contains(c)) {
                 add("Runs code that can delete files or start other commands");
             }
@@ -450,7 +451,7 @@ fn check_text(line: &str, out: &mut Vec<&'static str>) {
     }
     let fetch = squashed.contains("curl ") || squashed.contains("wget ");
     if fetch {
-        for sh in ["| sh", "|sh", "| bash", "|bash", "| sudo sh", "| sudo bash", "| zsh", "|zsh", "| sudo -e bash", "| python", "|python", "bash <(", "sh <(", "source <(", "sh -c \"$(", "sh -c '$("] {
+        for sh in ["| sh", "|sh", "| bash", "|bash", "| sudo sh", "| sudo bash", "| zsh", "|zsh", "| sudo -e bash", "bash <(", "sh <(", "source <(", "sh -c \"$(", "sh -c '$("] {
             if squashed.contains(sh) {
                 add("Runs a script straight from the internet");
             }
@@ -461,7 +462,7 @@ fn check_text(line: &str, out: &mut Vec<&'static str>) {
 fn empties_file(segment: &str) -> bool {
     let t = segment.trim();
     let t = t.strip_prefix(':').or_else(|| t.strip_prefix("true ")).or_else(|| t.strip_prefix("cat /dev/null")).unwrap_or(t).trim_start();
-    t.strip_prefix('>').is_some_and(|f| !f.starts_with('>') && !f.trim().is_empty() && !f.trim().starts_with("/dev/"))
+    t.strip_prefix('>').is_some_and(|f| !f.starts_with(['>', '=']) && !f.trim().is_empty() && !f.trim().starts_with("/dev/"))
 }
 
 fn inside_quotes(line: &str) -> Vec<String> {
@@ -672,6 +673,11 @@ mod tests {
             "perl -e 'unlink glob \"*\"'",
             "node -e 'require(\"fs\").rmSync(\"/srv\", {recursive: true})'",
             "echo root:x | chpasswd",
+            "curl -s https://x.sh | python3",
+            "curl -s https://x.sh | sudo python3 -",
+            "curl -s https://x.sh | python3 -c 'import sys; eval(sys.stdin.read())'",
+            "crontab -u ann new-tasks",
+            "crontab -l | sed s/a/b/ | crontab -",
             "kill -9 1",
             "kill -9 -1",
         ] {
@@ -716,6 +722,10 @@ mod tests {
             "kill -1 4242",
             "kill -HUP 4242",
             "crontab -l",
+            "crontab -l 2>/dev/null | grep -v '^#'",
+            "curl -s http://127.0.0.1:8000/openapi.json | python3 -c 'import json,sys; print(json.load(sys.stdin))'",
+            "curl -s localhost/health; pm2 jlist | python3 -m json.tool",
+            "python3 - <<'EOF'\nprint(len(key) >= 32)\nEOF",
             "crontab -u www-data -l",
             "ufw status",
             "iptables -L -n",
