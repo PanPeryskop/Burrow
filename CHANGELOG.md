@@ -10,6 +10,7 @@
 - Plain looking, such as `uptime`, `df -h` or `docker ps`, no longer asks on production or with "Ask before anything that changes something".
 - The question of an agent says why it is asked, also when another entry of the same server is marked as production.
 - `crontab -l 2>/dev/null` and reading JSON from `curl` with Python no longer count as dangerous.
+- Burrow remembers the size of its window again. Since 1.4.0 it forgot it at every start.
 
 ## 1.4.0
 

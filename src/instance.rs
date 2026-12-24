@@ -24,7 +24,7 @@ pub fn wishes() -> Vec<Wish> {
 }
 
 fn door(dir: &Path) -> PathBuf {
-    dir.join("window.json")
+    dir.join("open.json")
 }
 
 fn lock(dir: &Path) -> Option<File> {
@@ -146,6 +146,16 @@ mod tests {
         assert_eq!(wishes(), [Wish::Link(link, true), Wish::File(std::path::absolute("servers.burrow").unwrap())]);
         assert!(wishes().is_empty());
         *LOCK.lock() = None;
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn opening_burrow_keeps_the_saved_window_size() {
+        let d = folder("size");
+        let size = r#"{"width":1300.0,"height":700.0,"maximized":true}"#;
+        std::fs::write(d.join("window.json"), size).unwrap();
+        listen(&d).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("window.json")).unwrap(), size);
         let _ = std::fs::remove_dir_all(d);
     }
 
