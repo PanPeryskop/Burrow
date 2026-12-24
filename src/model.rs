@@ -419,6 +419,23 @@ pub struct AgentSettings {
     pub blocked_folders: Vec<String>,
     pub per_server: bool,
     pub dry_run: bool,
+    pub on_production: ConfirmLevel,
+    pub ask_secret_files: bool,
+}
+
+impl AgentSettings {
+    pub fn asks_about_secret_files(&self) -> bool {
+        self.ask_secret_files && !self.allow_secrets
+    }
+
+    pub fn still_asks(&self) -> Vec<&'static str> {
+        let production = match self.on_production {
+            ConfirmLevel::Off => None,
+            ConfirmLevel::Risky => Some("before risky actions on production servers"),
+            ConfirmLevel::Changes => Some("before any change on production servers"),
+        };
+        production.into_iter().chain(self.asks_about_secret_files().then_some("before using files with passwords, such as .env")).chain(["before using folders on this computer that are not on the list below"]).collect()
+    }
 }
 
 impl Default for AgentSettings {
@@ -437,6 +454,8 @@ impl Default for AgentSettings {
             blocked_folders: vec![],
             per_server: false,
             dry_run: false,
+            on_production: ConfirmLevel::Changes,
+            ask_secret_files: true,
         }
     }
 }

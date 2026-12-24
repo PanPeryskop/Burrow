@@ -407,6 +407,9 @@ impl App {
                 if !ask.summary.is_empty() && ask.summary != ask.tool {
                     ui.add(egui::Label::new(RichText::new(&ask.summary).size(12.5).color(pal::MUTED())).wrap());
                 }
+                if !ask.why.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&ask.why).size(12.5).color(pal::WARN())).wrap());
+                }
                 if !ask.warning.is_empty() {
                     ui.add_space(4.0);
                     egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.14)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
@@ -432,7 +435,7 @@ impl App {
                     }
                     if ask.repeat {
                         let text = format!("Allow for {} min", crate::shared::REPEAT_MINUTES);
-                        if ui.add_enabled(settled, egui::Button::new(text).min_size(Vec2::new(0.0, 32.0))).on_hover_text(format!("Burrow will not ask again about {} here for a while. Risky commands are still asked about.", ask.tool)).clicked() {
+                        if ui.add_enabled(settled, egui::Button::new(text).min_size(Vec2::new(0.0, 32.0))).on_hover_text(format!("Burrow will not ask again about {} here for a while. If this uses a file with passwords, files with the same name are included. Risky commands are still asked about.", ask.tool)).clicked() {
                             answer = Some(crate::shared::Answer::Repeat);
                         }
                     }

@@ -209,7 +209,7 @@ pub(super) fn host_editor(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         section(ui, "More", |ui| {
             toggle_row(ui, egui_phosphor::regular::SHIELD_WARNING, "Production server", &mut h.production);
-            ui.label(RichText::new("Burrow marks its tabs in red and asks before risky commands like rm -rf or shutdown.").size(11.5).color(pal::MUTED()));
+            ui.label(RichText::new("Burrow marks its tabs in red and asks before risky commands like rm -rf or shutdown. AI agents wait for you before any change there. You choose that in Agents > Access.").size(11.5).color(pal::MUTED()));
             toggle_row(ui, "\u{E46A}", "Favorite", &mut h.favorite);
             toggle_row(ui, "\u{EB5A}", "AI agents may use this server", &mut h.agent_access);
             if h.agent_access {

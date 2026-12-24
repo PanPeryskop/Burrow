@@ -311,3 +311,68 @@ fn a_second_copy_does_not_remove_the_file_of_the_first() {
     d.until("the second copy", |d| d.s.app.pages.backups.running.lock().is_empty());
     assert!(first.exists());
 }
+
+fn in_a_row(calls: Vec<(&'static str, Value)>) -> std::thread::JoinHandle<Value> {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(crate::ssh::quietly(crate::ssh::for_agent(async {
+            let mut runner = crate::mcp::Runner::new();
+            let mut last = Value::Null;
+            for (tool, args) in calls {
+                last = runner.answer("row", tool, &args).await;
+            }
+            last
+        })))
+    })
+}
+
+#[test]
+fn with_every_question_off_nothing_is_asked() {
+    let mut d = desk(|v, _| {
+        let a = &mut v.settings.agent;
+        a.confirm = crate::model::ConfirmLevel::Off;
+        a.on_production = crate::model::ConfirmLevel::Off;
+        a.ask_secret_files = false;
+        v.hosts.last_mut().unwrap().production = true;
+    });
+    let commands = ["uptime", "cat /srv/app/.env", "rm -rf /srv/x", "crontab -l 2>/dev/null"];
+    let a = in_a_row(commands.iter().map(|c| ("run_command", json!({"host": "box", "command": c}))).collect());
+    d.end(a);
+    assert_eq!(d.ran(), commands);
+}
+
+#[test]
+fn a_question_says_why_it_is_asked() {
+    let mut d = desk(|v, known| {
+        v.settings.agent.confirm = crate::model::ConfirmLevel::Off;
+        v.hosts.push(Host { username: "old".into(), production: true, ..server(known, "old-entry") });
+    });
+    let a = in_a_row(vec![("run_command", json!({"host": "box", "command": "uptime"})), ("run_command", json!({"host": "box", "command": "touch a"}))]);
+    d.until("the question", |d| d.s.find(WAITS).is_some());
+    d.s.need("Burrow asks because box is the same server as old-entry, which is marked as production.");
+    d.press("Deny");
+    assert!(d.end(a).contains("declined"));
+    assert_eq!(d.ran(), ["uptime"]);
+    Vault::change(|v| {
+        v.hosts.iter_mut().for_each(|h| h.production = false);
+        v.settings.agent.confirm = crate::model::ConfirmLevel::Changes;
+        Ok(())
+    })
+    .unwrap();
+    let a = agent("why-2", "run_command", json!({"host": "box", "command": "touch a"}));
+    d.until("the question", |d| d.s.find(WAITS).is_some());
+    d.s.need("Burrow asks because of your setting: Ask before anything that changes something.");
+    d.press("Deny");
+    d.end(a);
+}
+
+#[test]
+fn a_yes_for_a_while_covers_only_the_same_secret_file() {
+    let mut d = desk(|v, _| v.settings.agent.confirm = crate::model::ConfirmLevel::Off);
+    let a = in_a_row(["grep PORT /srv/app/.env", "wc -l /srv/app/.env", "cat /srv/app/.env /etc/shadow"].iter().map(|c| ("run_command", json!({"host": "box", "command": c}))).collect());
+    d.press("Allow for 15 min");
+    d.until("the second question", |d| d.ran().len() == 2 && d.s.find(WAITS).is_some());
+    d.press("Deny");
+    assert!(d.end(a).contains("declined"));
+    assert_eq!(d.ran(), ["grep PORT /srv/app/.env", "wc -l /srv/app/.env"]);
+}

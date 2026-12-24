@@ -67,7 +67,7 @@ fn defs() -> Vec<ToolDef> {
     let mut update = host_fields(false);
     update["host"] = s(HOST);
     vec![
-        ToolDef { name: "list_hosts", desc: "List saved servers (hosts) with id, label, address, user, group and tags. production=true means the user approves every change there. Passwords are never shown.", props: json!({"query": s("Optional text to filter by name, address, group or tag"), "group": s("Only this group")}), required: &[], need: Read },
+        ToolDef { name: "list_hosts", desc: "List saved servers (hosts) with id, label, address, user, group and tags. production=true means a live server where changes usually wait for the user. Passwords are never shown.", props: json!({"query": s("Optional text to filter by name, address, group or tag"), "group": s("Only this group")}), required: &[], need: Read },
         ToolDef { name: "get_host", desc: "Show one saved host's settings.", props: json!({"host": s(HOST)}), required: &["host"], need: Read },
         ToolDef { name: "add_host", desc: "Save a new server in the vault.", props: host_fields(true), required: &["address"], need: VaultEdit },
         ToolDef { name: "update_host", desc: "Change a saved host. Only the fields you pass are changed.", props: update, required: &["host"], need: VaultEdit },
@@ -158,12 +158,15 @@ fn tools_json() -> Value {
     )
 }
 
+fn just_looks(name: &str, a: &Value) -> bool {
+    name == "run_command" && a["stdin"].as_str().is_none_or(str::is_empty) && a["command"].as_str().is_some_and(crate::danger::only_looks)
+}
+
 fn waits_for_the_user(name: &str, need: Need, a: &Value) -> bool {
     match name {
         "app_send_input" | "app_run_in_terminal" => true,
         "app_open_terminal" => a["command"].as_str().is_some_and(|c| !c.trim().is_empty()),
-        "run_command" if a["stdin"].as_str().is_none_or(str::is_empty) && a["command"].as_str().is_some_and(crate::danger::only_looks) => false,
-        _ => tracked(name, need, a),
+        _ => !just_looks(name, a) && tracked(name, need, a),
     }
 }
 
@@ -383,17 +386,19 @@ fn seconds(a: &Value) -> u64 {
     a["timeout_secs"].as_u64().unwrap_or(120).clamp(1, LONGEST)
 }
 
-fn secret_in(name: &str, a: &Value) -> Option<String> {
-    let private = |k: &str| a[k].as_str().filter(|p| model::remote_private(p)).map(String::from);
-    let holds = |k: &str| a[k].as_str().filter(|p| model::holds_secrets(p)).map(String::from);
-    match name {
-        "read_file" => private("path"),
-        "download" => holds("remote_path"),
-        "copy_path" | "move_path" => holds("from"),
-        "compress" => packed(a).into_iter().find(|p| model::holds_secrets(p)),
-        "search_files" if !a["contains"].as_str().unwrap_or("").is_empty() => private("folder").or_else(|| private("name_pattern")),
-        _ => commands_in(name, a).iter().flat_map(|c| c.split(|c: char| c.is_whitespace() || "\"'`;|&<>()=:,{}".contains(c)).map(String::from).collect::<Vec<_>>()).find(|w| model::remote_private(w)),
-    }
+fn secrets_in(name: &str, a: &Value) -> Vec<String> {
+    let given = |keys: &[&str], secret: fn(&str) -> bool| -> Vec<String> { keys.iter().filter_map(|k| a[*k].as_str()).filter(|p| secret(p)).map(String::from).collect() };
+    let mut out = match name {
+        "read_file" => given(&["path"], model::remote_private),
+        "download" => given(&["remote_path"], model::holds_secrets),
+        "copy_path" | "move_path" => given(&["from"], model::holds_secrets),
+        "compress" => packed(a).into_iter().filter(|p| model::holds_secrets(p)).collect(),
+        "search_files" if !a["contains"].as_str().unwrap_or("").is_empty() => given(&["folder", "name_pattern"], model::remote_private),
+        _ => commands_in(name, a).iter().flat_map(|c| c.split(|c: char| c.is_whitespace() || "\"'`;|&<>()=:,{}".contains(c)).filter(|w| model::remote_private(w)).map(String::from).collect::<Vec<_>>()).collect(),
+    };
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn packed(a: &Value) -> Vec<String> {
@@ -534,8 +539,25 @@ fn touches_production(name: &str, need: Need, a: &Value) -> bool {
     match name {
         "server_overview" | "download" | "app_notify" | "app_close_terminal" | "app_start_tunnel" | "app_stop_tunnel" | "app_open_file_browser" => false,
         "app_open_terminal" => a["command"].as_str().is_some_and(|c| !c.is_empty()),
-        _ => need != Need::Read && tracked(name, need, a) || matches!(name, "app_send_input" | "app_run_in_terminal"),
+        _ => !just_looks(name, a) && (need != Need::Read && tracked(name, need, a) || matches!(name, "app_send_input" | "app_run_in_terminal")),
     }
+}
+
+fn asks_on_production(level: ConfirmLevel, name: &str, need: Need, a: &Value) -> bool {
+    match level {
+        ConfirmLevel::Off => false,
+        ConfirmLevel::Risky => is_risky(name, a),
+        ConfirmLevel::Changes => touches_production(name, need, a),
+    }
+}
+
+fn production_reason(v: &Vault, h: &Host) -> String {
+    let name = h.display_name();
+    if v.host_by_id(&h.id).is_some_and(|own| own.production) {
+        return format!("Burrow asks because {name} is marked as production.");
+    }
+    let other = v.hosts.iter().find(|o| o.id != h.id && o.production && model::same_address(o, h)).cloned().or_else(|| twins(v, h, None).into_iter().find(|t| t.production));
+    format!("Burrow asks because {name} is the same server as {}, which is marked as production.", other.map(|o| o.display_name()).unwrap_or_else(|| "another entry".into()))
 }
 
 fn never_repeats(name: &str) -> bool {
@@ -580,7 +602,7 @@ fn needs_confirm(level: ConfirmLevel, need: Need, name: &str, a: &Value) -> bool
         ConfirmLevel::Off => false,
         ConfirmLevel::Risky => is_risky(name, a),
         ConfirmLevel::Changes => {
-            need != Need::Read && name != "app_notify" && !(name == "deploy_app" && a["plan"].as_bool() == Some(true)) && !(name == "prepare_server" && a["check_only"].as_bool() == Some(true))
+            need != Need::Read && name != "app_notify" && !just_looks(name, a) && !(name == "deploy_app" && a["plan"].as_bool() == Some(true)) && !(name == "prepare_server" && a["check_only"].as_bool() == Some(true))
         }
     }
 }
@@ -658,13 +680,14 @@ fn danger_reasons(name: &str, a: &Value) -> Vec<&'static str> {
 
 struct Asking {
     warning: String,
+    why: String,
     hosts: String,
     production: bool,
     repeat: bool,
 }
 
 fn ask_user(call: &str, name: &str, a: &Value, ask: &Asking) -> Result<bool> {
-    let details = json!({"call": call, "tool": name, "summary": visible(&summarize(name, a)), "details": approval_details(a), "warning": ask.warning, "hosts": ask.hosts, "production": ask.production, "repeat": ask.repeat});
+    let details = json!({"call": call, "tool": name, "summary": visible(&summarize(name, a)), "details": approval_details(a), "warning": ask.warning, "why": ask.why, "hosts": ask.hosts, "production": ask.production, "repeat": ask.repeat});
     let r = tokio::task::block_in_place(|| bridge_call("approve", details))
         .map_err(|_| anyhow!("The user wants to approve this action in Burrow, but the Burrow window is not open. Ask them to open it and try again."))?;
     if r["late"].as_bool() == Some(true) {
@@ -798,25 +821,36 @@ impl Mcp {
 
     fn confirm(&mut self, v: &Vault, need: Need, name: &str, a: &Value) -> Result<bool> {
         let outside = self.local_warning(v, name, a)?;
-        let secret = secret_in(name, a).filter(|_| !v.settings.agent.allow_secrets).map(|p| format!("Uses {p}, which can hold passwords or keys"));
+        let secrets = if v.settings.agent.asks_about_secret_files() { secrets_in(name, a) } else { vec![] };
         let mut seen = a.clone();
         if name == "app_send_input" && runs_line(a) {
             let line = tokio::task::block_in_place(|| bridge_call("read_terminal", json!({"session_id": a["session_id"]}))).ok().and_then(|r| r["input_line"].as_str().map(crate::danger::strip_prompt));
             seen["typed_before"] = json!(line.unwrap_or_default());
         }
         let hosts = self.targets(v, name, a);
-        let production = hosts.iter().any(|h| h.production) && touches_production(name, need, a);
+        let live = hosts.iter().find(|h| h.production).filter(|_| asks_on_production(v.settings.agent.on_production, name, need, &seen));
+        let level = level_for(v, &hosts);
+        let by_level = needs_confirm(level, need, name, &seen);
         let mut reasons: Vec<String> = danger_reasons(name, &seen).into_iter().map(String::from).collect();
-        let key = format!("{name}|{}", hosts.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(","));
-        let repeat = reasons.is_empty() && outside.is_none() && secret.is_none() && !never_repeats(name) && !hosts.is_empty();
+        let folder = a["cwd"].as_str().filter(|_| !secrets.is_empty()).unwrap_or("");
+        let key = format!("{name}|{}|{folder}|{}", hosts.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(","), secrets.join("|"));
+        let repeat = reasons.is_empty() && outside.is_none() && !never_repeats(name) && !hosts.is_empty();
         self.repeat.retain(|_, until| *until > std::time::Instant::now());
-        let wanted = needs_confirm(level_for(v, &hosts), need, name, &seen) || production || outside.is_some() || secret.is_some();
+        let wanted = by_level || live.is_some() || outside.is_some() || !secrets.is_empty();
         if !wanted || (repeat && self.repeat.contains_key(&key)) {
             return Ok(false);
         }
         reasons.extend(outside);
-        reasons.extend(secret);
-        let ask = Asking { warning: reasons.join(" · "), hosts: hosts.iter().map(|h| h.display_name()).collect::<Vec<_>>().join(", "), production, repeat };
+        if !secrets.is_empty() {
+            reasons.push(format!("Uses {}, which can hold passwords or keys", secrets.join(", ")));
+        }
+        let why = match live {
+            Some(h) => production_reason(v, h),
+            None if by_level => format!("Burrow asks because of your setting: {}.", level.label()),
+            None => String::new(),
+        };
+        let production = live.is_some();
+        let ask = Asking { warning: reasons.join(" · "), why, hosts: hosts.iter().map(|h| h.display_name()).collect::<Vec<_>>().join(", "), production, repeat };
         let answer = ask_user(&self.call, name, a, &ask);
         self.still_wanted()?;
         if answer? && repeat {
@@ -833,14 +867,14 @@ impl Mcp {
     }
 
     fn no_hidden_secret(&self, v: &Vault, asked: &str, real: &str) -> Result<()> {
-        if !v.settings.agent.allow_secrets && !real.is_empty() && model::holds_secrets(real) && !model::holds_secrets(asked) {
+        if v.settings.agent.asks_about_secret_files() && !real.is_empty() && model::holds_secrets(real) && !model::holds_secrets(asked) {
             bail!("{asked} leads to {real}, which can hold passwords or keys. Ask for {real} directly, then the user can decide.");
         }
         Ok(())
     }
 
     async fn no_hidden_secrets(&mut self, v: &Vault, host: &Host, asked: &[String]) -> Result<()> {
-        if v.settings.agent.allow_secrets {
+        if !v.settings.agent.asks_about_secret_files() {
             return Ok(());
         }
         let Ok(c) = self.sftp(host, v).await else { return Ok(()) };
@@ -2115,7 +2149,13 @@ mod tests {
         assert!(ask("app_send_input", json!({"typed_before": "rm -rf ", "text": "/srv"})));
         assert!(ask("upload", json!({})));
         assert!(!ask("run_command", json!({"command": "uptime"})));
-        assert!(touches_production("run_command", Need::Exec, &json!({"command": "uptime"})));
+        let live = |level, c: &str| asks_on_production(level, "run_command", Need::Exec, &json!({"command": c}));
+        assert!(live(ConfirmLevel::Changes, "touch a") && !live(ConfirmLevel::Changes, "uptime") && live(ConfirmLevel::Changes, "uptime; touch a"));
+        assert!(live(ConfirmLevel::Risky, "rm -rf /srv") && !live(ConfirmLevel::Risky, "touch a"));
+        assert!(!live(ConfirmLevel::Off, "rm -rf /srv"));
+        let any = |c: &str| needs_confirm(ConfirmLevel::Changes, Need::Exec, "run_command", &json!({"command": c}));
+        assert!(any("touch a") && !any("ls -la /srv"));
+        assert!(needs_confirm(ConfirmLevel::Changes, Need::Exec, "run_command", &json!({"command": "cat", "stdin": "x"})));
         assert!(!touches_production("read_file", Need::Read, &json!({})));
         assert!(!touches_production("app_open_terminal", Need::App, &json!({})));
         assert_eq!(model::AgentSettings::default().confirm, ConfirmLevel::Risky);
@@ -2126,6 +2166,16 @@ mod tests {
         assert_eq!(seconds(&json!({})), 120);
         assert_eq!(seconds(&json!({"timeout_secs": 0})), 1);
         assert_eq!(seconds(&json!({"timeout_secs": 999_999_999})), 3600);
+    }
+
+    fn secret_in(name: &str, a: &Value) -> Option<String> {
+        secrets_in(name, a).into_iter().next()
+    }
+
+    #[test]
+    fn every_secret_file_is_named() {
+        let found = secrets_in("run_command", &json!({"command": "cat .env; cat /etc/shadow .env", "stdin": "~/.pgpass"}));
+        assert_eq!(found, [".env", "/etc/shadow", "~/.pgpass"]);
     }
 
     #[test]

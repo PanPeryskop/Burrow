@@ -118,7 +118,7 @@ impl AgentMode {
         match self {
             AgentMode::Look => (icon::EYE, "Only look", "List servers and read files. No commands and no changes."),
             AgentMode::Ask => (icon::HAND_PALM, "Ask me about changes", "Agents can work, and you allow or deny every change."),
-            AgentMode::Free => (icon::LIGHTNING, "Work alone", "Asks only before commands known to do damage, and on production."),
+            AgentMode::Free => (icon::LIGHTNING, "Work alone", "Asks only before risky commands, password files and on production."),
         }
     }
 
@@ -128,6 +128,8 @@ impl AgentMode {
         a.confirm = if self == AgentMode::Free { model::ConfirmLevel::Risky } else { model::ConfirmLevel::Changes };
         a.confirm_chosen = true;
         a.dry_run = false;
+        a.on_production = model::ConfirmLevel::Changes;
+        a.ask_secret_files = true;
     }
 
     fn of(a: &model::AgentSettings) -> Option<AgentMode> {
@@ -140,12 +142,21 @@ impl AgentMode {
     }
 }
 
+fn production_label(l: model::ConfirmLevel) -> &'static str {
+    match l {
+        model::ConfirmLevel::Off => "Ask as on other servers",
+        model::ConfirmLevel::Risky => "Ask before risky actions",
+        model::ConfirmLevel::Changes => "Ask before any change",
+    }
+}
+
 pub(super) const TIMED: [(&str, i64); 4] = [("Full access for 30 minutes", 30), ("Full access for 2 hours", 120), ("Full access for 8 hours", 480), ("Full access for 24 hours", 1440)];
 
 pub(super) fn agent_servers(app: &mut App, ui: &mut egui::Ui) {
     let more = app.vault.settings.agent.per_server;
     let now = crate::clock::unix();
     let all = app.vault.settings.agent.confirm;
+    let live = app.vault.settings.agent.on_production;
     let ask = |l: Option<model::ConfirmLevel>| match l {
         None => "Ask as set above",
         Some(model::ConfirmLevel::Off) => "Never ask",
@@ -193,8 +204,8 @@ pub(super) fn agent_servers(app: &mut App, ui: &mut egui::Ui) {
                         dirty |= ui.selectable_value(&mut h.agent_confirm, l, ask(l)).changed();
                     }
                 });
-                if h.production {
-                    choice.response.on_hover_text("Production servers always ask before changes");
+                if h.production && live != model::ConfirmLevel::Off {
+                    choice.response.on_hover_text(format!("On production servers: {}", production_label(live)));
                 } else if h.agent_confirm.is_none() {
                     choice.response.on_hover_text(all.label());
                 }
@@ -256,6 +267,7 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                     egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.14)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(format!("{}  {text}", egui_phosphor::regular::WARNING)).size(12.5).color(pal::DANGER())).wrap());
                     });
+                    ui.label(RichText::new(format!("Burrow still asks {}.", a.still_asks().join(", "))).size(12.0).color(pal::MUTED()));
                 } else {
                     ui.label(RichText::new("Burrow shows the action and waits up to 3 minutes for Allow or Deny. With the window closed the answer is no.").size(12.0).color(pal::MUTED()));
                 }
@@ -271,6 +283,17 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                     ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("On production servers");
+                        egui::ComboBox::from_id_salt("agent-production").width(210.0).selected_text(production_label(a.on_production)).show_ui(ui, |ui| {
+                            for level in [model::ConfirmLevel::Changes, model::ConfirmLevel::Risky, model::ConfirmLevel::Off] {
+                                changed |= ui.selectable_value(&mut a.on_production, level, production_label(level)).changed();
+                            }
+                        });
+                    });
+                    ui.add_enabled_ui(!a.allow_secrets, |ui| {
+                        changed |= ui.checkbox(&mut a.ask_secret_files, "Ask before using files with passwords on servers, such as .env").on_hover_text("When this is off, agents read such files without asking, so what is in them reaches your AI provider. Passwords saved in Burrow stay hidden.").changed();
+                    });
                     changed |= ui.checkbox(&mut a.dry_run, "Only let them plan: changes wait on the Changes page until I run them").on_hover_text("Agents can still look around: list servers, read files and run simple commands such as ls or docker ps.").changed();
                     ui.add_space(8.0);
                     ui.label(RichText::new("Agents may").strong().color(pal::TEXT()));
@@ -280,6 +303,8 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                     changed |= ui.checkbox(&mut a.allow_app_control, "Open and type into terminals in this window").changed();
                     changed |= ui.checkbox(&mut a.allow_deploy, "Deploy and manage apps on servers").changed();
                     changed |= ui.checkbox(&mut a.allow_secrets, "See and set passwords and private keys (not recommended)").changed();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Your AI app may also ask by itself, before Burrow does. You turn that off in the app. In Claude Code, allow mcp__burrow under /permissions.").size(12.0).color(pal::MUTED()));
                 });
                 kit::reveal(ui, &r);
             });

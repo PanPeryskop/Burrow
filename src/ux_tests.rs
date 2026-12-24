@@ -146,7 +146,7 @@ fn questions_show_all_they_are_about() {
         assert!(shown(&s, &lines), "pasted lines at {:?}", points);
         s.app.paste_confirm = None;
         let (reply, _answer) = std::sync::mpsc::channel();
-        s.app.shared.approvals.lock().push(Approval { call: String::new(), id: 7, tool: "write_file".into(), summary: "Write a file".into(), details: lines.join("\n"), warning: String::new(), hosts: "server-1".into(), production: true, repeat: false, until: Instant::now() + Duration::from_secs(100), reply });
+        s.app.shared.approvals.lock().push(Approval { call: String::new(), id: 7, tool: "write_file".into(), summary: "Write a file".into(), details: lines.join("\n"), warning: String::new(), why: "Burrow asks because server-1 is marked as production.".into(), hosts: "server-1".into(), production: true, repeat: false, until: Instant::now() + Duration::from_secs(100), reply });
         s.settle();
         assert!(shown(&s, &lines), "what the agent does at {:?}", points);
         s.app.shared.approvals.lock().clear();
@@ -255,7 +255,7 @@ fn a_long_snippet_says_what_is_hidden() {
 fn looking_at_the_settings_does_not_answer_an_agent() {
     let mut s = at(Page::Hosts, &vault(), 1);
     let (reply, answer) = std::sync::mpsc::channel();
-    s.app.shared.approvals.lock().push(Approval { call: String::new(), id: 7, tool: "run_command".into(), summary: "List files".into(), details: "ls".into(), warning: String::new(), hosts: "server-1".into(), production: false, repeat: false, until: Instant::now() + Duration::from_secs(100), reply });
+    s.app.shared.approvals.lock().push(Approval { call: String::new(), id: 7, tool: "run_command".into(), summary: "List files".into(), details: "ls".into(), warning: String::new(), why: "Burrow asks because server-1 is marked as production.".into(), hosts: "server-1".into(), production: false, repeat: false, until: Instant::now() + Duration::from_secs(100), reply });
     s.settle();
     s.need("Deny (Esc)");
     press(&mut s, "When to ask");
@@ -375,6 +375,36 @@ fn agents_have_three_ready_modes() {
     assert!(!seen(&s, "Run commands on servers"));
     press(&mut s, "Choose each permission");
     s.need("Run commands on servers");
+}
+
+#[test]
+fn never_ask_names_what_is_still_asked() {
+    use crate::integrations::{Status, ALL};
+    for (size, (wide, tall)) in SIZES.into_iter().enumerate().skip(1) {
+        let mut v = vault();
+        v.settings.agent.confirm = model::ConfirmLevel::Off;
+        v.settings.agent.confirm_chosen = true;
+        let mut s = at(Page::Agents, &v, size);
+        s.app.pages.mcp.lock().statuses = Some(ALL.iter().map(|c| (*c, Status::Missing)).collect());
+        s.settle();
+        let middle = Pos2::new(wide * 0.6, tall * 0.6);
+        for _ in 0..30 {
+            if s.find("Choose each permission").is_some() {
+                break;
+            }
+            s.scroll(middle, -60.0);
+        }
+        assert!(seen(&s, "Burrow still asks before any change on production servers"));
+        press(&mut s, "Choose each permission");
+        press(&mut s, "Ask before using files with passwords on servers, such as .env");
+        assert!(!s.app.vault.settings.agent.ask_secret_files);
+        press(&mut s, "Ask before any change");
+        press(&mut s, "Ask as on other servers");
+        assert_eq!(s.app.vault.settings.agent.on_production, model::ConfirmLevel::Off);
+        assert_eq!(s.app.vault.settings.agent.still_asks().len(), 1);
+        let cut: Vec<&str> = s.seen.iter().filter(|x| x.rect.right() > wide + 2.0).map(|x| x.text.as_str()).collect();
+        assert!(cut.is_empty(), "{cut:?}");
+    }
 }
 
 #[test]
@@ -572,7 +602,7 @@ fn a_closed_window_goes_beside_the_clock() {
     }
     s.close_window();
     let (reply, _answer) = std::sync::mpsc::channel();
-    s.app.shared.approvals.lock().push(Approval { call: String::new(), id: 9, tool: "run_command".into(), summary: "x".into(), details: "ls".into(), warning: String::new(), hosts: "server-1".into(), production: false, repeat: false, until: Instant::now() + Duration::from_secs(100), reply });
+    s.app.shared.approvals.lock().push(Approval { call: String::new(), id: 9, tool: "run_command".into(), summary: "x".into(), details: "ls".into(), warning: String::new(), why: "Burrow asks because server-1 is marked as production.".into(), hosts: "server-1".into(), production: false, repeat: false, until: Instant::now() + Duration::from_secs(100), reply });
     s.pass(vec![]);
     assert!(s.commands.contains(&Cmd::Visible(true)) && !tray::hidden(), "{:?}", s.commands);
     s.app.shared.approvals.lock().clear();

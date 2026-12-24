@@ -494,6 +494,12 @@ pub fn settings_warnings(cur: &Settings, new: &Settings) -> Vec<String> {
     if confirm_rank(b.confirm) < confirm_rank(a.confirm) {
         out.push("asks you before fewer agent actions".to_string());
     }
+    if confirm_rank(b.on_production) < confirm_rank(a.on_production) {
+        out.push("asks you before fewer agent actions on production servers".to_string());
+    }
+    if a.asks_about_secret_files() && !b.asks_about_secret_files() && !b.allow_secrets {
+        out.push("lets agents use files with passwords on servers without asking".to_string());
+    }
     if a.dry_run && !b.dry_run {
         out.push("lets agents change things right away instead of only planning them".to_string());
     }
@@ -658,6 +664,11 @@ mod tests {
         assert!(w.iter().any(|x| x.contains("passwords")));
         assert!(w.iter().any(|x| x.contains("powershell")));
         assert!(settings_warnings(&new, &cur).is_empty());
+        let mut quiet = cur.clone();
+        quiet.agent.on_production = model::ConfirmLevel::Off;
+        quiet.agent.ask_secret_files = false;
+        assert_eq!(settings_warnings(&cur, &quiet).len(), 2);
+        assert!(settings_warnings(&quiet, &cur).is_empty());
     }
 
     #[test]
