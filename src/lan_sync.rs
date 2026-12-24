@@ -77,6 +77,7 @@ pub struct SyncData {
     pub saved_at: i64,
     pub items: Items,
     pub based_on: String,
+    pub main: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -115,9 +116,42 @@ pub fn items_of(v: &Vault) -> Items {
     out
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct Edited {
+    digest: String,
+    at: i64,
+}
+
+fn edited_path() -> std::path::PathBuf {
+    model::data_dir().join("sync-edited.json")
+}
+
+fn remember_edit(digest: String, at: i64) {
+    if let Ok(d) = serde_json::to_vec(&Edited { digest, at }) {
+        let _ = crate::secure::write_private(&edited_path(), &d);
+    }
+}
+
+fn edited_at(known: Option<Edited>, digest: &str, saved: i64, now: i64) -> i64 {
+    match known {
+        Some(e) if e.digest == digest => e.at,
+        Some(_) => now,
+        None => saved,
+    }
+}
+
 pub fn data_of(v: &Vault) -> SyncData {
-    let saved_at = model::vault_mtime().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-    SyncData { saved_at, items: items_of(v), based_on: String::new() }
+    let items = items_of(v);
+    let digest = digest(&items);
+    let known: Option<Edited> = std::fs::read(edited_path()).ok().and_then(|d| serde_json::from_slice(&d).ok());
+    let saved = model::vault_mtime().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let fresh = known.as_ref().is_none_or(|e| e.digest != digest);
+    let saved_at = edited_at(known, &digest, saved, crate::clock::unix());
+    if fresh {
+        remember_edit(digest, saved_at);
+    }
+    SyncData { saved_at, items, based_on: String::new(), main: v.settings.sync.mode == SyncMode::Send }
 }
 
 fn rebuild<T: Clone + Serialize + DeserializeOwned>(c: &str, cur: &[T], id: impl Fn(&T) -> String, items: &Items) -> Vec<T> {
@@ -154,7 +188,9 @@ pub fn apply_items(v: &mut Vault, items: &Items) {
     let before = v.hosts.clone();
     v.hosts = rebuild("hosts", &v.hosts, |x| x.id.clone(), items);
     for h in v.hosts.iter_mut().filter(|h| !before.iter().any(|b| b.id == h.id)) {
+        let production = h.production;
         model::limit_like(&before, h);
+        h.production = production;
     }
     v.keys = rebuild("keys", &v.keys, |x| x.id.clone(), items);
     let known: HashSet<String> = v.snippets.iter().map(|s| s.id.clone()).collect();
@@ -216,6 +252,7 @@ pub struct Summary {
     pub removed: usize,
     pub conflicts: usize,
     pub lost: Vec<String>,
+    pub followed: Vec<String>,
 }
 
 impl Summary {
@@ -237,14 +274,21 @@ impl Summary {
         if !self.lost.is_empty() {
             text.push_str(&format!(". Changed on both sides, the later change was kept. Replaced: {}", self.lost_text()));
         }
+        if !self.followed.is_empty() {
+            text.push_str(&format!(". It was different here, so the main computer's version was taken: {}", first_five(&self.followed)));
+        }
         text
     }
 
     pub fn lost_text(&self) -> String {
-        let more = self.lost.len().saturating_sub(5);
-        let shown = self.lost.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-        if more > 0 { format!("{shown} and {more} more") } else { shown }
+        first_five(&self.lost)
     }
+}
+
+fn first_five(all: &[String]) -> String {
+    let more = all.len().saturating_sub(5);
+    let shown = all.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    if more > 0 { format!("{shown} and {more} more") } else { shown }
 }
 
 fn identity(c: &str, v: &Value) -> Option<String> {
@@ -1333,6 +1377,26 @@ pub struct Taken {
     pub held: usize,
 }
 
+fn follow(merged: &mut Items, local: &Items, main: &Items, sum: &mut Summary) {
+    for c in COLLECTIONS.iter().filter(|c| **c != "settings") {
+        let (Some(out), Some(ours), Some(theirs)) = (merged.get_mut(*c), local.get(*c), main.get(*c)) else { continue };
+        for (id, wanted) in theirs {
+            let (Some(have), Some(own)) = (out.get_mut(id), ours.get(id)) else { continue };
+            if hash_value(c, have) == hash_value(c, wanted) {
+                continue;
+            }
+            let taken = fill_blanks(wanted, have);
+            let changed: Vec<String> = shared_fields(c, &taken).filter(|(k, v)| have.get(k.as_str()) != Some(*v)).map(|(k, _)| format!("{}: {k}", name_of(&taken))).collect();
+            if changed.is_empty() {
+                continue;
+            }
+            sum.updated += (hash_value(c, have) == hash_value(c, own)) as usize;
+            sum.followed.extend(changed);
+            *have = taken;
+        }
+    }
+}
+
 pub fn combine(vault: &Vault, saved_at: i64, remote: &SyncData, old_base: Option<&Hashes>) -> Taken {
     let mut local = items_of(vault);
     let mut theirs = remote.items.clone();
@@ -1340,11 +1404,15 @@ pub fn combine(vault: &Vault, saved_at: i64, remote: &SyncData, old_base: Option
     let renames = line_up(&mut local, &mut theirs, if settled { None } else { old_base });
     let own = settled.then(|| base_of(&local));
     let base = own.as_ref().or(old_base);
-    let newer = remote.saved_at > saved_at;
+    let follows = remote.main || vault.settings.sync.mode == SyncMode::Receive;
+    let newer = follows || remote.saved_at > saved_at;
     let (mut merged, mut summary) = merge(&local, &theirs, base, newer);
     let held = if wipes_out(&local, &theirs, &merged, &summary) { summary.removed } else { 0 };
     if held > 0 {
         (merged, summary) = merge(&local, &theirs, None, newer);
+    }
+    if follows {
+        follow(&mut merged, &local, &theirs, &mut summary);
     }
     let mut out = vault.clone();
     rename_in_vault(&mut out, &renames);
@@ -1372,6 +1440,7 @@ fn take_in(app: &mut crate::app::App, peer: &str, name: &str, remote: &SyncData)
         }
         app.vault = t.vault;
         app.save();
+        remember_edit(digest(&items_of(&app.vault)), saved_at.max(remote.saved_at));
         if t.summary.total() > 0 {
             app.toast(format!("Synced with {name}: {}", t.summary.describe()), true);
         }
@@ -1615,19 +1684,19 @@ mod tests {
             assert!(v.backups.iter().all(|f| ids.contains(f.host_id.as_str())));
             assert!(v.hosts.iter().any(|h| h.password == "only here"));
         };
-        let got = combine(&a, 100, &SyncData { saved_at: 50, items: items_of(&b), based_on: String::new() }, None);
+        let got = combine(&a, 100, &SyncData { saved_at: 50, items: items_of(&b), ..Default::default() }, None);
         a = got.vault;
         whole(&a);
         assert!(a.hosts.iter().all(|h| !h.agent_access));
         assert_eq!(a.backups[0].every_hours, 0);
-        let back = SyncData { saved_at: 100, items: items_of(&a), based_on: digest(&items_of(&b)) };
+        let back = SyncData { saved_at: 100, items: items_of(&a), based_on: digest(&items_of(&b)), ..Default::default() };
         b = combine(&b, 50, &back, None).vault;
         whole(&b);
         assert!(b.hosts.iter().all(|h| h.agent_access));
         assert_eq!(b.backups[0].every_hours, 24);
         assert_eq!(b.apps[0].local_path, "C:/b");
         assert_eq!(digest(&items_of(&a)), digest(&items_of(&b)));
-        let again = combine(&a, 100, &SyncData { saved_at: 200, items: items_of(&b), based_on: String::new() }, Some(&hashes(&items_of(&a))));
+        let again = combine(&a, 100, &SyncData { saved_at: 200, items: items_of(&b), ..Default::default() }, Some(&hashes(&items_of(&a))));
         assert_eq!(again.summary.total(), 0);
         assert!(again.renames.is_empty());
     }
@@ -1647,7 +1716,7 @@ mod tests {
         apply_items(&mut v, &m);
         let names: Vec<&str> = v.snippets.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["a local", "b remote", "d"]);
-        assert_eq!(s, Summary { added: 1, updated: 1, removed: 1, conflicts: 0, lost: vec![] });
+        assert_eq!(s, Summary { added: 1, updated: 1, removed: 1, conflicts: 0, ..Default::default() });
         let (_, again) = merge(&items_of(&v), &items_of(&remote), Some(&hashes(&items_of(&remote))), false);
         assert_eq!(again.total(), 0);
     }
@@ -1874,5 +1943,80 @@ mod tests {
         let (m, s) = merge(&items_of(&local), &items_of(&remote), Some(&base), true);
         assert_eq!((m["snippets"]["1"]["name"].as_str(), m["snippets"]["1"]["command"].as_str()), (Some("theirs"), Some("uptime")));
         assert_eq!(s.lost, ["mine: name"]);
+    }
+
+    #[test]
+    fn a_server_that_is_no_longer_production_arrives_on_the_laptop() {
+        let mut pc = Vault::default();
+        pc.settings.sync.mode = SyncMode::Send;
+        pc.hosts.push(Host { id: "h".into(), label: "Web server".into(), address: "10.0.0.1".into(), ..Default::default() });
+        let sent = SyncData { saved_at: 100, items: items_of(&pc), ..Default::default() };
+        let mut laptop = pc.clone();
+        laptop.settings.sync.mode = SyncMode::Receive;
+        laptop.settings.font_size = 19.0;
+        laptop.hosts[0].production = true;
+        laptop.hosts[0].password = "typed here".into();
+        laptop.hosts[0].agent_access = true;
+        laptop.hosts.push(Host { id: "own".into(), address: "10.0.0.9".into(), ..Default::default() });
+        let agreed = base_of(&sent.items);
+        for (what, base) in [("first sync", None), ("a difference left by an older version", Some(&agreed))] {
+            let got = combine(&laptop, 500, &sent, base);
+            let h = &got.vault.hosts[0];
+            assert!(!h.production, "{what}");
+            assert_eq!((h.password.as_str(), h.agent_access, got.vault.hosts.len()), ("typed here", true, 2), "{what}");
+            assert_eq!(got.summary.updated, if base.is_none() { 2 } else { 1 }, "{what}");
+            let again = combine(&got.vault, 900, &sent, Some(&got.base));
+            assert_eq!(again.summary.total(), 0, "{what}");
+        }
+        assert_eq!(combine(&laptop, 500, &sent, Some(&agreed)).vault.settings.font_size, 19.0);
+    }
+
+    #[test]
+    fn a_new_server_arrives_as_it_was_sent() {
+        let mut here = Vault::default();
+        here.hosts.push(Host { id: "a".into(), address: "10.0.0.1".into(), username: "root".into(), production: true, ..Default::default() });
+        let mut there = here.clone();
+        there.hosts.push(Host { id: "b".into(), address: "10.0.0.1".into(), username: "deploy".into(), ..Default::default() });
+        let got = combine(&here, 1, &SyncData { saved_at: 2, items: items_of(&there), ..Default::default() }, Some(&base_of(&items_of(&here)))).vault;
+        assert!(!got.hosts[1].production);
+        assert!(model::agent_view(&got, &got.hosts[1]).production);
+    }
+
+    #[test]
+    fn only_edits_make_a_computer_newer() {
+        let known = || Some(Edited { digest: "a".into(), at: 50 });
+        assert_eq!(edited_at(known(), "a", 900, 1000), 50);
+        assert_eq!(edited_at(known(), "b", 900, 1000), 1000);
+        assert_eq!(edited_at(None, "a", 900, 1000), 900);
+        let mut v = Vault::default();
+        v.hosts.push(Host { id: "h".into(), address: "10.0.0.1".into(), ..Default::default() });
+        let before = digest(&items_of(&v));
+        v.hosts[0].last_connected = "2026-12-24 14:59:31".into();
+        v.hosts[0].connect_count += 1;
+        assert_eq!(digest(&items_of(&v)), before);
+        v.hosts[0].production = true;
+        assert_ne!(digest(&items_of(&v)), before);
+    }
+
+    #[test]
+    fn a_computer_that_only_sends_is_followed_in_both_ways_mode() {
+        let mut pc = Vault::default();
+        pc.settings.sync.mode = SyncMode::Send;
+        pc.hosts.push(Host { id: "h".into(), label: "Web server".into(), address: "10.0.0.1".into(), notes: "from the laptop".into(), ..Default::default() });
+        let mut laptop = pc.clone();
+        laptop.settings.sync.mode = SyncMode::TwoWay;
+        laptop.hosts[0].production = true;
+        let base = base_of(&items_of(&laptop));
+        pc.hosts[0].notes.clear();
+        let mut sent = SyncData { saved_at: 1, items: items_of(&pc), main: true, ..Default::default() };
+        let got = combine(&laptop, 900, &sent, Some(&base));
+        assert!(!got.vault.hosts[0].production && got.vault.hosts[0].notes.is_empty());
+        assert!(got.summary.followed.is_empty());
+        laptop.hosts[0].label = "mine".into();
+        let got = combine(&laptop, 900, &sent, Some(&base_of(&sent.items)));
+        assert!(got.summary.describe().contains("Web server: production"), "{}", got.summary.describe());
+        assert_eq!(got.vault.hosts[0].label, "Web server");
+        sent.main = false;
+        assert!(combine(&laptop, 900, &sent, Some(&base_of(&sent.items))).vault.hosts[0].production);
     }
 }
