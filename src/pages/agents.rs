@@ -267,7 +267,10 @@ pub(super) fn agents_page(app: &mut App, ui: &mut egui::Ui) {
                     egui::Frame::new().fill(pal::DANGER().gamma_multiply(0.14)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(format!("{}  {text}", egui_phosphor::regular::WARNING)).size(12.5).color(pal::DANGER())).wrap());
                     });
-                    ui.label(RichText::new(format!("Burrow still asks {}.", a.still_asks().join(", "))).size(12.0).color(pal::MUTED()));
+                    let asks = a.still_asks();
+                    let (last, others) = asks.split_last().unwrap_or((&"", &[]));
+                    let list = if others.is_empty() { last.to_string() } else { format!("{} and {last}", others.join(", ")) };
+                    ui.label(RichText::new(format!("Burrow still asks {list}.")).size(12.0).color(pal::MUTED()));
                 } else {
                     ui.label(RichText::new("Burrow shows the action and waits up to 3 minutes for Allow or Deny. With the window closed the answer is no.").size(12.0).color(pal::MUTED()));
                 }

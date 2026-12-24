@@ -394,7 +394,7 @@ fn never_ask_names_what_is_still_asked() {
             }
             s.scroll(middle, -60.0);
         }
-        assert!(seen(&s, "Burrow still asks before any change on production servers"));
+        assert!(seen(&s, "Burrow still asks before any change on production servers, before using files with passwords (such as .env) and before using folders"));
         press(&mut s, "Choose each permission");
         press(&mut s, "Ask before using files with passwords on servers, such as .env");
         assert!(!s.app.vault.settings.agent.ask_secret_files);

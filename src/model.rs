@@ -434,7 +434,7 @@ impl AgentSettings {
             ConfirmLevel::Risky => Some("before risky actions on production servers"),
             ConfirmLevel::Changes => Some("before any change on production servers"),
         };
-        production.into_iter().chain(self.asks_about_secret_files().then_some("before using files with passwords, such as .env")).chain(["before using folders on this computer that are not on the list below"]).collect()
+        production.into_iter().chain(self.asks_about_secret_files().then_some("before using files with passwords (such as .env)")).chain(["before using folders on this computer that are not on the list below"]).collect()
     }
 }
 
