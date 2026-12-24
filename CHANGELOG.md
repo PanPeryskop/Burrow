@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.1
+
+- Sync takes over changes that a laptop used to skip. A server you no longer mark as production on the main computer is now ordinary on the others too, also when they already said "already up to date".
+- When one computer only sends, or yours only receives, the version of the sending computer wins. Passwords and other things only the laptop knows stay there. Burrow says what it replaced.
+- Connecting to a server no longer makes a computer count as the one with newer data.
+- You choose what agents ask about on production servers: before any change (as until now), before risky actions, or the same as on other servers.
+- You can turn off the question about files with passwords, such as `.env`, without showing agents the passwords saved in Burrow. The question can also be answered for 15 minutes.
+- Plain looking, such as `uptime`, `df -h` or `docker ps`, no longer asks on production or with "Ask before anything that changes something".
+- The question of an agent says why it is asked, also when another entry of the same server is marked as production.
+- `crontab -l 2>/dev/null` and reading JSON from `curl` with Python no longer count as dangerous.
+
 ## 1.4.0
 
 - The icon beside the clock shows the Burrow logo. Until now Windows showed an empty default icon.

@@ -320,7 +320,7 @@ Burrow includes an MCP server, the standard way AI apps connect to tools.
 <summary><b>What assistants may do</b></summary>
 <br>
 
-You decide what assistants may do: run commands, change files, deploy apps, edit your saved servers, control terminals in the app, or see passwords (off by default). Each server can be blocked, read only or fully open to agents, and a new server is blocked until you open it to them. Under **Ask me first** pick when Burrow stops an assistant and waits for your Allow or Deny: before risky actions (the default on new installs), before every change, or never. The list of risky commands is a help, not a wall: a script can do harm without being on it, so pick every change when you want to see everything. Assistants can read and write files on your own computer only in folders you allow. Burrow adds your downloads, temporary files, the folders of your apps and agent chats by itself, and you can remove them under **Agents > Access**. For other places Burrow asks, and folders with keys, passwords or startup programs are always off limits. Commands that look dangerous always count as risky, and the dialog says why. Every action an assistant takes is listed under the bell icon at the top right.
+You decide what assistants may do: run commands, change files, deploy apps, edit your saved servers, control terminals in the app, or see passwords (off by default). Each server can be blocked, read only or fully open to agents, and a new server is blocked until you open it to them. Under **Ask me first** pick when Burrow stops an assistant and waits for your Allow or Deny: before risky actions (the default on new installs), before every change, or never. Two more choices sit right below: what to do on production servers (Burrow asks before every change there, plain looking like `uptime` or `docker ps` just works) and whether to ask before files with passwords such as `.env`. Turn both off too and only folders outside your list are still asked about. The list of risky commands is a help, not a wall: a script can do harm without being on it, so pick every change when you want to see everything. Assistants can read and write files on your own computer only in folders you allow. Burrow adds your downloads, temporary files, the folders of your apps and agent chats by itself, and you can remove them under **Agents > Access**. For other places Burrow asks, and folders with keys, passwords or startup programs are always off limits. Commands that look dangerous always count as risky, and the dialog says why it is asking. Every action an assistant takes is listed under the bell icon at the top right.
 
 </details>
 
@@ -340,7 +340,7 @@ You can also run Claude Code or Codex in a tab inside Burrow: open **Agents > Ch
 
 ## The same on all your computers
 
-Turn on sync on two computers with the same sync password. They find each other on your network and keep servers, passwords, keys, snippets, tunnels, apps and settings the same.
+Turn on sync on two computers with the same sync password. They find each other on your network and keep servers, passwords, keys, snippets, tunnels, apps and settings the same. A computer that only sends is the main one: where a server differs, its version wins on the others.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/sync-dark.svg"><img src="docs/images/sync-light.svg" alt="Two computers on the same network exchange encrypted changes: a new server, an edit and a removal"></picture>

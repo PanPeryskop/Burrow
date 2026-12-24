@@ -60,7 +60,7 @@ The app must listen on the port from `$PORT`. Python apps listen on `127.0.0.1` 
 - Burrow records every change you make (files, folders, permissions, hosts, keys, snippets, tunnels, deploys, app env) and keeps a backup, so the user can undo it under Agents > Changes. Arbitrary commands (`run_command`, terminal input) can't be undone, so prefer the file tools (`write_file`, `move_path`, `delete_path`) over shell edits like `sed -i` or `rm` when you change files.
 - Undo checks whether someone changed the same thing later. If it says so, show the user what changed instead of forcing it.
 - Burrow flags dangerous commands (`rm -rf`, `mkfs`, `DROP TABLE`, `shutdown`, `chmod -R 777`, `curl ... | sh` and similar). When the user asks before risky actions, these always need their approval, and the approval dialog explains the risk. Expect it and say why the command is needed.
-- Hosts marked as production are the user's live servers. Be extra careful there.
+- Hosts marked as production are the user's live servers. Be extra careful there. By default every change there waits for the user, while a single plain look (`uptime`, `df -h`, `docker ps`, `tail`, `grep`, also joined with `|`) runs at once. Keep looking and changing in separate calls.
 
 ## Rules
 
@@ -71,7 +71,7 @@ The app must listen on the port from `$PORT`. Python apps listen on `127.0.0.1` 
 - The user may ask Burrow to confirm actions. A call can then wait while they decide; "The user declined this action" means stop and ask them what to do instead, never retry it another way.
 - Ask before anything destructive or hard to undo: `delete_path`, `delete_host`, `delete_key`, `app_remove`, `prepare_server`, overwriting files with `write_file`, restarting services, package upgrades, `rm`, `reboot`, firewall changes.
 - Prefer read-only checks first (`server_overview`, `read_file`, `systemctl status`) and show the user what you found before changing things.
-- Files with secrets on servers (`.env`, private keys, `/etc/shadow`) need the user's approval while secrets are off.
+- Files with secrets on servers (`.env`, private keys, `/etc/shadow`) need the user's approval, unless the user turned that question off. Don't name such a file in a command that does not need it: the whole call waits.
 - With a master password set, your calls go through the Burrow window. If a tool says Burrow is locked, ask the user to unlock it.
 - Passwords and private keys are hidden unless the user allows secrets. Do not ask the user to paste passwords into chat; suggest a key (`generate_key` + `install_key_on_host`) instead.
 - Use `app_notify` sparingly, for a short heads-up when a long task finishes.
