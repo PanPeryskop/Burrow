@@ -1,3 +1,4 @@
+use crate::wake::Wake;
 use anyhow::{anyhow, bail, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
@@ -191,7 +192,7 @@ pub struct Watch {
     pub warned: bool,
 }
 
-pub fn run(state: &Arc<Mutex<Watch>>, ctx: &egui::Context, domains: Vec<String>) {
+pub fn run(state: &Arc<Mutex<Watch>>, ctx: &impl Wake, domains: Vec<String>) {
     {
         let mut w = state.lock();
         if w.checking {

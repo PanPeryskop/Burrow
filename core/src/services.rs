@@ -1,3 +1,4 @@
+use crate::wake::Wake;
 use crate::model::{Host, Vault};
 use crate::ssh::{self, SshHandle};
 use anyhow::{anyhow, bail, Result};
@@ -63,6 +64,7 @@ impl Listing {
 }
 
 const NOT_INSTALLED: &str = "not installed";
+
 const SUDO: &str = "S=$([ \"$(id -u)\" = 0 ] || echo 'sudo -n');";
 
 fn q(s: &str) -> String {
@@ -398,7 +400,7 @@ impl Hub {
         Ok(c)
     }
 
-    pub fn refresh(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context, host: Host, vault: Vault, kinds: Vec<Kind>) {
+    pub fn refresh(&self, rt: &tokio::runtime::Handle, ctx: &impl Wake, host: Host, vault: Vault, kinds: Vec<Kind>) {
         {
             let mut all = self.hosts.lock();
             let st = all.entry(host.id.clone()).or_default();
@@ -443,7 +445,7 @@ impl Hub {
         });
     }
 
-    pub fn load_logs(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context, host: Host, vault: Vault, kind: Kind, name: String) {
+    pub fn load_logs(&self, rt: &tokio::runtime::Handle, ctx: &impl Wake, host: Host, vault: Vault, kind: Kind, name: String) {
         {
             let mut all = self.hosts.lock();
             let st = all.entry(host.id.clone()).or_default();
@@ -469,7 +471,7 @@ impl Hub {
         });
     }
 
-    pub fn act(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context, host: Host, vault: Vault, job: (Kind, String, &'static str)) {
+    pub fn act(&self, rt: &tokio::runtime::Handle, ctx: &impl Wake, host: Host, vault: Vault, job: (Kind, String, &'static str)) {
         let (kind, name, what) = job;
         {
             let mut all = self.hosts.lock();

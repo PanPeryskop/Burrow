@@ -166,6 +166,16 @@ tokio::task_local! {
     static FOR_AGENT: bool;
 }
 
+static CONFIRM: std::sync::OnceLock<fn(serde_json::Value) -> Result<serde_json::Value>> = std::sync::OnceLock::new();
+
+pub fn confirm_identity_with(ask: fn(serde_json::Value) -> Result<serde_json::Value>) {
+    let _ = CONFIRM.set(ask);
+}
+
+fn confirm_identity(question: serde_json::Value) -> Result<serde_json::Value> {
+    CONFIRM.get().ok_or_else(|| anyhow!("nobody can confirm it"))?(question)
+}
+
 pub fn quiet_everywhere() {
     QUIET_EVERYWHERE.store(true, Ordering::Relaxed);
 }
@@ -423,7 +433,7 @@ async fn check_identity(address: &str, port: u16, seen: &SeenKey, has_password: 
     let server = if port == 22 { address.to_string() } else { format!("{address}:{port}") };
     if AGENT_PROCESS.load(Ordering::Relaxed) || FOR_AGENT.try_with(|a| *a).unwrap_or(false) {
         let q = serde_json::json!({"server": server, "key_type": seen.key_type, "fingerprint": seen.fingerprint});
-        let reply = tokio::task::spawn_blocking(move || crate::shared::bridge_call("confirm_identity", q)).await?;
+        let reply = tokio::task::spawn_blocking(move || confirm_identity(q)).await?;
         let reply = reply.map_err(|_| anyhow!("{server} is new to Burrow and only the user can confirm its identity ({}). Ask them to open the Burrow window and try again.", seen.fingerprint))?;
         if reply["trusted"].as_bool() != Some(true) {
             bail!("The user did not confirm the identity of {server}, so nothing was sent to it");
@@ -598,7 +608,8 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     if key_only && !ok {
         bail!("{} does not accept this key{}", host.address, if half { " on its own" } else { "" });
     }
-    if !ok && !half && host.use_agent {
+    let own_keys = !cfg!(target_os = "android");
+    if !ok && !half && host.use_agent && own_keys {
         tried.push("SSH agent");
         if let Ok(r) = try_agent(&mut handle, &user).await {
             ok = r.success();
@@ -611,7 +622,7 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
         ok = r.success();
         half |= partial(&r);
     }
-    if !ok && !half && host.key_id.is_empty() && host.password.is_empty() {
+    if !ok && !half && own_keys && host.key_id.is_empty() && host.password.is_empty() {
         tried.push("keys in ~/.ssh");
         for p in default_key_files() {
             if let Ok(pk) = russh::keys::load_secret_key(&p, None) {
@@ -926,7 +937,7 @@ pub fn spawn_session(
                 res = &mut connecting => match res {
                     Ok(c) => break c,
                     Err(e) => {
-                        print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter or click Reconnect to try again.\x1b[0m\n"));
+                        print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter to try again.\x1b[0m\n"));
                         *s.state.lock() = SessState::Closed(e.to_string());
                         repaint();
                         return;
@@ -1016,7 +1027,7 @@ pub fn spawn_session(
             Ok(w) => w,
             Err(e) => format!("Connection lost: {e}"),
         };
-        print(&format!("\n\x1b[90m[{why}. Press Enter or click Reconnect]\x1b[0m\n"));
+        print(&format!("\n\x1b[90m[{why}. Press Enter to connect again]\x1b[0m\n"));
         *s.state.lock() = SessState::Closed(why);
         repaint();
     });

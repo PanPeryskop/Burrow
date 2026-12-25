@@ -1,3 +1,4 @@
+use crate::wake::Wake;
 use crate::model::{Host, Vault};
 use crate::ssh;
 use anyhow::{bail, Result};
@@ -85,7 +86,7 @@ pub struct Manager {
     pub busy: Option<String>,
 }
 
-pub fn refresh(state: &Arc<Mutex<Manager>>, rt: &tokio::runtime::Handle, ctx: &egui::Context, host: Host, vault: Vault) {
+pub fn refresh(state: &Arc<Mutex<Manager>>, rt: &tokio::runtime::Handle, ctx: &impl Wake, host: Host, vault: Vault) {
     {
         let mut m = state.lock();
         m.loading = true;
@@ -101,7 +102,7 @@ pub fn refresh(state: &Arc<Mutex<Manager>>, rt: &tokio::runtime::Handle, ctx: &e
     });
 }
 
-pub fn kill(state: &Arc<Mutex<Manager>>, rt: &tokio::runtime::Handle, ctx: &egui::Context, host: Host, vault: Vault, name: String) {
+pub fn kill(state: &Arc<Mutex<Manager>>, rt: &tokio::runtime::Handle, ctx: &impl Wake, host: Host, vault: Vault, name: String) {
     state.lock().busy = Some(name.clone());
     let (state2, ctx2, rt2) = (state.clone(), ctx.clone(), rt.clone());
     rt.spawn(async move {

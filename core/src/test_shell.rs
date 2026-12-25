@@ -2,6 +2,12 @@ use std::path::{Path, PathBuf};
 
 pub struct Folder(pub PathBuf);
 
+impl Default for Folder {
+    fn default() -> Folder {
+        Folder::new()
+    }
+}
+
 impl Folder {
     pub fn new() -> Folder {
         let p = std::env::temp_dir().join(format!("burrow-sh-{}", crate::model::new_id()));

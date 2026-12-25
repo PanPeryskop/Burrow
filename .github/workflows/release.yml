@@ -186,3 +186,9 @@ jobs:
             dist/*.dmg*
             dist/*.deb*
             dist/*.AppImage*
+
+  android:
+    needs: publish
+    permissions:
+      contents: write
+    uses: ./.github/workflows/android.yml

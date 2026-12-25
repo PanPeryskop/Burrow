@@ -1,3 +1,7 @@
+[workspace]
+members = ["core"]
+default-members = [".", "core"]
+
 [package]
 name = "burrow"
 version = "1.5.0"
@@ -8,6 +12,7 @@ license = "MIT"
 repository = "https://github.com/PanPeryskop/burrow"
 
 [dependencies]
+burrow-core = { path = "core", features = ["egui"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit", "x11", "wayland"] }
 egui = "0.38"
 russh = "0.66"
@@ -45,6 +50,9 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 spake2 = "0.4"
 regex-lite = "0.1.9"
 age = "0.13"
+
+[dev-dependencies]
+burrow-core = { path = "core", features = ["egui", "testing"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 drag = "2"

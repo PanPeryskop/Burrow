@@ -14,53 +14,12 @@ use std::time::{Duration, Instant};
 mod actions;
 mod editor;
 mod pane;
-mod system;
 mod transfers;
 
 pub use transfers::{settle, transfer_list, transfers_height};
 
 use editor::*;
-pub use system::*;
-
-#[derive(Clone, Debug)]
-pub struct Entry {
-    pub name: String,
-    pub is_dir: bool,
-    pub is_link: bool,
-    pub size: u64,
-    pub modified: String,
-    pub perms: String,
-}
-
-impl Entry {
-    pub fn kind(&self) -> String {
-        if self.is_dir {
-            "folder".into()
-        } else if self.is_link {
-            "link".into()
-        } else {
-            match self.name.rsplit_once('.') {
-                Some((a, ext)) if !a.is_empty() && ext.len() <= 6 => format!("{} file", ext.to_uppercase()),
-                _ => "file".into(),
-            }
-        }
-    }
-}
-
-pub fn human_size(n: u64) -> String {
-    let units = ["B", "kB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut i = 0;
-    while v >= 1000.0 && i < units.len() - 1 {
-        v /= 1000.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.2} {}", units[i])
-    }
-}
+pub use burrow_core::files::*;
 
 fn is_archive(name: &str) -> bool {
     let n = name.to_lowercase();
@@ -332,11 +291,6 @@ enum Msg {
     DragReady(Result<Vec<PathBuf>>),
     PickedUpload(usize, Vec<PathBuf>),
     PickedDownload(usize, Vec<String>, PathBuf),
-}
-
-enum SaveProblem {
-    Changed,
-    Failed(String),
 }
 
 const ROW_H: f32 = 28.0;
@@ -1016,24 +970,6 @@ mod tests {
     }
 
     #[test]
-    fn drives_and_loose_names_are_never_deleted() {
-        let root = if cfg!(windows) { "C:\\" } else { "/" };
-        assert!(check_trash(&[PathBuf::from(root)]).is_err());
-        assert!(check_trash(&[PathBuf::from("loose.txt")]).is_err());
-        assert!(check_trash(&[]).is_err());
-        assert!(check_trash(&[std::env::temp_dir().join("some-file.txt")]).is_ok());
-    }
-
-    #[test]
-    #[ignore = "puts a folder in the real Recycle Bin"]
-    fn deleted_files_go_to_the_trash() {
-        let dir = std::env::temp_dir().join(format!("burrow-trash-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(dir.join("inner")).unwrap();
-        move_to_trash(std::slice::from_ref(&dir)).unwrap();
-        assert!(!dir.exists());
-    }
-
-    #[test]
     fn found_text_is_marked_where_it_stands() {
         let ctx = egui::Context::default();
         let mut found = vec![];
@@ -1045,46 +981,6 @@ mod tests {
         .clear();
         let [a, b] = found[..] else { panic!("{found:?}") };
         assert!(a.left() > b.left() && a.top() < b.top() && (a.width() - b.width()).abs() < 1.0 && b.left() == 0.0 && a.width() > 10.0, "{found:?}");
-    }
-
-    #[test]
-    fn unpacking_never_replaces_files() {
-        use crate::test_shell::{run, Folder};
-        let dir = Folder::new();
-        dir.write("config.php", "packed");
-        assert_eq!(run(&dir, "tar -czf site.tar.gz config.php").code, 0);
-        dir.write("config.php", "mine");
-        for folder in ["site", "site-2"] {
-            let r = run(&dir, &extract_into_cmd(".", "site.tar.gz"));
-            assert_eq!(r.code, 0, "{}", r.err);
-            assert_eq!(dir.read("config.php"), "mine");
-            assert_eq!(dir.read(&format!("{folder}/config.php")), "packed");
-            assert_eq!(r.out.trim(), folder);
-        }
-        assert_eq!(extract_local(&dir.0.to_string_lossy(), "site.tar.gz").unwrap(), "site-3");
-        assert_eq!(dir.read("config.php"), "mine");
-        assert_eq!(dir.read("site-3/config.php"), "packed");
-    }
-
-    #[test]
-    fn a_broken_archive_leaves_no_empty_folder() {
-        use crate::test_shell::{run, Folder};
-        let dir = Folder::new();
-        dir.write("site.tar.gz", "not an archive");
-        assert_ne!(run(&dir, &extract_into_cmd(".", "site.tar.gz")).code, 0);
-        assert!(extract_local(&dir.0.to_string_lossy(), "site.tar.gz").is_err());
-        assert!(!dir.has("site"));
-    }
-
-    #[test]
-    fn a_failed_local_save_keeps_the_old_file() {
-        let dir = crate::test_shell::Folder::new();
-        dir.write("a.txt", "old");
-        let at = dir.0.join("a.txt").to_string_lossy().to_string();
-        assert!(save_local(&at, "new", "old", None, false).is_ok());
-        assert_eq!(dir.read("a.txt"), "new");
-        let left = std::fs::read_dir(&dir.0).unwrap().count();
-        assert_eq!(left, 2);
     }
 
     #[test]

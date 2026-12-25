@@ -1,3 +1,4 @@
+pub use burrow_core::local::*;
 use crate::model::{self, AgentKind, Host};
 use crate::ssh::{SessState, TermCmd, TermSession};
 use anyhow::{anyhow, bail, Result};
@@ -8,23 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct LocalSpec {
-    pub kind: AgentKind,
-    pub cwd: PathBuf,
-    pub prompt: String,
-    pub custom: String,
-}
-
-impl LocalSpec {
-    pub fn title(&self) -> String {
-        match self.kind {
-            AgentKind::Custom => self.custom.split_whitespace().next().unwrap_or("Command").to_string(),
-            k => k.label().to_string(),
-        }
-    }
-}
 
 struct Launch {
     program: PathBuf,
@@ -308,6 +292,8 @@ fn run(s: &Arc<TermSession>, spec: &LocalSpec, exe: &str, mut rx: tokio::sync::m
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn model_names_cannot_carry_commands() {
         for ok in ["", "sonnet", "claude-sonnet-4-5", "gpt-5.1", "openai/gpt-oss:20b", "model@v2"] {
@@ -316,17 +302,6 @@ mod tests {
         for bad in ["sonnet & calc", "x|y", "a\"b", "%PATH%", "x^y", "m;rm"] {
             assert!(!super::valid_model(bad), "{bad}");
         }
-    }
-
-    use super::*;
-
-    #[test]
-    fn titles() {
-        let mut spec = LocalSpec { kind: AgentKind::ClaudeCode, cwd: PathBuf::from("."), prompt: String::new(), custom: String::new() };
-        assert_eq!(spec.title(), "Claude Code");
-        spec.kind = AgentKind::Custom;
-        spec.custom = "aider --model sonnet".into();
-        assert_eq!(spec.title(), "aider");
     }
 
     #[test]

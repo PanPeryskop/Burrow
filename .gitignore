@@ -46,3 +46,16 @@ desktop.ini
 
 # Private plans and ideas
 /FORFUTURE.md
+/notes/
+/plans/
+/docs/decisions/
+/docs/plans/
+/docs/superpowers/
+
+# AI assistant files
+/CLAUDE.md
+/AGENTS.md
+/GEMINI.md
+.cursor/
+.codex/
+.aider*
