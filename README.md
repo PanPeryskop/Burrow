@@ -28,6 +28,7 @@
   <a href="#security-in-plain-words">Security</a> ·
   <a href="#backups-you-can-restore">Backups</a> ·
   <a href="#let-an-ai-assistant-use-your-servers">AI assistants</a> ·
+  <a href="#on-your-phone">Android</a> ·
   <a href="#your-data">Your data</a>
 </p>
 
@@ -131,6 +132,11 @@
     <td width="48" align="center"><img src="docs/images/icons/sync.svg" width="24" height="24" alt=""></td>
     <td nowrap><b>Sync</b></td>
     <td>The same servers and keys on all your computers, sent straight over your network or through a shared folder</td>
+  </tr>
+  <tr>
+    <td width="48" align="center"><img src="docs/images/icons/phone.svg" width="24" height="24" alt=""></td>
+    <td nowrap><b>Phone</b></td>
+    <td><a href="https://github.com/PanPeryskop/Burrow-Mobile">Burrow for Android</a> has the same servers, and tells you when one goes down</td>
   </tr>
   <tr>
     <td width="48" align="center"><img src="docs/images/icons/sync.svg" width="24" height="24" alt=""></td>
@@ -348,6 +354,18 @@ Turn on sync on two computers with the same sync password. They find each other 
 
 Not on the same network? Sync through a folder that Syncthing, OneDrive or Dropbox keeps the same. No second computer at hand? Export everything into one `.burrow` file locked with a password of at least 12 characters.
 
+## On your phone
+
+[Burrow for Android](https://github.com/PanPeryskop/Burrow-Mobile) is a separate app with the same servers, keys and snippets. A server goes down while you are out: the phone tells you, and you restart the service or read its logs from the notification.
+
+<p align="center">
+  <img src="docs/images/phone-home.webp" width="30%" alt="The list of servers on a phone, each with its own shape and colour">
+  <img src="docs/images/phone-terminal.webp" width="30%" alt="A terminal on a phone with keys for Ctrl, Esc and arrows above the keyboard">
+  <img src="docs/images/phone-watch.webp" width="30%" alt="A stopped service on a phone with Restart and Logs buttons">
+</p>
+
+To bring your servers over, turn on **Settings > Sync** here and **Tools > Sync** on the phone, with the same password and in the same Wi-Fi. Away from home, both can sync through a shared folder.
+
 ## From the console
 
 ```
@@ -378,6 +396,7 @@ Four themes, one of them light, any accent color, and an interface size slider. 
 | macOS (Apple Silicon, M1 and newer) | [Burrow for macOS](https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-macos-arm64.dmg) |
 | Linux x86_64, any distribution | [Burrow AppImage](https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-linux-x86_64.AppImage) |
 | Debian, Ubuntu x86_64 | [Burrow .deb](https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-linux-amd64.deb) |
+| Android 10 and newer | [Burrow for Android](https://github.com/PanPeryskop/Burrow-Mobile#install) |
 
 Older versions and checksums are on the [Releases](../../releases) page.
 
