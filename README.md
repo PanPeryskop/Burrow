@@ -11,6 +11,7 @@
   <a href="https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-windows-x64.exe"><img src="docs/images/download-windows.svg" height="48" alt="Download for Windows"></a>
   <a href="https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-macos-arm64.dmg"><img src="docs/images/download-macos.svg" height="48" alt="Download for macOS"></a>
   <a href="https://github.com/PanPeryskop/burrow/releases/latest/download/Burrow-linux-x86_64.AppImage"><img src="docs/images/download-linux.svg" height="48" alt="Download for Linux"></a>
+  <a href="https://github.com/PanPeryskop/Burrow-Mobile/releases/latest/download/Burrow-android.apk"><img src="docs/images/download-android.svg" height="48" alt="Download for Android"></a>
 </p>
 
 <p align="center">
@@ -360,11 +361,15 @@ Not on the same network? Sync through a folder that Syncthing, OneDrive or Dropb
 
 <p align="center">
   <img src="docs/images/phone-home.webp" width="30%" alt="The list of servers on a phone, each with its own shape and colour">
-  <img src="docs/images/phone-terminal.webp" width="30%" alt="A terminal on a phone with keys for Ctrl, Esc and arrows above the keyboard">
-  <img src="docs/images/phone-watch.webp" width="30%" alt="A stopped service on a phone with Restart and Logs buttons">
+  <img src="docs/images/phone-terminal.webp" width="30%" alt="A command typed on a phone shows running services and recent requests, with keys for Ctrl, Esc and arrows above the keyboard">
+  <img src="docs/images/phone-watch.webp" width="30%" alt="nginx stopped on web-1. After a tap on Restart all servers are fine again">
 </p>
 
 To bring your servers over, turn on **Settings > Sync** here and **Tools > Sync** on the phone, with the same password and in the same Wi-Fi. Away from home, both can sync through a shared folder.
+
+<p align="center">
+  <a href="https://github.com/PanPeryskop/Burrow-Mobile"><img src="docs/images/phone-more.svg" height="48" alt="See Burrow for Android"></a>
+</p>
 
 ## From the console
 
