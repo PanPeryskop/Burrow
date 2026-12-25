@@ -735,6 +735,79 @@ fn a_tunnel_is_opened_to_the_network_with_one_click() {
     }
 }
 
+fn run(s: &mut Win, fwd: &PortForward, status: &str) {
+    let on = crate::ssh::ActiveForward {
+        forward: fwd.clone(),
+        stop: Default::default(),
+        status: std::sync::Arc::new(parking_lot::Mutex::new(status.into())),
+        running: std::sync::Arc::new(true.into()),
+        connections: Default::default(),
+    };
+    *s.app.shared.forwards.lock() = vec![on];
+    s.settle();
+    s.sent.clear();
+}
+
+fn copied(s: &mut Win) -> Vec<String> {
+    let copy = egui_phosphor::regular::COPY;
+    let all: Vec<Pos2> = s.seen.iter().filter(|x| x.whole && x.text == copy).map(|x| x.rect.center()).collect();
+    all.into_iter().for_each(|at| s.click(at));
+    s.sent.drain(..).filter_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t) } else { None }).collect()
+}
+
+fn opened(s: &mut Win) -> Vec<String> {
+    s.sent.drain(..).filter_map(|c| if let egui::OutputCommand::OpenUrl(o) = c { Some(o.url) } else { None }).collect()
+}
+
+#[test]
+fn a_running_tunnel_opens_in_the_browser_and_its_address_can_be_copied() {
+    for i in 0..4 {
+        let mut v = vault();
+        v.forwards = vec![tunnel("127.0.0.1")];
+        let mut s = at(Page::Forwarding, &v, i);
+        assert!(copied(&mut s).is_empty());
+        run(&mut s, &v.forwards[0], "Active");
+        let link = format!("{}  127.0.0.1:8080", egui_phosphor::regular::GLOBE);
+        press(&mut s, &link);
+        assert_eq!(opened(&mut s), ["http://127.0.0.1:8080"]);
+        assert_eq!(copied(&mut s), ["127.0.0.1:8080"]);
+        assert_eq!(covered(&s), [""; 0], "size {i}");
+        run(&mut s, &v.forwards[0], "Connecting to server-1...");
+        press(&mut s, &link);
+        assert!(opened(&mut s).is_empty());
+        assert_eq!(copied(&mut s), ["127.0.0.1:8080"]);
+    }
+}
+
+#[test]
+fn a_tunnel_open_to_the_network_shows_both_addresses() {
+    for i in 0..4 {
+        let mut v = vault();
+        v.forwards = vec![PortForward { dest_port: 443, ..tunnel("0.0.0.0") }];
+        let mut s = at(Page::Forwarding, &v, i);
+        run(&mut s, &v.forwards[0], "Active");
+        press(&mut s, &format!("{}  localhost:8080", egui_phosphor::regular::GLOBE));
+        assert_eq!(opened(&mut s), ["https://localhost:8080"]);
+        let mut all = vec!["localhost:8080".to_string()];
+        all.extend(crate::lan_sync::local_ipv4().map(|ip| format!("{ip}:8080")));
+        assert_eq!(copied(&mut s), all);
+        assert_eq!(covered(&s), [""; 0], "size {i}");
+    }
+}
+
+#[test]
+fn tunnels_that_are_not_websites_here_are_only_copied() {
+    use crate::model::ForwardKind::{Dynamic, Remote};
+    for (kind, bind, address) in [(Dynamic, "127.0.0.1", "127.0.0.1:8080"), (Remote, "127.0.0.1", "127.0.0.1:8080"), (Remote, "0.0.0.0", "192.0.2.1:8080"), (Dynamic, "::1", "[::1]:8080")] {
+        let mut v = vault();
+        v.forwards = vec![PortForward { kind, ..tunnel(bind) }];
+        let mut s = at(Page::Forwarding, &v, 1);
+        run(&mut s, &v.forwards[0], "Active");
+        assert!(!seen(&s, egui_phosphor::regular::GLOBE));
+        assert_eq!(copied(&mut s), [address]);
+    }
+}
+
 #[test]
 fn a_tunnel_keeps_an_address_typed_by_hand() {
     let mut s = at(Page::Forwarding, &vault(), 1);

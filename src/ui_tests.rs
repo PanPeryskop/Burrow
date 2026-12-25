@@ -23,6 +23,7 @@ pub struct Screen<A> {
     pub seen: Vec<Seen>,
     pub nodes: Vec<egui::accesskit::Node>,
     pub commands: Vec<egui::ViewportCommand>,
+    pub sent: Vec<egui::OutputCommand>,
     closing: bool,
     ids: Vec<egui::accesskit::NodeId>,
     _rt: tokio::runtime::Runtime,
@@ -50,7 +51,7 @@ impl<A: eframe::App> Screen<A> {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let app = make(&ctx, rt.handle().clone());
-        let mut s = Screen { app, ctx, frame: eframe::Frame::_new_kittest(), size: size.into(), time: 0.0, seen: vec![], nodes: vec![], commands: vec![], closing: false, ids: vec![], _rt: rt, _one: one };
+        let mut s = Screen { app, ctx, frame: eframe::Frame::_new_kittest(), size: size.into(), time: 0.0, seen: vec![], nodes: vec![], commands: vec![], sent: vec![], closing: false, ids: vec![], _rt: rt, _one: one };
         s.settle();
         s
     }
@@ -67,6 +68,7 @@ impl<A: eframe::App> Screen<A> {
             app.ui(ui, frame);
         });
         out.textures_delta.clear();
+        self.sent.append(&mut out.platform_output.commands);
         self.commands = out.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
         (self.ids, self.nodes) = out.platform_output.accesskit_update.take().map(|u| u.nodes.into_iter().unzip()).unwrap_or_default();
         self.seen.clear();

@@ -27,15 +27,21 @@ pub(super) fn forwarding_page(app: &mut App, ui: &mut egui::Ui) {
                     kit::avatar(ui, "\u{E0A0}", if running { pal::OK() } else { pal::CARD_HOVER() }, 32.0);
                     ui.vertical(|ui| {
                         ui.set_max_width((ui.available_width() - 230.0).max(140.0));
-                        let host = app.vault.host_by_id(&f.host_id).map(|h| h.display_name()).unwrap_or_else(|| "(no server)".into());
+                        let server = app.vault.host_by_id(&f.host_id).cloned();
+                        let host = server.as_ref().map(|h| h.display_name()).unwrap_or_else(|| "(no server)".into());
                         ui.label(RichText::new(format!("{} · {}", f.name, f.kind.label())).strong().color(pal::TEXT()));
                         ui.label(RichText::new(format!("{} via {host}", f.describe())).size(12.0).color(pal::MUTED()));
                         if open_to_network(&f.bind_address) {
-                            ui.label(RichText::new(if f.kind == ForwardKind::Remote { "Open to everyone who can reach the server".to_string() } else { format!("Open to your whole network{}", network_place(&f).map(|p| format!(" at {p}")).unwrap_or_default()) }).size(12.0).color(pal::WARN()));
+                            ui.label(RichText::new(if f.kind == ForwardKind::Remote { "Open to everyone who can reach the server".to_string() } else { format!("Open to your whole network{}", network_place(&f).filter(|_| !running).map(|p| format!(" at {p}")).unwrap_or_default()) }).size(12.0).color(pal::WARN()));
                         }
                         if let Some((_, st, n)) = &status {
                             let c = if st.starts_with("Failed") { pal::DANGER() } else if running { pal::OK() } else { pal::MUTED() };
                             ui.label(RichText::new(format!("{st}{}", if running { format!(" · {n} open connection(s)") } else { String::new() })).size(12.0).color(c));
+                            if running {
+                                for place in places(&f, server.as_ref()) {
+                                    place_row(app, ui, &f, place, st.starts_with("Active"));
+                                }
+                            }
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -136,15 +142,15 @@ fn tunnel_form(app: &mut App, ui: &mut egui::Ui) {
                 ui.checkbox(&mut f.auto_start, "Start automatically when the app opens");
                 ui.end_row();
             });
-            let here = if everywhere(&f.bind_address) { "localhost" } else { f.bind_address.trim() };
+            let here = local_place(&f);
             let there = network_place(&f);
             ui.label(RichText::new(match f.kind {
                 ForwardKind::Local => match there {
-                    Some(there) => format!("Open http://{here}:{} on this computer or http://{there} on another device in your network to reach {}:{} from the server.", f.bind_port, f.dest_host, f.dest_port),
-                    None => format!("Open http://{here}:{} on this computer to reach {}:{} from the server.", f.bind_port, f.dest_host, f.dest_port),
+                    Some(there) => format!("Open http://{here} on this computer or http://{there} on another device in your network to reach {}:{} from the server.", f.dest_host, f.dest_port),
+                    None => format!("Open http://{here} on this computer to reach {}:{} from the server.", f.dest_host, f.dest_port),
                 },
-                ForwardKind::Remote => format!("Programs on the server that open {}:{} reach {}:{} seen from this computer.", here, f.bind_port, f.dest_host, f.dest_port),
-                ForwardKind::Dynamic => format!("Set your browser's SOCKS5 proxy to {here}:{}{} to browse through the server.", f.bind_port, there.map(|t| format!(", or {t} on another device in your network,")).unwrap_or_default()),
+                ForwardKind::Remote => format!("Programs on the server that open {here} reach {}:{} seen from this computer.", f.dest_host, f.dest_port),
+                ForwardKind::Dynamic => format!("Set your browser's SOCKS5 proxy to {here}{} to browse through the server.", there.map(|t| format!(", or {t} on another device in your network,")).unwrap_or_default()),
             }).size(12.0).color(pal::MUTED()));
             if f.kind == ForwardKind::Remote && open_to_network(&f.bind_address) {
                 ui.label(RichText::new(format!("{}  Anyone who can reach the server can use this. Most servers allow it only with GatewayPorts in their SSH settings.", egui_phosphor::regular::WARNING)).color(pal::DANGER()));
@@ -182,6 +188,50 @@ fn tunnel_form(app: &mut App, ui: &mut egui::Ui) {
 
 fn everywhere(address: &str) -> bool {
     matches!(address.trim(), "0.0.0.0" | "::" | "[::]")
+}
+
+fn place_at(address: &str, port: u16) -> String {
+    let a = address.trim();
+    if a.contains(':') && !a.starts_with('[') {
+        format!("[{a}]:{port}")
+    } else {
+        format!("{a}:{port}")
+    }
+}
+
+fn local_place(f: &PortForward) -> String {
+    place_at(if everywhere(&f.bind_address) { "localhost" } else { &f.bind_address }, f.bind_port)
+}
+
+fn places(f: &PortForward, server: Option<&Host>) -> Vec<String> {
+    match server {
+        Some(h) if f.kind == ForwardKind::Remote && everywhere(&f.bind_address) => vec![place_at(&h.address, f.bind_port)],
+        _ => std::iter::once(local_place(f)).chain(network_place(f)).collect(),
+    }
+}
+
+fn place_row(app: &mut App, ui: &mut egui::Ui, f: &PortForward, place: String, ready: bool) {
+    ui.horizontal(|ui| {
+        if f.kind == ForwardKind::Local {
+            let text = RichText::new(format!("{}  {place}", egui_phosphor::regular::GLOBE)).color(pal::OK());
+            let open = ui.add_enabled_ui(ready, |ui| crate::ui::small_button(ui, text)).inner;
+            if open.on_hover_text("Open in the browser").on_disabled_hover_text("Not connected yet").clicked() {
+                let scheme = if matches!(f.dest_port, 443 | 8443) { "https" } else { "http" };
+                ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{scheme}://{place}")));
+            }
+        } else {
+            ui.label(RichText::new(&place).size(12.5).color(pal::TEXT()));
+        }
+        let hint = match f.kind {
+            ForwardKind::Local => "Copy the address",
+            ForwardKind::Dynamic => "Copy the address of the SOCKS proxy",
+            ForwardKind::Remote => "Copy the address on the server",
+        };
+        if crate::ui::small_button(ui, egui_phosphor::regular::COPY).on_hover_text(hint).clicked() {
+            ui.ctx().copy_text(place.clone());
+            app.toast(format!("Copied {place}"), true);
+        }
+    });
 }
 
 fn network_place(f: &PortForward) -> Option<String> {
