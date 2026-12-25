@@ -215,7 +215,7 @@ If the server is missing something (for example Node.js or Caddy), click **Prepa
 
 ## Reach what is hidden
 
-A tunnel opens a database or a web panel on a server as if it ran on your computer. Nothing has to be opened to the internet. Only you can use it, unless you open it to your whole network. Tunnels keep working when you close the window; you can change that in **Settings > General**.
+A tunnel opens a database or a web panel on a server as if it ran on your computer. Nothing has to be opened to the internet. Only you can use it, unless you open it to your whole network. Click the address of a running tunnel to open it in the browser, or copy it. Tunnels keep working when you close the window; you can change that in **Settings > General**.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/tunnel-dark.svg"><img src="docs/images/tunnel-light.svg" alt="An SSH tunnel: localhost on your computer leads to a database on the server, while direct attempts from the internet are refused"></picture>

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.0
+
+- A running tunnel shows its address on the **Tunnels** page. Click it to open it in the browser, or copy it with the button beside it. Tunnels to port 443 or 8443 open with `https`.
+- A tunnel open to your whole network shows a second address, the one for your other devices.
+- A SOCKS proxy and a remote tunnel are not pages to open on this computer, so their address can only be copied.
+
 ## 1.4.1
 
 - Sync takes over changes that a laptop used to skip. A server you no longer mark as production on the main computer is now ordinary on the others too, also when they already said "already up to date".
