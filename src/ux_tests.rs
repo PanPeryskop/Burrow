@@ -364,7 +364,10 @@ fn rare_server_fields_wait_under_advanced() {
 
 #[test]
 fn agents_have_three_ready_modes() {
+    use crate::integrations::{Status, ALL};
     let mut s = at(Page::Agents, &vault(), 3);
+    s.app.pages.mcp.lock().statuses = Some(ALL.iter().map(|c| (*c, Status::Missing)).collect());
+    s.settle();
     s.need("Only look");
     press(&mut s, "Ask me about changes");
     let a = s.app.vault.settings.agent.clone();
