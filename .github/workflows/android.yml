@@ -1,0 +1,41 @@
+# Adds the newest Burrow for Android (APK and AAB) to a release here.
+# Runs after every release. Run it by hand from the Actions tab when only the
+# Android app got a new version.
+name: android
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      MOBILE: PanPeryskop/Burrow-Mobile
+    steps:
+      - name: Copy the files between releases
+        run: |
+          mobile=$(gh release list -R "$MOBILE" --exclude-drafts --exclude-pre-releases -L 1 --json tagName --jq '.[0].tagName // empty')
+          if [ -z "$mobile" ]; then
+            echo "::notice::Burrow for Android has no release yet"
+            exit 0
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag=$(gh release view --json tagName --jq .tagName)
+          fi
+          mkdir android
+          cd android
+          gh release download "$mobile" -R "$MOBILE" -p 'Burrow-android.*'
+          for f in Burrow-android.apk Burrow-android.aab; do sha256sum -c "$f.sha256"; done
+          gh release upload "$tag" Burrow-android.* --clobber
+          echo "Burrow for Android $mobile is now in $tag" >> "$GITHUB_STEP_SUMMARY"
