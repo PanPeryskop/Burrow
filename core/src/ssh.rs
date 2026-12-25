@@ -608,7 +608,8 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
     if key_only && !ok {
         bail!("{} does not accept this key{}", host.address, if half { " on its own" } else { "" });
     }
-    if !ok && !half && host.use_agent {
+    let own_keys = !cfg!(target_os = "android");
+    if !ok && !half && host.use_agent && own_keys {
         tried.push("SSH agent");
         if let Ok(r) = try_agent(&mut handle, &user).await {
             ok = r.success();
@@ -621,7 +622,7 @@ async fn connect_inner(host: &Host, vault: &Vault, depth: u8) -> Result<Conn> {
         ok = r.success();
         half |= partial(&r);
     }
-    if !ok && !half && host.key_id.is_empty() && host.password.is_empty() {
+    if !ok && !half && own_keys && host.key_id.is_empty() && host.password.is_empty() {
         tried.push("keys in ~/.ssh");
         for p in default_key_files() {
             if let Ok(pk) = russh::keys::load_secret_key(&p, None) {
@@ -936,7 +937,7 @@ pub fn spawn_session(
                 res = &mut connecting => match res {
                     Ok(c) => break c,
                     Err(e) => {
-                        print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter or click Reconnect to try again.\x1b[0m\n"));
+                        print(&format!("\x1b[31m{e}\x1b[0m\n\n\x1b[90mPress Enter to try again.\x1b[0m\n"));
                         *s.state.lock() = SessState::Closed(e.to_string());
                         repaint();
                         return;
@@ -1026,7 +1027,7 @@ pub fn spawn_session(
             Ok(w) => w,
             Err(e) => format!("Connection lost: {e}"),
         };
-        print(&format!("\n\x1b[90m[{why}. Press Enter or click Reconnect]\x1b[0m\n"));
+        print(&format!("\n\x1b[90m[{why}. Press Enter to connect again]\x1b[0m\n"));
         *s.state.lock() = SessState::Closed(why);
         repaint();
     });
