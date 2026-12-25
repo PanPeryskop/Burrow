@@ -972,9 +972,15 @@ pub fn data_dir() -> PathBuf {
             crate::secure::restrict_dir(&d);
             return d;
         }
-        if cfg!(test) {
+        if cfg!(any(test, feature = "testing")) {
             let d = std::env::temp_dir().join(format!("burrow-tests-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&d);
+            return d;
+        }
+        if let Some(p) = crate::platform::current() {
+            let d = p.data_dir();
+            let _ = std::fs::create_dir_all(&d);
+            crate::secure::restrict_dir(&d);
             return d;
         }
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -1313,7 +1319,7 @@ pub fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     Ok(key)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub fn export_encrypted(v: &Vault, password: &str) -> Result<String> {
     use base64::Engine;
     use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};

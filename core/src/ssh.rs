@@ -166,6 +166,16 @@ tokio::task_local! {
     static FOR_AGENT: bool;
 }
 
+static CONFIRM: std::sync::OnceLock<fn(serde_json::Value) -> Result<serde_json::Value>> = std::sync::OnceLock::new();
+
+pub fn confirm_identity_with(ask: fn(serde_json::Value) -> Result<serde_json::Value>) {
+    let _ = CONFIRM.set(ask);
+}
+
+fn confirm_identity(question: serde_json::Value) -> Result<serde_json::Value> {
+    CONFIRM.get().ok_or_else(|| anyhow!("nobody can confirm it"))?(question)
+}
+
 pub fn quiet_everywhere() {
     QUIET_EVERYWHERE.store(true, Ordering::Relaxed);
 }
@@ -423,7 +433,7 @@ async fn check_identity(address: &str, port: u16, seen: &SeenKey, has_password: 
     let server = if port == 22 { address.to_string() } else { format!("{address}:{port}") };
     if AGENT_PROCESS.load(Ordering::Relaxed) || FOR_AGENT.try_with(|a| *a).unwrap_or(false) {
         let q = serde_json::json!({"server": server, "key_type": seen.key_type, "fingerprint": seen.fingerprint});
-        let reply = tokio::task::spawn_blocking(move || crate::shared::bridge_call("confirm_identity", q)).await?;
+        let reply = tokio::task::spawn_blocking(move || confirm_identity(q)).await?;
         let reply = reply.map_err(|_| anyhow!("{server} is new to Burrow and only the user can confirm its identity ({}). Ask them to open the Burrow window and try again.", seen.fingerprint))?;
         if reply["trusted"].as_bool() != Some(true) {
             bail!("The user did not confirm the identity of {server}, so nothing was sent to it");

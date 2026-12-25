@@ -1,3 +1,4 @@
+use burrow_core::files::conflict;
 use crate::ssh::SftpConn;
 use anyhow::{anyhow, bail, Result};
 use sha2::Digest;
@@ -152,10 +153,6 @@ async fn send_as_root(conn: &SftpConn, path: &str, data: &[u8], known: Option<u3
         crate::sudo::Saved::Done(stamp) => Ok(stamp),
         crate::sudo::Saved::Changed => bail!("it was changed on the server after you opened it"),
     }
-}
-
-pub fn conflict(known: Option<u32>, now: Option<u32>) -> bool {
-    matches!((known, now), (Some(k), Some(n)) if k != n)
 }
 
 pub fn file_name(remote: &str) -> String {

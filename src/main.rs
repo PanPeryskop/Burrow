@@ -10,30 +10,21 @@ mod apps_page;
 mod ask;
 mod backup;
 mod branches;
-mod blocks;
-mod bundle;
 mod bundle_page;
 mod calendar;
-mod certs;
 mod changes_page;
 mod cli;
-mod clock;
 mod crash;
 mod cron;
-mod cmd_history;
 mod compare;
 mod confirm;
-mod danger;
 mod dbopen;
-mod diagnose;
 mod dbbrowse;
-mod deploy;
 mod disk;
 mod docker;
 mod done;
 mod files;
 mod first_run;
-mod fleet;
 mod folder_sync;
 mod hello;
 mod history;
@@ -42,7 +33,6 @@ mod instance;
 mod integrations;
 mod job;
 mod keys;
-mod inventory;
 mod inventory_page;
 mod lan_sync;
 mod lan_sync_page;
@@ -55,52 +45,49 @@ mod local;
 mod lock;
 mod logs;
 mod mcp;
-mod model;
 mod notes;
 mod pages;
 mod panes;
 mod remote_edit;
-mod persist;
 mod planned;
 mod preview;
 mod record;
-mod release_diff;
 mod scenarios;
-mod ssh_cert;
-mod sealed;
-mod secure;
 mod security;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
 mod agent_tests;
-mod services;
 mod services_page;
 mod shared;
-mod ssh;
 mod status_page;
-mod sudo;
 mod team;
 mod term;
 mod timed;
-mod transfer;
 mod tray;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
 #[cfg(test)]
 mod ux_tests;
-mod undo;
 #[cfg(test)]
-mod test_shell;
+mod core_tests;
 mod update;
 #[cfg(test)]
 mod upgrade_tests;
-mod vault_key;
 mod wol;
 mod workspace;
 
+use burrow_core::{blocks, bundle, certs, clock, cmd_history, danger, deploy, diagnose, fleet, inventory, model, persist, release_diff, sealed, secure, services, ssh, ssh_cert, sudo, transfer, undo, vault_key};
+#[cfg(test)]
+use burrow_core::test_shell;
+
+fn ask_window_about_new_servers() {
+    ssh::confirm_identity_with(|q| shared::bridge_call("confirm_identity", q));
+}
+
 fn main() {
+    ask_window_about_new_servers();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--mcp") {
         mcp::serve();

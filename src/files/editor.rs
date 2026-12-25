@@ -3,29 +3,6 @@ use super::*;
 pub(super) const EDIT_LIMIT: u64 = 1_000_000;
 const MARKED: usize = 100;
 
-pub(super) fn local_stamp(path: &str) -> Option<u32> {
-    let t = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
-    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as u32)
-}
-
-pub(super) fn save_local(path: &str, text: &str, original: &str, known: Option<u32>, force: bool) -> std::result::Result<Option<u32>, SaveProblem> {
-    let changed = || std::fs::read(path).map_or_else(|_| crate::remote_edit::conflict(known, local_stamp(path)), |now| now != original.as_bytes());
-    if !force && changed() {
-        return Err(SaveProblem::Changed);
-    }
-    replace_file(path, text.as_bytes()).map_err(|e| SaveProblem::Failed(e.to_string()))?;
-    Ok(local_stamp(path))
-}
-
-pub(super) async fn save_remote(c: &SftpConn, path: &str, text: &str, known: Option<u32>, force: bool) -> std::result::Result<Option<u32>, SaveProblem> {
-    let stamp = || async { c.sftp.metadata(path.to_string()).await.ok().and_then(|m| m.mtime) };
-    if !force && crate::remote_edit::conflict(known, stamp().await) {
-        return Err(SaveProblem::Changed);
-    }
-    ssh::write_remote(c, path, text.as_bytes()).await.map_err(|e| SaveProblem::Failed(e.to_string()))?;
-    Ok(stamp().await)
-}
-
 fn find_bar(ui: &mut egui::Ui, ed: &mut Editor) {
     let Some(mut f) = ed.find.take() else { return };
     let mut open = true;

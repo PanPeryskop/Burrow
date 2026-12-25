@@ -292,6 +292,12 @@ pub struct Recorder {
     pub session: Session,
 }
 
+impl Default for Recorder {
+    fn default() -> Recorder {
+        Recorder::new()
+    }
+}
+
 impl Recorder {
     pub fn new() -> Recorder {
         Recorder { session: Session { id: new_session_id(), client: "AI agent".into(), started: model::now(), changes: vec![] } }
@@ -1041,7 +1047,6 @@ mod tests {
 
     #[test]
     fn saved_settings_stay_when_the_server_part_fails() {
-        let _one = crate::ui_tests::ONE_WINDOW.lock();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let snippet = Snippet { id: model::new_id(), name: "from the agent".into(), ..Default::default() };
         Vault::change(|v| {

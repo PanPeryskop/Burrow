@@ -1,11 +1,56 @@
-use super::*;
+use crate::ssh::{self, Progress, SftpConn};
+use std::collections::HashSet;
+use anyhow::{anyhow, bail, Result};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-pub(super) fn next_round() -> u64 {
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_link: bool,
+    pub size: u64,
+    pub modified: String,
+    pub perms: String,
+}
+
+impl Entry {
+    pub fn kind(&self) -> String {
+        if self.is_dir {
+            "folder".into()
+        } else if self.is_link {
+            "link".into()
+        } else {
+            match self.name.rsplit_once('.') {
+                Some((a, ext)) if !a.is_empty() && ext.len() <= 6 => format!("{} file", ext.to_uppercase()),
+                _ => "file".into(),
+            }
+        }
+    }
+}
+
+pub fn human_size(n: u64) -> String {
+    let units = ["B", "kB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < units.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.2} {}", units[i])
+    }
+}
+
+pub fn next_round() -> u64 {
     static ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     ROUND.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(super) fn file_manager() -> &'static str {
+pub fn file_manager() -> &'static str {
     if cfg!(windows) {
         "Explorer"
     } else if cfg!(target_os = "macos") {
@@ -15,7 +60,7 @@ pub(super) fn file_manager() -> &'static str {
     }
 }
 
-pub(super) fn trash_name() -> &'static str {
+pub fn trash_name() -> &'static str {
     if cfg!(windows) {
         "Recycle Bin"
     } else {
@@ -23,7 +68,7 @@ pub(super) fn trash_name() -> &'static str {
     }
 }
 
-pub(super) fn check_trash(paths: &[PathBuf]) -> Result<()> {
+pub fn check_trash(paths: &[PathBuf]) -> Result<()> {
     if paths.is_empty() {
         bail!("Nothing to delete");
     }
@@ -34,7 +79,7 @@ pub(super) fn check_trash(paths: &[PathBuf]) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub(super) fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
+pub fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
     check_trash(paths)?;
@@ -59,7 +104,7 @@ pub(super) fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
+pub fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
     check_trash(paths)?;
     let bin = dirs::home_dir().ok_or_else(|| anyhow!("No home folder"))?.join(".Trash");
     for p in paths {
@@ -74,7 +119,7 @@ pub(super) fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(super) fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
+pub fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
     check_trash(paths)?;
     let out = std::process::Command::new("gio").arg("trash").arg("--").args(paths).output().map_err(|_| anyhow!("Could not use the Trash: the gio command is missing. Nothing was deleted."))?;
     if !out.status.success() {
@@ -83,14 +128,14 @@ pub(super) fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn rename_local(from: &str, to: &str) -> Result<()> {
+pub fn rename_local(from: &str, to: &str) -> Result<()> {
     if Path::new(to).symlink_metadata().is_ok() && from.to_lowercase() != to.to_lowercase() {
         bail!("{to} already exists");
     }
     std::fs::rename(from, to).map_err(|e| anyhow!("{from}: {e}"))
 }
 
-pub(super) fn free_name(taken: &HashSet<String>, name: &str) -> String {
+pub fn free_name(taken: &HashSet<String>, name: &str) -> String {
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
         _ => (name, String::new()),
@@ -102,7 +147,7 @@ pub(super) fn free_name(taken: &HashSet<String>, name: &str) -> String {
     (2..).map(|n| format!("{stem} copy {n}{ext}")).find(|n| !taken.contains(n)).unwrap_or(first)
 }
 
-pub(super) fn check_name(name: &str) -> Result<String> {
+pub fn check_name(name: &str) -> Result<String> {
     let n = name.trim();
     if n.is_empty() || n == "." || n == ".." {
         bail!("Type a name first");
@@ -110,7 +155,7 @@ pub(super) fn check_name(name: &str) -> Result<String> {
     Ok(n.to_string())
 }
 
-pub(super) fn list_local(path: &str) -> Result<Vec<Entry>> {
+pub fn list_local(path: &str) -> Result<Vec<Entry>> {
     if path.is_empty() {
         #[cfg(windows)]
         {
@@ -153,7 +198,7 @@ pub(super) fn list_local(path: &str) -> Result<Vec<Entry>> {
     Ok(v)
 }
 
-pub(super) fn copy_local_recursive(src: &Path, dst: &Path, prog: &Progress) -> Result<()> {
+pub fn copy_local_recursive(src: &Path, dst: &Path, prog: &Progress) -> Result<()> {
     if src.is_dir() {
         std::fs::create_dir_all(dst)?;
         for e in std::fs::read_dir(src)?.flatten() {
@@ -170,7 +215,7 @@ pub(super) fn copy_local_recursive(src: &Path, dst: &Path, prog: &Progress) -> R
     Ok(())
 }
 
-pub(super) fn copy_into(paths: &[PathBuf], dest: &Path, prog: &Progress) -> Result<()> {
+pub fn copy_into(paths: &[PathBuf], dest: &Path, prog: &Progress) -> Result<()> {
     for p in paths {
         let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let to = dest.join(&name);
@@ -187,8 +232,8 @@ pub(super) fn copy_into(paths: &[PathBuf], dest: &Path, prog: &Progress) -> Resu
     Ok(())
 }
 
-pub(super) fn keep_in_downloads(paths: &[PathBuf]) -> Result<PathBuf> {
-    let dir = dirs::download_dir().or_else(dirs::home_dir).ok_or_else(|| anyhow!("No Downloads folder"))?;
+pub fn keep_in_downloads(paths: &[PathBuf]) -> Result<PathBuf> {
+    let dir = crate::platform::current().map(|p| p.files_dir()).or_else(dirs::download_dir).or_else(dirs::home_dir).ok_or_else(|| anyhow!("No Downloads folder"))?;
     for p in paths {
         let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let to = std::iter::once(name.clone()).chain((1..).map(|n| format!("{n} {name}"))).map(|n| dir.join(n)).find(|t| !t.exists()).unwrap_or_else(|| dir.join(&name));
@@ -197,7 +242,7 @@ pub(super) fn keep_in_downloads(paths: &[PathBuf]) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub(super) fn local_size(p: &Path) -> u64 {
+pub fn local_size(p: &Path) -> u64 {
     if p.is_dir() {
         std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| local_size(&e.path())).sum()).unwrap_or(0)
     } else {
@@ -205,7 +250,7 @@ pub(super) fn local_size(p: &Path) -> u64 {
     }
 }
 
-pub(super) fn run_local(dir: &str, prog: &str, args: &[String]) -> Result<String> {
+pub fn run_local(dir: &str, prog: &str, args: &[String]) -> Result<String> {
     let mut cmd = std::process::Command::new(prog);
     cmd.args(args).current_dir(dir);
     #[cfg(windows)]
@@ -220,7 +265,7 @@ pub(super) fn run_local(dir: &str, prog: &str, args: &[String]) -> Result<String
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-pub(super) fn runs_code(name: &str) -> bool {
+pub fn runs_code(name: &str) -> bool {
     let n = name.to_lowercase();
     [
         ".exe", ".com", ".scr", ".msi", ".msix", ".appx", ".jar", ".lnk", ".pif", ".cpl", ".dll", ".app", ".pkg", ".dmg", ".appimage", ".deb", ".rpm", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf",
@@ -231,6 +276,9 @@ pub(super) fn runs_code(name: &str) -> bool {
 }
 
 pub fn open_with_system(path: &str) {
+    if let Some(p) = crate::platform::current() {
+        return p.open_link(path);
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -243,11 +291,11 @@ pub fn open_with_system(path: &str) {
     }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(path).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
-pub(super) async fn remote_sh(conn: &SftpConn, cmd: &str) -> Result<String> {
+pub async fn remote_sh(conn: &SftpConn, cmd: &str) -> Result<String> {
     let r = ssh::exec(&conn.handle, cmd, Duration::from_secs(1800), None).await?;
     if r.exit_code.unwrap_or(1) != 0 {
         let msg = if r.stderr.trim().is_empty() { r.stdout } else { r.stderr };
@@ -285,7 +333,7 @@ fn archive_base(name: &str) -> &str {
     name.get(..name.len() - cut).filter(|b| !b.is_empty()).unwrap_or("unpacked")
 }
 
-pub(super) fn extract_local(dir: &str, name: &str) -> Result<String> {
+pub fn extract_local(dir: &str, name: &str) -> Result<String> {
     let base = archive_base(name);
     let folder = std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base}-{n}"))).find(|f| Path::new(dir).join(f).symlink_metadata().is_err()).unwrap_or_default();
     let full = Path::new(dir).join(&folder);
@@ -310,7 +358,7 @@ pub fn extract_into_cmd(dir: &str, name: &str) -> String {
     )
 }
 
-pub(super) fn replace_file(path: &str, data: &[u8]) -> std::io::Result<()> {
+pub fn replace_file(path: &str, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let Ok(real) = std::fs::canonicalize(path) else { return std::fs::write(path, data) };
     let name = real.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -378,12 +426,12 @@ pub fn compress_cmd(dir: &str, names: &[String], archive: &str, zip: bool) -> St
     }
 }
 
-pub(super) fn swap_ext(name: &str, ext: &str) -> String {
+pub fn swap_ext(name: &str, ext: &str) -> String {
     let base = name.trim_end_matches(".tar.gz").trim_end_matches(".zip");
     format!("{base}{ext}")
 }
 
-pub(super) fn perm_to_octal(p: &str) -> String {
+pub fn perm_to_octal(p: &str) -> String {
     if p.len() != 9 {
         return "644".into();
     }
@@ -394,4 +442,101 @@ pub(super) fn perm_to_octal(p: &str) -> String {
         }
     }
     format!("{:o}", v)
+}
+
+
+
+pub fn local_stamp(path: &str) -> Option<u32> {
+    let t = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as u32)
+}
+
+pub fn save_local(path: &str, text: &str, original: &str, known: Option<u32>, force: bool) -> std::result::Result<Option<u32>, SaveProblem> {
+    let changed = || std::fs::read(path).map_or_else(|_| conflict(known, local_stamp(path)), |now| now != original.as_bytes());
+    if !force && changed() {
+        return Err(SaveProblem::Changed);
+    }
+    replace_file(path, text.as_bytes()).map_err(|e| SaveProblem::Failed(e.to_string()))?;
+    Ok(local_stamp(path))
+}
+
+pub async fn save_remote(c: &SftpConn, path: &str, text: &str, known: Option<u32>, force: bool) -> std::result::Result<Option<u32>, SaveProblem> {
+    let stamp = || async { c.sftp.metadata(path.to_string()).await.ok().and_then(|m| m.mtime) };
+    if !force && conflict(known, stamp().await) {
+        return Err(SaveProblem::Changed);
+    }
+    ssh::write_remote(c, path, text.as_bytes()).await.map_err(|e| SaveProblem::Failed(e.to_string()))?;
+    Ok(stamp().await)
+}
+
+pub enum SaveProblem {
+    Changed,
+    Failed(String),
+}
+
+pub fn conflict(known: Option<u32>, now: Option<u32>) -> bool {
+    matches!((known, now), (Some(k), Some(n)) if k != n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drives_and_loose_names_are_never_deleted() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        assert!(check_trash(&[PathBuf::from(root)]).is_err());
+        assert!(check_trash(&[PathBuf::from("loose.txt")]).is_err());
+        assert!(check_trash(&[]).is_err());
+        assert!(check_trash(&[std::env::temp_dir().join("some-file.txt")]).is_ok());
+    }
+
+    #[test]
+    #[ignore = "puts a folder in the real Recycle Bin"]
+    fn deleted_files_go_to_the_trash() {
+        let dir = std::env::temp_dir().join(format!("burrow-trash-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        move_to_trash(std::slice::from_ref(&dir)).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn unpacking_never_replaces_files() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("config.php", "packed");
+        assert_eq!(run(&dir, "tar -czf site.tar.gz config.php").code, 0);
+        dir.write("config.php", "mine");
+        for folder in ["site", "site-2"] {
+            let r = run(&dir, &extract_into_cmd(".", "site.tar.gz"));
+            assert_eq!(r.code, 0, "{}", r.err);
+            assert_eq!(dir.read("config.php"), "mine");
+            assert_eq!(dir.read(&format!("{folder}/config.php")), "packed");
+            assert_eq!(r.out.trim(), folder);
+        }
+        assert_eq!(extract_local(&dir.0.to_string_lossy(), "site.tar.gz").unwrap(), "site-3");
+        assert_eq!(dir.read("config.php"), "mine");
+        assert_eq!(dir.read("site-3/config.php"), "packed");
+    }
+
+    #[test]
+    fn a_broken_archive_leaves_no_empty_folder() {
+        use crate::test_shell::{run, Folder};
+        let dir = Folder::new();
+        dir.write("site.tar.gz", "not an archive");
+        assert_ne!(run(&dir, &extract_into_cmd(".", "site.tar.gz")).code, 0);
+        assert!(extract_local(&dir.0.to_string_lossy(), "site.tar.gz").is_err());
+        assert!(!dir.has("site"));
+    }
+
+    #[test]
+    fn a_failed_local_save_keeps_the_old_file() {
+        let dir = crate::test_shell::Folder::new();
+        dir.write("a.txt", "old");
+        let at = dir.0.join("a.txt").to_string_lossy().to_string();
+        assert!(save_local(&at, "new", "old", None, false).is_ok());
+        assert_eq!(dir.read("a.txt"), "new");
+        let left = std::fs::read_dir(&dir.0).unwrap().count();
+        assert_eq!(left, 2);
+    }
 }

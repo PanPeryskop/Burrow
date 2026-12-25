@@ -135,6 +135,7 @@ fn passwords_on_a_server_are_read_only_after_a_yes() {
 
 #[test]
 fn a_new_server_is_confirmed_by_the_user_not_the_agent() {
+    crate::ask_window_about_new_servers();
     let mut d = desk(|v, _| v.known_hosts.clear());
     let a = agent("new-1", "run_command", json!({"host": "box", "command": "uptime"}));
     d.press("Trust");

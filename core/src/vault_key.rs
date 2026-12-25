@@ -499,12 +499,15 @@ pub fn open(text: &str) -> Result<String> {
 
 #[cfg(target_os = "macos")]
 pub const STORE_NAME: &str = "the macOS Keychain";
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "android")]
+pub const STORE_NAME: &str = "the Android Keystore";
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub const STORE_NAME: &str = "your system's password store";
 
+#[cfg(not(target_os = "android"))]
 struct System;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android")))]
 fn entry(id: &str) -> Result<keyring_core::Entry> {
     use keyring_core::api::CredentialStoreApi;
     #[cfg(target_os = "macos")]
@@ -514,7 +517,7 @@ fn entry(id: &str) -> Result<keyring_core::Entry> {
     Ok(store.build("Burrow", id, None)?)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android")))]
 impl Store for System {
     fn get(&self, id: &str) -> Result<Option<Key>> {
         let id = id.to_string();
@@ -555,7 +558,31 @@ impl Store for System {
     }
 }
 
+#[cfg(target_os = "android")]
+struct Missing;
+
+#[cfg(target_os = "android")]
+impl Store for Missing {
+    fn get(&self, _: &str) -> Result<Option<Key>> {
+        bail!("it is not ready")
+    }
+
+    fn set(&self, _: &str, _: &Key) -> Result<()> {
+        bail!("it is not ready")
+    }
+
+    fn remove(&self, _: &str) -> Result<()> {
+        bail!("it is not ready")
+    }
+}
+
 pub fn system_store() -> Box<dyn Store> {
+    if let Some(p) = crate::platform::current() {
+        return p.key_store();
+    }
+    #[cfg(target_os = "android")]
+    return Box::new(Missing);
+    #[cfg(not(target_os = "android"))]
     Box::new(System)
 }
 
@@ -592,7 +619,7 @@ mod tests {
         }
     }
 
-    const OLD: &str = include_str!("../tests/fixtures/0.7.3/vault.json");
+    const OLD: &str = include_str!("../../tests/fixtures/0.7.3/vault.json");
 
     fn old_folder(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("burrow-key-{name}-{}", model::new_id()));

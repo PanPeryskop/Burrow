@@ -1,0 +1,62 @@
+[package]
+name = "burrow-core"
+version = "1.5.0"
+edition = "2021"
+rust-version = "1.95"
+description = "The parts of Burrow that do not draw anything: vault, SSH, files, deploys, sync and server tools"
+license = "MIT"
+repository = "https://github.com/PanPeryskop/burrow"
+publish = false
+
+[features]
+egui = ["dep:egui"]
+testing = []
+
+[dependencies]
+egui = { version = "0.38", default-features = false, optional = true }
+russh = "0.66"
+russh-sftp = "4"
+tokio = { version = "1", features = ["full"] }
+vt100 = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+anyhow = "1"
+dirs = "5"
+uuid = { version = "1", features = ["v4"] }
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+base64 = "0.22"
+jiff = "1.1"
+tar = "0.4"
+ureq = { version = "2", features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+socket2 = "0.6"
+flate2 = "1"
+sha2 = "0.10"
+shell-words = "1"
+futures = "0.3"
+ed25519-dalek = "2"
+parking_lot = "0.12"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+spake2 = "0.4"
+regex-lite = "0.1.9"
+age = "0.13"
+
+[target.'cfg(not(any(windows, target_os = "android")))'.dependencies]
+keyring-core = "1.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1.0", features = ["rt-async-io-crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[lints.clippy]
+large_enum_variant = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
