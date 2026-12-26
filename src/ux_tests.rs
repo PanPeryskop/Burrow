@@ -941,3 +941,11 @@ fn search_marks_production() {
     s.settle();
     s.need("PROD");
 }
+
+#[test]
+fn the_window_can_reach_the_clipboard_and_the_browser() {
+    let line = include_str!("../Cargo.toml").lines().find(|l| l.starts_with("eframe = ")).unwrap();
+    for part in ["\"clipboard\"", "\"links\""] {
+        assert!(line.contains(part), "eframe is built without {part}");
+    }
+}

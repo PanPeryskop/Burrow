@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.1
+
+- Copying works again. Since 1.1.0 Burrow said "Copied", but the text could only be pasted inside Burrow, not in other programs. Pasting from other programs with Ctrl+V works again too.
+- Links open in the browser again, also the address of a tunnel and **Open** on an app.
+
 ## 1.5.0
 
 - A running tunnel shows its address on the **Tunnels** page. Click it to open it in the browser, or copy it with the button beside it. Tunnels to port 443 or 8443 open with `https`.
